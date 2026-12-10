@@ -44,11 +44,11 @@ if [ -z "${WINMAC_HELPER_DXC:-}" ] && [ -f "$DXC_LIB" ]; then
         export DXC_LIB WINMAC_HELPER_DXC="$helper"
     fi
 fi
-# Wine runs every Windows program as its loader. macOS services that check their caller, such
-# as the Neural Engine behind MetalFX temporal upscaling (WINMAC_FIDELITYFX_METALFX), refuse a process without a valid
-# code signature, and a source build of Wine has none: an ad hoc one is enough. Checked at every start, since a Wine
-# already built is never built again; a loader that cannot be signed only leaves MetalFX on its spatial scaler.
-for loader in "$WINE" "$(dirname "$WINE")/../lib/wine/x86_64-unix/wine"; do
+# CrossOver can run a Windows program as a named link to wine-preloader.
+# MetalFX temporal upscaling checks that the running process has a valid code signature.
+# Check all launchers on every start, including after a source build of Wine.
+wine_loader="$(dirname "$WINE")/../lib/wine/x86_64-unix/wine"
+for loader in "$WINE" "$wine_loader" "$wine_loader-preloader"; do
     [ -f "$loader" ] || continue
     codesign --verify "$loader" 2> /dev/null || codesign -f -s - "$loader" > /dev/null 2>&1 ||
         echo "winmac.sh: could not sign $loader; MetalFX temporal upscaling will fall back to spatial" >&2
