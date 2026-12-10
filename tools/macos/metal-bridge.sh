@@ -2740,7 +2740,7 @@ static int load_converter(char *err, size_t errlen)
     return ok;
 }
 
-// The converter's compatibility flags. Bounds check 1, positions inf to NaN 2,
+// The converter's compatibility flags. Bounds check 1 (below Apple 10 unless WINMAC_METAL_BOUNDS), positions inf to NaN 2,
 // minimum LOD clamp 4, LOD bias 8 (below Apple 10), position invariance 16,
 // sample NaN to zero 32 (below Apple 10), D3DMetal's 0x80 and 0x100 (below
 // Apple 10), and 0x600.
@@ -2764,6 +2764,12 @@ static uint64_t ir_compat_flags(void)
     // black world (zeroed deferred lighting) on an M3 Max.
     if (family < 1010) flags |= 8 | 32;
     if (native_samples) flags |= 32;
+    // mac: no bounds checks on Apple 10; WINMAC_METAL_BOUNDS=1 keeps them. On a
+    // 16 GB M5 with hardware rays, street walk at 960x544: GPU 64.7 to 62 ms a frame, 15.2 to 15.4-15.5 fps, the
+    // tenth percentile 13.0-13.6 to 14.1-14.7; no GPU errors in six runs. Apple 7 to 9 keep them.
+    static int bounds = -1;
+    if (bounds < 0) { const char *e = getenv("WINMAC_METAL_BOUNDS"); bounds = e ? strcmp(e, "0") != 0 : family < 1010; }
+    if (!bounds) flags &= ~(uint64_t)1;
     return flags;
 }
 
