@@ -118,6 +118,9 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # 256 frames is let go. The title makes one new shadow a frame and never views it again, so spans read ever more of
   # them (13 to 16 ms a frame at 13,000 to 16,000 in a long session); shown reads about ten.
   d WINMAC_METAL_SHADOW_REFRESH shown
+  # Entries of buffer views (constant, table and placed) are kept by record on each recording thread while no wrap
+  # moves, in place of being made again for every use. 0 turns it off.
+  d WINMAC_METAL_BUFFER_CACHE 1
   # Distant trees and buildings no longer pop in and out: the meshlet cull 4fb41636's indirect dispatch read a stale group
   # count when the passes that fill it were in the same command buffer, so the command buffer is committed in front of it
   # (WINMAC_DRAIN_BEFORE=<hash prefixes>[:cut], empty turns it off). ":cut" commits without waiting for the GPU (waiting
