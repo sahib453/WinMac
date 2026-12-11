@@ -4750,6 +4750,12 @@ impl<'a> Lower<'a> {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
                 (self.s.m.select(c, cond, a, b), None)
             }
+            "s_sext_i32_i8" | "s_sext_i32_i16" => {
+                // The low byte (word) sign-extended; SCC is kept.
+                let a = src32(self, 0)?;
+                let sel = if name == "s_sext_i32_i8" { 0 } else { 4 };
+                (self.select_bits(a, sel, true), None)
+            }
             "s_brev_b32" => {
                 let a = src32(self, 0)?;
                 let r = self
@@ -4878,6 +4884,15 @@ impl<'a> Lower<'a> {
                 let neg = self.s.m.cmp(c, pred::SLT, a, z);
                 let n = self.s.m.bin(c, Bin::Sub, z, a);
                 (self.s.m.select(c, neg, n, a), None)
+            }
+            "s_absdiff_i32" => {
+                // |a - b| wrapping (INT_MIN - 0 stays INT_MIN); SCC: nonzero.
+                let (a, b) = (src32(self, 0)?, src32(self, 1)?);
+                let d = self.s.m.bin(c, Bin::Sub, a, b);
+                let z = self.s.m.i32(0);
+                let neg = self.s.m.cmp(c, pred::SLT, d, z);
+                let n = self.s.m.bin(c, Bin::Sub, z, d);
+                (self.s.m.select(c, neg, n, d), None)
             }
             "s_bitset0_b32" | "s_bitset1_b32" => {
                 // Sets (clears) bit src[4:0] of the destination it reads.
@@ -7313,6 +7328,83 @@ impl<'a> Lower<'a> {
                         self.s.m.bin(c, Bin::Add, m, acc)
                     }
                 };
+                float(self, r)
+            }
+            "v_ldexp_f32" => {
+                // x * 2^n (n signed): DXIL has no ldexp, so the exponent
+                // field takes n directly where the result stays normal, and
+                // a rounded mantissa shift forms a denormal one (exactly,
+                // ties to even). Overflow gives infinity of x's sign; a NaN
+                // stays itself; denormal inputs read as zeros of their sign,
+                // as the console's float mode reads them.
+                let a = f(self, 0)?;
+                let n = s(self, 1)?;
+                let c = self.cur;
+                let k = |l: &mut Self, w: u32| l.s.m.i32(w);
+                let (sign, exp) = (k(self, 0x8000_0000), k(self, 0x7F80_0000));
+                let (amask, mmask, least) = (
+                    k(self, 0x7FFF_FFFF),
+                    k(self, 0x007F_FFFF),
+                    k(self, 0x0080_0000),
+                );
+                let (k23, k31, k255, k32) = (k(self, 23), k(self, 31), k(self, 255), k(self, 32));
+                let (zero, one) = (k(self, 0), k(self, 1));
+                let (nlo, nhi) = (k(self, (-300i32) as u32), k(self, 300));
+                let clamp = |l: &mut Self, v: V, lo: V, hi: V| {
+                    let low = l.s.m.cmp(c, pred::SLT, v, lo);
+                    let t = l.s.m.select(c, low, lo, v);
+                    let high = l.s.m.cmp(c, pred::SGT, t, hi);
+                    l.s.m.select(c, high, hi, t)
+                };
+                // Beyond +-300 every normal input overflows or vanishes.
+                let nc = clamp(self, n, nlo, nhi);
+                let x = self.as_int(a);
+                let ax = self.s.m.bin(c, Bin::And, x, amask);
+                let sg = self.s.m.bin(c, Bin::And, x, sign);
+                // Infinities and NaNs pass through; zeros and denormals flush.
+                let special = self.s.m.cmp(c, pred::IUGE, ax, exp);
+                let dead = self.s.m.cmp(c, pred::IULT, ax, least);
+                // A flushed operand is a zero: it stays one whatever n is.
+                let x = self.s.m.select(c, dead, sg, x);
+                let mag = self.s.m.bin(c, Bin::And, x, exp);
+                let e = self.s.m.bin(c, Bin::LShr, mag, k23);
+                let e = self.s.m.bin(c, Bin::Add, e, nc);
+                let over = self.s.m.cmp(c, pred::SGE, e, k255);
+                let under = self.s.m.cmp(c, pred::SLE, e, zero);
+                let inf = self.s.m.bin(c, Bin::Or, sg, exp);
+                // Normal: the exponent field moves by n.
+                let shifted = self.s.m.bin(c, Bin::Shl, nc, k23);
+                let normal = self.s.m.bin(c, Bin::Add, x, shifted);
+                // Denormal: the mantissa (with its implicit bit) shifts down
+                // by 1 - e, rounded to nearest even; a carry out of it is
+                // the least normal's encoding already. The shift is masked
+                // to 0..31 to stay defined; a shift of 32 or more leaves
+                // nothing, forced below.
+                let shift = self.s.m.bin(c, Bin::Sub, one, e);
+                let sh = self.s.m.bin(c, Bin::And, shift, k31);
+                let m = self.s.m.bin(c, Bin::And, x, mmask);
+                let m = self.s.m.bin(c, Bin::Or, m, least);
+                let q = self.s.m.bin(c, Bin::LShr, m, sh);
+                let pow = self.s.m.bin(c, Bin::Shl, one, sh);
+                let mask = self.s.m.bin(c, Bin::Sub, pow, one);
+                let rest = self.s.m.bin(c, Bin::And, m, mask);
+                let half = self.s.m.bin(c, Bin::LShr, pow, one);
+                let past = self.s.m.cmp(c, pred::IUGT, rest, half);
+                let tie = self.s.m.cmp(c, pred::EQ, rest, half);
+                let odd = self.s.m.bin(c, Bin::And, q, one);
+                let odd = self.s.m.cmp(c, pred::NE, odd, zero);
+                let tie = self.s.m.bin(c, Bin::And, tie, odd);
+                let up = self.s.m.bin(c, Bin::Or, past, tie);
+                let up = self.s.m.select(c, up, one, zero);
+                let q = self.s.m.bin(c, Bin::Add, q, up);
+                let deep = self.s.m.cmp(c, pred::IUGE, shift, k32);
+                let q = self.s.m.select(c, deep, zero, q);
+                let den = self.s.m.bin(c, Bin::Or, sg, q);
+                let r = self.s.m.select(c, under, den, normal);
+                let r = self.s.m.select(c, over, inf, r);
+                let r = self.s.m.select(c, special, x, r);
+                let r = self.s.m.select(c, dead, sg, r);
+                let r = self.as_float(r);
                 float(self, r)
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
