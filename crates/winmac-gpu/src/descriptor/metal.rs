@@ -103,6 +103,10 @@ struct SlotMeta {
     /// mac: the shadow typed view the entry names, counted as shown by this slot ([`ShadowHold`]); none unless
     /// the shadows' uses are counted ([`shadow_uses_on`]).
     shadow: Option<ShadowHold>,
+    /// mac: the view is of a mip handle: which texture its levels are (`mipcard::shown_and_ident`), and whether
+    /// the handle showed none yet (the entry made is null).
+    mip_ident: u64,
+    mip_null: bool,
 }
 
 /// `WINMAC_METAL_VIEW_CACHE=1`: the entries made
@@ -417,6 +421,9 @@ pub(crate) struct MetalHeap {
     /// shadows' uses are counted ([`shadow_uses_on`]). Written under the slot's stripe lock, by [`forget_uses`]
     /// and when the heap goes.
     slot_shadows: Box<[std::sync::atomic::AtomicUsize]>,
+    /// mac: the [`SlotMeta::mip_ident`] of the mip handle texture each slot shows (0: none or another view);
+    /// empty for samplers. Written under the slot's stripe lock.
+    slot_mip_idents: Box<[AtomicU64]>,
 }
 
 // SAFETY: the entries are plain memory written slot by slot; the handle is a
@@ -491,6 +498,7 @@ impl MetalHeap {
             texback_slots: RwLock::new(HashMap::new()),
             texback_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             late_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            slot_mip_idents: if sampler { Box::default() } else { (0..count).map(|_| AtomicU64::new(0)).collect() },
             slot_shadows: if !sampler && (cfg!(test) || shadow_uses_on()) {
                 (0..count).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect()
             } else {
@@ -978,6 +986,29 @@ impl MetalHeap {
             Some(v) => entry(v, self.sampler, &mut meta),
             None => unwritten(self.sampler),
         };
+        // mac (`WINMAC_METAL_MIP_KEEP`, on): a view of a mip handle that shows no texture yet, in a slot showing
+        // another level set of the same texture, keeps that one until the handle's exchange writes the slot again
+        // ([`remake_mip`]) instead of reading zeros meanwhile (black, and see-through where alpha is tested).
+        let keep = mip_keep_on()
+            && keeps_level_set(
+                meta.mip_null,
+                meta.mip_ident,
+                had_tex,
+                self.slot_mip_idents.get(idx_u).map_or(0, |s| s.load(Ordering::Relaxed)),
+                self.late_bits[idx_u >> 6].load(Ordering::Acquire) & bit != 0,
+            )
+            && match stripe.get(&index) {
+                Some(old) => {
+                    meta.texture = Some(old.clone());
+                    meta.level = self.slot_levels[idx_u].load(Ordering::Relaxed);
+                    true
+                }
+                None => false,
+            };
+        if keep {
+            MIP_KEPT.fetch_add(1, Ordering::Relaxed);
+        }
+        let mip_ident = if keep || !meta.mip_null { meta.mip_ident } else { 0 };
         self.show_shadow(idx_u, meta.shadow.take());
         let revisit = meta.revisit;
         let new_tex = meta.texture;
@@ -1068,7 +1099,13 @@ impl MetalHeap {
             self.texback_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index);
             self.texback_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
         }
-        self.set(index, entry, late, old_tex.as_ref());
+        // A kept slot's entry is the one it holds: not written again.
+        if !keep {
+            self.set(index, entry, late, old_tex.as_ref());
+        }
+        if let Some(s) = self.slot_mip_idents.get(idx_u) {
+            s.store(mip_ident, Ordering::Relaxed);
+        }
         if let Some((_, addresses, _)) = &self.memory {
             // SAFETY: the view addresses hold 16 bytes per slot.
             unsafe { addresses.at.cast::<[u32; 4]>().add(idx_u).write(words) };
@@ -1221,6 +1258,9 @@ impl MetalHeap {
     /// one, and `old`, the texture it views, until then.
     fn set(&self, index: u32, entry: Entry, late: bool, old: Option<&Arc<crate::metal::texture::MetalTexture>>) {
         let i = index as usize;
+        if let Some(s) = self.slot_mip_idents.get(i) {
+            s.store(0, Ordering::Relaxed);
+        }
         let bit = 1u64 << (i & 63);
         if !late && self.late_bits[i >> 6].load(Ordering::Acquire) & bit == 0 {
             // SAFETY: inside our entries.
@@ -1259,6 +1299,9 @@ impl MetalHeap {
             }
             let mut meta = SlotMeta::default();
             let entry = entry(view, self.sampler, &mut meta);
+            if let Some(s) = self.slot_mip_idents.get(i) {
+                s.store(if meta.mip_null { 0 } else { meta.mip_ident }, Ordering::Relaxed);
+            }
             self.show_shadow(i, meta.shadow.take());
             let old = match meta.texture {
                 Some(t) => {
@@ -1789,7 +1832,12 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
                 // its texture changes ([`remake_mip`]).
                 meta.mip = address;
                 let words: Option<&[u32; 10]> = desc[..10].try_into().ok();
-                let made = crate::metal::mipcard::shown(address).and_then(|t| {
+                let (shown, ident, stood) = crate::metal::mipcard::shown_and_ident(address, mip_keep_on());
+                meta.mip_ident = ident;
+                if stood {
+                    MIP_STOOD_IN.fetch_add(1, Ordering::Relaxed);
+                }
+                let made = shown.and_then(|t| {
                     let held = t.drop;
                     let mut e = texture_entry_of(t, std::ptr::null(), words, *unordered, meta)?;
                     // Diagnostics (`WINMAC_MIPS_VIEW_FLOOR=<n>`, unset: 0): the view shows no level
@@ -1806,6 +1854,9 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
                 match made {
                     Some(e) => e,
                     None => {
+                        MIP_NULLS.fetch_add(1, Ordering::Relaxed);
+                        meta.mip_null = true;
+                        crate::metal::mipcard::note_null(address);
                         meta.texture = None;
                         meta.depth = None;
                         null_view(words, *unordered)
@@ -1948,6 +1999,65 @@ fn null_texture(kind: u64, dxgi: u32, _unordered: bool) -> Option<u64> {
 /// Views of memory the title placed itself with no title texture there
 /// (`host::placed_texture`): counted, the first few logged.
 static PLACED_MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// mac: slots made null because the mip handle they view showed no texture yet (they read zeros, black, until
+/// the handle's first change completes and [`remake_mip`] writes them again).
+static MIP_NULLS: AtomicU64 = AtomicU64::new(0);
+
+/// mac: of [`MIP_NULLS`], slots that kept the other level set of the same texture they showed instead
+/// (`WINMAC_METAL_MIP_KEEP`).
+static MIP_KEPT: AtomicU64 = AtomicU64::new(0);
+
+/// mac: views of a mip handle showing no texture yet that took the texture another handle of the same texture
+/// shows (another level set of it) instead of a null (`WINMAC_METAL_MIP_KEEP`).
+static MIP_STOOD_IN: AtomicU64 = AtomicU64::new(0);
+
+/// mac: whether a slot keeps the texture it shows for a view of a mip handle (`WINMAC_METAL_MIP_KEEP`): the view's
+/// handle shows none yet (`null`), its texture is known (`ident`, 0: not), the slot shows a texture, the texture of
+/// the same `ident` (`slot_ident`), and has no late entry still to write (whose order a kept entry would break).
+fn keeps_level_set(null: bool, ident: u64, had_tex: bool, slot_ident: u64, late: bool) -> bool {
+    null && ident != 0 && had_tex && slot_ident == ident && !late
+}
+
+/// mac: `WINMAC_METAL_MIP_KEEP` (on; `0` off): see `write_view_in_stripe`.
+fn mip_keep_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("WINMAC_METAL_MIP_KEEP").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "WINMAC_METAL_MIP_KEEP: a slot made at a mip handle with no texture yet shows another level set of the same texture, the one another handle shows or the one the slot showed");
+        on
+    })
+}
+
+/// mac: one line with the frame summary when slots were made null since the last (`MIP_NULLS`,
+/// `PLACED_MISSES`): the views that read black until their texture is there, to match with black flashes.
+pub(crate) fn null_views_log(frames: f64) {
+    static LAST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    let now = [
+        MIP_NULLS.load(Ordering::Relaxed),
+        PLACED_MISSES.load(Ordering::Relaxed),
+        MIP_KEPT.load(Ordering::Relaxed),
+        MIP_STOOD_IN.load(Ordering::Relaxed),
+    ];
+    let d: Vec<u64> = now.iter().zip(&LAST).map(|(&n, l)| n - l.swap(n, Ordering::Relaxed)).collect();
+    let w = crate::metal::mipcard::take_null_waits();
+    if d.iter().any(|&n| n > 0) {
+        tracing::info!(
+            "metal null views: {:.1} slots a frame made at a mip handle showing no texture yet ({} of them kept the same texture's other levels instead), {} took another handle's levels of the same texture, {:.1} placed views with no texture ({} and {} since the last line); handles that then showed one, by frames null: 0 {}, 1 {}, 2-3 {}, 4-15 {}, 16+ {}",
+            d[0] as f64 / frames.max(1.0),
+            d[2],
+            d[3],
+            d[1] as f64 / frames.max(1.0),
+            d[0],
+            d[1],
+            w[0],
+            w[1],
+            w[2],
+            w[3],
+            w[4]
+        );
+    }
+}
 
 fn note_placed_miss(resource: &[u32; 14], desc: &[u32; 16]) {
     if PLACED_MISSES.fetch_add(1, Ordering::Relaxed) < 6 {
@@ -3371,6 +3481,20 @@ fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
 
 #[cfg(test)]
 mod tests {
+    use super::keeps_level_set;
+
+    /// mac: a slot keeps its texture for a mip handle with none yet only when it shows the same texture of the
+    /// title's, and has no late entry to write.
+    #[test]
+    fn a_slot_keeps_only_the_same_textures_other_levels() {
+        assert!(keeps_level_set(true, 7, true, 7, false), "the same texture, nothing late");
+        assert!(!keeps_level_set(false, 7, true, 7, false), "the handle shows a texture: made as usual");
+        assert!(!keeps_level_set(true, 0, true, 0, false), "a handle of no known texture");
+        assert!(!keeps_level_set(true, 7, false, 7, false), "the slot shows no texture");
+        assert!(!keeps_level_set(true, 7, true, 8, false), "another texture in the slot");
+        assert!(!keeps_level_set(true, 7, true, 7, true), "a late entry still to write");
+    }
+
     use super::*;
 
     /// An amortized shard is swept again only after

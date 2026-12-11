@@ -543,10 +543,12 @@ fn insert(m: &mut Mips, record: Record) -> u64 {
             return HANDLE;
         }
     };
+    // mac: which texture the levels are, for a slot that showed another level set of it (`mipcard`, `ident`).
+    let ident = record.range.content.map_or(0, |c| (u64::from(c.path) << 32 | u64::from(c.index)) | 1 << 63);
     let slot = &mut m.slots[index as usize];
     slot.record = Some(record);
     let handle = handle_of(index, slot.generation);
-    mipcard::handle_made(handle);
+    mipcard::handle_made(handle, ident);
     handle
 }
 

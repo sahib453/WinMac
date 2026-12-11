@@ -209,11 +209,24 @@ type Slot = (u64, [u32; 14], [u32; 16]);
 #[derive(Default)]
 struct Entry {
     shown: Option<Arc<Hosted>>,
+    /// mac: the frame (plus one) a slot was first made null at this handle while it showed nothing; 0: none.
+    first_null: u64,
+    /// mac: which texture of the title's the handle's levels are (its mip file's path hash and texinfo index), 0
+    /// when it has no name: two handles with the same are two level sets of one texture.
+    ident: u64,
     /// By heap (its address) and index.
     slots: HashMap<(usize, u32), Slot>,
 }
 
 static REGISTRY: Mutex<Option<HashMap<u64, Entry>>> = Mutex::new(None);
+
+/// mac: by [`Entry::ident`], the handle that last began showing a texture of it. Taken under the registry's lock
+/// or alone, never the other way round.
+static BY_IDENT: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+
+fn with_by_ident<R>(f: impl FnOnce(&mut HashMap<u64, u64>) -> R) -> R {
+    f(BY_IDENT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new))
+}
 
 fn with_registry<R>(f: impl FnOnce(&mut HashMap<u64, Entry>) -> R) -> R {
     f(REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new))
@@ -221,9 +234,9 @@ fn with_registry<R>(f: impl FnOnce(&mut HashMap<u64, Entry>) -> R) -> R {
 
 /// `handle` is handed out: known from here on, showing nothing, so that a
 /// slot made at it before its first exchange is noted and written then.
-pub(crate) fn handle_made(handle: u64) {
+pub(crate) fn handle_made(handle: u64, ident: u64) {
     with_registry(|r| {
-        r.entry(handle).or_default();
+        r.entry(handle).or_default().ident = ident;
     });
 }
 
@@ -239,13 +252,71 @@ pub(crate) fn handle_shows(handle: u64, _key: [u32; 14], _first: u32, _shape: Ar
 /// `handle` is released: it shows nothing, and its slots are forgotten
 /// (each keeps the texture it shows until the title writes it again).
 pub(crate) fn handle_released(handle: u64) {
-    let gone = with_registry(|r| r.remove(&handle));
+    let gone = with_registry(|r| {
+        let gone = r.remove(&handle);
+        if let Some(e) = &gone
+            && e.ident != 0
+        {
+            with_by_ident(|b| {
+                if b.get(&e.ident) == Some(&handle) {
+                    b.remove(&e.ident);
+                }
+            });
+        }
+        gone
+    });
     drop(gone);
 }
 
-/// The texture `handle` shows now, for a slot's entry.
-pub(crate) fn shown(handle: u64) -> Option<Arc<MetalTexture>> {
-    with_registry(|r| r.get(&handle)?.shown.as_ref()?.texture().cloned())
+/// mac: a slot was made null at `handle` because it shows nothing yet (black until its first exchange).
+pub(crate) fn note_null(handle: u64) {
+    with_registry(|r| {
+        if let Some(e) = r.get_mut(&handle)
+            && e.first_null == 0
+        {
+            e.first_null = crate::frame::current() + 1;
+        }
+    });
+}
+
+/// mac: handles that first showed a texture after slots were made null at them, by the frames from the first
+/// such slot to the exchange: 0, 1, 2-3, 4-15, 16 and more.
+static NULL_WAITS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+fn note_null_wait(frames: u64) {
+    let bucket = match frames {
+        0 => 0,
+        1 => 1,
+        2..=3 => 2,
+        4..=15 => 3,
+        _ => 4,
+    };
+    NULL_WAITS[bucket].fetch_add(1, Relaxed);
+}
+
+/// mac: [`NULL_WAITS`] since the last call.
+pub(crate) fn take_null_waits() -> [u64; 5] {
+    std::array::from_fn(|i| NULL_WAITS[i].swap(0, Relaxed))
+}
+
+/// mac: the texture `handle` shows now (none before its first exchange) and its [`Entry::ident`]. With `stand_in`,
+/// a handle that shows none yet gets the texture another handle of the same texture of the title's shows (another
+/// level set of it), and says so (the third value).
+pub(crate) fn shown_and_ident(handle: u64, stand_in: bool) -> (Option<Arc<MetalTexture>>, u64, bool) {
+    with_registry(|r| {
+        let Some(e) = r.get(&handle) else { return (None, 0, false) };
+        let ident = e.ident;
+        if let Some(t) = e.shown.as_ref().and_then(|h| h.texture().cloned()) {
+            return (Some(t), ident, false);
+        }
+        if !stand_in || ident == 0 {
+            return (None, ident, false);
+        }
+        let other = with_by_ident(|b| b.get(&ident).copied());
+        let t = other.filter(|&o| o != handle).and_then(|o| r.get(&o)?.shown.as_ref()?.texture().cloned());
+        let stood = t.is_some();
+        (t, ident, stood)
+    })
 }
 
 /// Slot `index` of the heap at `heap` was made from record `key` as the view
@@ -304,6 +375,12 @@ pub(crate) fn drain(stream: &mut Stream) -> Vec<Staging> {
                     // Released since: nothing shows it.
                     None => Vec::new(),
                     Some(e) => {
+                        if e.shown.is_none() && e.first_null != 0 {
+                            note_null_wait(crate::frame::current().saturating_sub(e.first_null - 1));
+                        }
+                        if e.ident != 0 {
+                            with_by_ident(|b| b.insert(e.ident, handle));
+                        }
                         e.shown = Some(hosted);
                         e.slots.iter().map(|(&at, &slot)| (at, slot)).collect()
                     }
@@ -353,4 +430,36 @@ pub(crate) fn figures() -> String {
 pub(crate) fn view_floor() -> u32 {
     static FLOOR: OnceLock<u32> = OnceLock::new();
     *FLOOR.get_or_init(|| std::env::var("WINMAC_MIPS_VIEW_FLOOR").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// mac: the handle a texture's ident names is forgotten with it, and only by it.
+    #[test]
+    fn a_released_handle_leaves_the_ident_map_only_for_itself() {
+        let (a, b, ident) = (0x7_1000_0001_u64, 0x7_1000_0002_u64, 0x8000_00ab_0000_0003_u64);
+        handle_made(a, ident);
+        handle_made(b, ident);
+        with_by_ident(|m| m.insert(ident, b));
+        handle_released(a);
+        assert_eq!(with_by_ident(|m| m.get(&ident).copied()), Some(b), "another handle's release leaves it");
+        handle_released(b);
+        assert_eq!(with_by_ident(|m| m.get(&ident).copied()), None, "its own release forgets it");
+        let (shown, id, stood) = shown_and_ident(b, true);
+        assert!(shown.is_none() && id == 0 && !stood, "a released handle shows nothing");
+    }
+
+    /// mac: how long handles stayed null, by bucket.
+    #[test]
+    fn null_waits_are_bucketed_by_frames() {
+        let _ = take_null_waits();
+        for frames in [0, 1, 2, 3, 4, 15, 16, 900] {
+            note_null_wait(frames);
+        }
+        let w = take_null_waits();
+        // Other tests may add to the counts meanwhile: at least these.
+        assert!(w[0] >= 1 && w[1] >= 1 && w[2] >= 2 && w[3] >= 2 && w[4] >= 2, "{w:?}");
+    }
 }
