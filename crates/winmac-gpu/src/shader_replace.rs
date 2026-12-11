@@ -1096,7 +1096,7 @@ pub(crate) fn lists() -> Option<(u64, u64)> {
 /// For the Metal tests (`crate::metal::tests`): the translation `host` of a compute program with
 /// the container `bytes` in its code's place, checked and given its interface as [`apply`] does
 /// with a file of the folder.
-#[cfg(all(test, windows))]
+#[cfg(all(test, winmac_dxc_metal))]
 pub(crate) fn replaced_for_test(host: &HostShader, bytes: &[u8], layout_words: Option<u32>) -> Result<HostShader, String> {
     let bindings = checked(bytes, ShaderKind::Compute, "compute")?;
     let file = File {
@@ -1112,7 +1112,7 @@ pub(crate) fn replaced_for_test(host: &HostShader, bytes: &[u8], layout_words: O
 
 /// [`replaced_for_test`] for a container that traces: with the structure views `views` declares (a
 /// `.views` file's text), as where Metal structures are built.
-#[cfg(all(test, windows))]
+#[cfg(all(test, winmac_dxc_metal))]
 pub(crate) fn replaced_with_views_for_test(host: &HostShader, bytes: &[u8], layout_words: Option<u32>, views: &str) -> Result<HostShader, String> {
     let bindings = checked(bytes, ShaderKind::Compute, "compute")?;
     let (views, heap) = views_in(views)?;
