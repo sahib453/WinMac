@@ -199,7 +199,7 @@ const BUDGET_ASKED: u8 = 1;
 fn budget_from(from: u8) -> &'static str {
     match from {
         BUDGET_ASKED => "asked for at launch",
-        _ => "The title's own",
+        _ => "the title's own",
     }
 }
 
