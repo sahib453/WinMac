@@ -23,6 +23,10 @@ walkdir.workspace = true
 tracing.workspace = true
 
 [features]
+# mac: mimalloc as the global allocator (WinMac's own allocations; the title keeps its own heaps). Build with
+# --no-default-features to measure against the Wine heap.
+default = ["mimalloc"]
+mimalloc = ["winmac-gpu/mimalloc"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [

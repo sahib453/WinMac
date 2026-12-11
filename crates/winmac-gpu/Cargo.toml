@@ -15,6 +15,9 @@ anyhow.workspace = true
 winmac-formats.workspace = true
 winmac-shader = { workspace = true, features = ["host"] }
 winmac-metal-proto = { path = "../winmac-metal-proto" }
+# The runtime's global allocator under the heap profiler (feature `mimalloc`; MIT, Microsoft's mimalloc). Off: the
+# system allocator, which under Wine is the Wine heap.
+mimalloc = { version = "0.1", default-features = false, optional = true }
 
 [dev-dependencies]
 tracing-subscriber.workspace = true
@@ -29,6 +32,8 @@ diagnostics = []
 # A made-up frame run through the host layer, for the tests of the frame
 # recorder (`replay::testing`). Not in any build of the runtime.
 replay-testing = []
+# mac: mimalloc in place of the system allocator (`heapprof::HeapProfile`).
+mimalloc = ["dep:mimalloc"]
 
 [lints]
 workspace = true

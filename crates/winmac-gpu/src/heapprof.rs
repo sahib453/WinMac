@@ -10,7 +10,13 @@
 //! Nothing here allocates on the allocator's own paths: the tables are static, and a sampled
 //! block is found again at its free by its address. Off, a call costs one relaxed load.
 
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::{GlobalAlloc, Layout};
+
+/// The allocator under the profile: mimalloc with feature `mimalloc`, else the system one (the Wine heap).
+#[cfg(feature = "mimalloc")]
+use mimalloc::MiMalloc as System;
+#[cfg(not(feature = "mimalloc"))]
+use std::alloc::System;
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
