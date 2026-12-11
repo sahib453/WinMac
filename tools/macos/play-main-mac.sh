@@ -9,6 +9,12 @@ case "$exe" in /*) exe="Z:$(printf '%s' "$exe" | tr '/' '\\')" ;; esac
 # The BCPack tables file (WINMAC_BCPACK_TABLES, docs/tuning.md) the same way.
 case "${WINMAC_BCPACK_TABLES:-}" in /*) WINMAC_BCPACK_TABLES="Z:$(printf '%s' "$WINMAC_BCPACK_TABLES" | tr '/' '\\')"; export WINMAC_BCPACK_TABLES ;; esac
 d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
+# CrossOver Wine's msync: events and waits through Mach semaphores in the process instead of a round trip to the
+# wineserver each. The title wakes its job threads thousands of times a frame: walking the city on a 16 GB M5 its
+# SetEvent calls took ~47 ms of CPU a frame and the wineserver 20-47 % of a core; with msync the wineserver used
+# 0.5-1 %. WINEMSYNC=0 turns it off. A wineserver already running without it refuses a process with it: quit Wine
+# (wineserver -k) first.
+d WINEMSYNC 1
 # The title's own lighting on the Mac GPU's ray-tracing hardware (tools/macos/rays.sh): the stand-ins below
 # (WINMAC_AMBIENT, WINMAC_ALPHA_LIGHT, WINMAC_RAY_SKIP) left out, global illumination at medium, the upscaler at
 # balanced. Native Metal backend only (WINMAC_GPU=metal). Read first, so that its settings win over the stand-ins'.
