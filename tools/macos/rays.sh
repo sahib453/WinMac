@@ -18,6 +18,12 @@ if [ "${RAYS_PLUS:-}" = 1 ]; then
 else
   picked=$(ls "$replace_dir"/*.compute.views 2>/dev/null | sed 's|.*/||; s|\..*||' | paste -sd, -)
 fi
+# Eight more compute programs that do not trace are taken too where the folder holds a replacement for them.
+if [ "${RAYS_PLUS:-}" != 1 ] && [ -n "$picked" ]; then
+  for more in 34fb51b8a0312e82 2dc364df5d3278b8 940c2635dc1312f4 f0c91b4d2578f5bf 0908c3a85098c08c a25ed0e3d4d521ba eae3498e6553afa8 b1317a69b11072be; do
+    [ -f "$replace_dir/$more.compute.hlsl" ] && picked="$picked,$more"
+  done
+fi
 [ -n "$picked" ] && d WINMAC_SHADER_REPLACE "$picked"
 # With the console's structure builder not called, tracing counts as held back, so the launcher's WINMAC_RAY_SKIP
 # (default activate,shadow) would leave out the screen probes' ray choice in every frame; 0 runs it. And the two
