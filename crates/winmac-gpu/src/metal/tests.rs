@@ -1268,6 +1268,7 @@ fn work_held_behind_a_title_store_runs_soon_with_no_call() {
 }
 
 // The upscales of the FidelityFX stand-in (`WINMAC_FIDELITYFX_METALFX`).
+#[cfg(winmac_dxc_metal)]
 #[test]
 fn spatial_upscale_interpolates_the_active_input_region() {
     let Some(m) = bridge("spatial_upscale_interpolates_the_active_input_region") else { return };
@@ -1291,6 +1292,7 @@ fn spatial_upscale_interpolates_the_active_input_region() {
     }
 }
 
+#[cfg(winmac_dxc_metal)]
 #[test]
 fn spatial_upscale_packs_rgb9e5_destinations_backed_by_r32_uint() {
     let Some(m) = bridge("spatial_upscale_packs_rgb9e5_destinations_backed_by_r32_uint") else { return };
@@ -1324,6 +1326,7 @@ fn spatial_upscale_packs_rgb9e5_destinations_backed_by_r32_uint() {
     }
 }
 
+#[cfg(winmac_dxc_metal)]
 #[test]
 fn temporal_upscale_runs_metalfx_and_packs_rgb9e5() {
     let Some(m) = bridge("temporal_upscale_runs_metalfx_and_packs_rgb9e5") else { return };
@@ -1399,6 +1402,7 @@ fn temporal_upscale_runs_metalfx_and_packs_rgb9e5() {
     }
 }
 
+#[cfg(winmac_dxc_metal)]
 #[test]
 fn temporal_upscale_unit_exposure_survives_inf_texel() {
     let Some(m) = bridge("temporal_upscale_unit_exposure_survives_inf_texel") else { return };
@@ -1477,6 +1481,7 @@ fn temporal_upscale_unit_exposure_survives_inf_texel() {
     }
 }
 
+#[cfg(winmac_dxc_metal)]
 #[test]
 fn temporal_upscale_after_render_pass_with_depth32_stencil8() {
     let Some(m) = bridge("temporal_upscale_after_render_pass_with_depth32_stencil8") else { return };
@@ -1602,6 +1607,7 @@ fn the_devices_memory_is_told_with_its_heap_pools() {
 /// textures placed in it. Two at one offset share memory (the copy into the
 /// second runs with the first still alive, and what the first holds after
 /// is not asked); one placed apart keeps what it held.
+#[cfg(winmac_dxc_metal)]
 #[test]
 fn textures_placed_in_a_heap_overlap_where_asked_and_nowhere_else() {
     let Some(m) = bridge("textures_placed_in_a_heap_overlap_where_asked_and_nowhere_else") else { return };

@@ -578,7 +578,7 @@ impl MetalHeap {
     }
 
     /// Entry `index` as a test sets it, in place of a view of the title's.
-    #[cfg(test)]
+    #[cfg(all(test, winmac_dxc_metal))]
     pub(crate) fn set_for_test(&self, index: usize, entry: Entry) {
         assert!(index * size_of::<Entry>() < self.bytes);
         // SAFETY: inside the entries (checked); no GPU work reads them while a test writes.
