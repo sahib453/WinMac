@@ -332,6 +332,8 @@ mod mesh_probe_tests;
 mod mesh_size;
 #[cfg(all(test, target_os = "macos"))]
 mod msc_tests;
+#[cfg(test)]
+mod scalar_extra_tests;
 mod sampler;
 #[cfg(all(test, windows))]
 mod semantics_tests;
