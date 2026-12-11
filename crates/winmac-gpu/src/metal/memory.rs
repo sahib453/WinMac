@@ -1350,6 +1350,12 @@ fn note_miss() {
     });
 }
 
+/// mac: pins `handle` as [`translate`] does when it finds it (a slot written from a kept buffer entry, which skips
+/// the lookup).
+pub(crate) fn pin(handle: super::Handle) {
+    collect(handle);
+}
+
 fn collect(handle: super::Handle) {
     SINK.with(|s| {
         if let Some(pins) = s.borrow_mut().as_mut()

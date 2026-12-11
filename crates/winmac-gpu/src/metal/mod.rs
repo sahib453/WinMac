@@ -767,6 +767,8 @@ impl Metal {
             crate::texback::log(frames);
             crate::descriptor::metal::shadow_log(frames);
             crate::descriptor::metal::null_views_log(frames);
+            crate::descriptor::metal::make_kinds_log(frames);
+            crate::descriptor::metal::buffer_cache_log(frames);
             tracing::info!(
                 frame,
                 fps = format_args!("{:.2}", frames / seconds),
