@@ -67,6 +67,11 @@ d WINMAC_TIME_STEP_MAX 0.25;     d WINMAC_DESCRIPTOR_AS_DATA 1
 d WINMAC_PAD_REARM 1;            d WINMAC_PAD_RUMBLE 0
 d WINMAC_SLOT_STEPS batch;       d WINMAC_QUAD_SWAP 1
 d WINMAC_VETTED_PAGES 1;         d WINMAC_WATCH_RUNS 1
+# A lighter world: half the title's crowd and traffic densities, and the distance its world's detail is drawn to at
+# 0.7 of the title's own. Fewer people and vehicles, and far things appear later. 1 for each gives the title's own
+# back (a density at 1 still has its getters detoured); empty places nothing.
+d WINMAC_CROWD_DENSITY 0.5;      d WINMAC_TRAFFIC_DENSITY 0.5
+d WINMAC_DRAW_SCALE 0.7
 # Presses Enter on the first screens (20, 30 and 40 s in). Set WINMAC_KEYS= to turn it off.
 d WINMAC_KEYS 20:Enter,30:Enter,40:Enter
 # Series S profile (--console series-s): show the world's plane, with the subtitles drawn over it.

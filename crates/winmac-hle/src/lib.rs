@@ -13,6 +13,7 @@
 
 mod host;
 pub mod modules;
+pub mod population;
 mod registry;
 pub mod runtime;
 pub mod settings;
