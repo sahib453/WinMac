@@ -517,6 +517,8 @@ pub fn run(
     if let Some(line) = winmac_gpu::profile::start(titled) {
         println!("profile        {line}");
     }
+    // Optional external `.asi`/`.dll` plugins (`WINMAC_MODS_DIR`); off when unset.
+    crate::mods::load_from_env();
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main
