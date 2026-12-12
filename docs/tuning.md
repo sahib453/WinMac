@@ -161,6 +161,7 @@ If memory is tight or textures turn to coloured noise:
 | `WINMAC_METALFX_FG_CLEAN` | `1` | Motion-vector clean-up for frame generation |
 | `WINMAC_METAL_RETINA` | `1` | Draws at the display's own pixels. `0` if you get a black window |
 | `WINMAC_METAL_PRESENT_FILTER` | `nearest` | `linear` or `metalfx` scaling to the window |
+| `WINMAC_METAL_ASPECT_16_9` | `0` | `1` fits a 16:9 picture into the window or fullscreen area and fills the unused area with black. Use with a 16:9 output size. |
 | `WINMAC_METAL_FPS_OVERLAY` | on | `0` hides the counter; `WINMAC_METAL_HUD_SCALE=1..6` sizes it |
 | `WINMAC_METAL_NO_APP_NAP` | `1` | Keeps macOS App Nap away from the game's process only |
 | `WINMAC_METAL_BUFFER_CACHE` | `1` | Keeps buffer view entries per recording thread while nothing moves; `0` off |
