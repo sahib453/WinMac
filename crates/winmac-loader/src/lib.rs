@@ -27,6 +27,8 @@ pub mod descriptor_sites;
 #[cfg(windows)]
 mod after;
 #[cfg(windows)]
+pub mod callhook;
+#[cfg(windows)]
 pub mod detour;
 pub mod relocate;
 #[cfg(windows)]
@@ -100,6 +102,7 @@ pub use threads::{disable_thread_calls, in_title_image};
 pub use thunks::{UnimplementedPolicy, unimplemented_call_count};
 #[cfg(windows)]
 pub use windows::{
+    SlotError,
     BindReport, LoadedImage, MissingImport, WithTitleDlls, load, load_title_dll, load_title_dlls,
 };
 

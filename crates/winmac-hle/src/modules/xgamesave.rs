@@ -968,6 +968,9 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
 
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
     let hr = get(update).map_or(E_INVALIDARG, Update::submit);
+    // mac: every save the title asks for is in the log, with what became of it.
+    let container = get(update).map_or("", |u| u.name.as_str());
+    tracing::info!(container, hr = format_args!("{hr:#010x}"), "game save: the title submitted an update");
     xasync::finished(block, (&raw const SUBMIT).cast(), hr)
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {

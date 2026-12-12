@@ -138,6 +138,23 @@ fn ours_status(target: Target) -> String {
     }
 }
 
+/// Moves option `key` `by` choices along, as the menu would (written to the file, in effect at once); from
+/// default it starts at 1x. False if there is no settings file in this run.
+pub(crate) fn step(key: &str, by: isize) -> bool {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else {
+        return false;
+    };
+    let Some(o) = s.opts.iter().position(|o| o.def.key == key) else {
+        return false;
+    };
+    let choices = s.opts[o].def.choices;
+    let from = s.opts[o].wanted.or_else(|| choices.iter().position(|c| (c.value - 1.0).abs() < 1e-4)).unwrap_or(0);
+    let to = from.saturating_add_signed(by).min(choices.len() - 1);
+    menu::change(s, o, Some(to));
+    true
+}
+
 /// Writes the file's text, through a new file put in its place.
 fn save(path: &Path, text: &str) -> std::io::Result<()> {
     let new = path.with_extension("ini.new");
