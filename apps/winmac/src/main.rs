@@ -10,6 +10,8 @@ mod inspect;
 // The title's mip streaming replaced whole (`WINMAC_MIPS_ON_CARD`).
 #[cfg(windows)]
 mod mips;
+#[cfg(any(windows, test))]
+mod mods;
 #[cfg(windows)]
 mod prebuild;
 mod replay;
