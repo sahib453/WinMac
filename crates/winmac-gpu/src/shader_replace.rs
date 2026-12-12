@@ -965,7 +965,11 @@ pub fn apply(hash: &str, stage: &str, host: &HostShader) -> Option<(HostShader, 
 /// the file cannot take the translation's place.
 fn replaced(host: &HostShader, file: &File, layout_words: Option<u32>) -> Result<HostShader, String> {
     let structures = crate::mac_switches::metal_rt();
-    replaced_with(host, file, layout_words, structures, structures && crate::metal::rt::positions_on())
+    #[cfg(windows)]
+    let positions = structures && crate::metal::rt::positions_on();
+    #[cfg(not(windows))]
+    let positions = false;
+    replaced_with(host, file, layout_words, structures, positions)
 }
 
 /// [`replaced`], with whether Metal structures are built (`WINMAC_METAL_RT=1`). A replacement
