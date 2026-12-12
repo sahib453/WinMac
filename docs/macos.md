@@ -81,17 +81,17 @@ After LARP's "Classic PC" profile, for the title's **Default** controller scheme
 | Left / right button, or X / Z | Shoot / aim (RT / LT) |
 | 1 to 8 (top row or keypad) | Weapon wheel slot |
 | Tab (held) + mouse | Weapon wheel; middle click or Q turns its page |
-| Scroll wheel | Cycle weapons (d-pad left / right) |
-| Shift / Space / Left Ctrl | Sprint (L3) / jump (A) / crouch (B) |
+| Scroll wheel | Cycle weapons (d-pad left / right); while aiming, zoom |
+| Shift / Space / C or Left Ctrl | Sprint (L3) / jump (A) / crouch (B) |
 | F or E | Interact, enter or leave a vehicle (Y) |
 | Q or middle click | Cover (RB) |
 | B | Melee (X) |
 | R or Mouse5, Mouse4 (held) + mouse | Right / left stick drag, for puzzles |
 | Alt (held) + mouse | Mouse as the right stick, for minigames |
-| C / Caps Lock | Look behind (R3) / focus (L3+R3) |
+| N / Caps Lock | Look behind (R3) / focus (L3+R3) |
 | V or M, Esc or P | View, menu |
 | T or arrows | D-pad |
-| `[` / `]` | Mouse look slower / faster |
+| `[` / `]` | Mouse look slower / faster (the F10 Controls page's speed; aim speed, zoom and more are there too) |
 
 **At the wheel** (car, boat, bike): W / S gas / brake, A / D steer, Space handbrake, Shift / Ctrl lean, left button shoot (RB), G horn, Q radio, H headlights. F5 switches back to the on-foot keys.
 
@@ -99,7 +99,7 @@ After LARP's "Classic PC" profile, for the title's **Default** controller scheme
 
 **Map:** the mouse pans, the wheel zooms, left click A, right click B, middle click X.
 
-Every binding, and the options (`sensitivity`, `ads_sensitivity`, `invert_y`, `wheel_invert`, `keyboard_driving`, `vehicle_auto_center`, `walk_scale`, `soft_trigger_scale`, `lmb_melee`, `wheel_radial_panels`, `stick_drag_range`, `flight_mouse`), are in `controls.ini` in WinMac's data folder, written on the first start. `WINMAC_WHEEL_SLOTS` reorders the number keys' slots (angles clockwise from the top). Driving, flying, the direct camera and the map need build 1.0.2.1.
+Every binding, and the options (`sensitivity`, `ads_sensitivity`, `invert_y`, `wheel_invert`, `keyboard_driving`, `vehicle_auto_center`, `walk_scale`, `soft_trigger_scale`, `lmb_melee`, `wheel_radial_panels`, `stick_drag_range`, `flight_mouse`, `scroll_zoom`), are in `controls.ini` in WinMac's data folder, written on the first start. `WINMAC_WHEEL_SLOTS` reorders the number keys' slots (angles clockwise from the top). Driving, flying, the direct camera and the map need build 1.0.2.1.
 
 ### Legacy layout (`WINMAC_KEYMAP=legacy`, or no `WINMAC_KEYMAP`)
 

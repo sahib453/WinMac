@@ -15,11 +15,13 @@
 use std::sync::LazyLock;
 
 use super::bind::Bindings;
+use super::controls;
 use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
     RIGHT_STICK, UP, VIEW, X, Y,
 };
 use crate::modules::title_controls::Title;
+use crate::settings::options::Control;
 
 const MOUSE_LEFT: u8 = 0x01;
 const MOUSE_RIGHT: u8 = 0x02;
@@ -85,6 +87,9 @@ const POINT_AT: u64 = 200_000;
 const RELEASE_AT: u64 = 500_000;
 const DONE_AT: u64 = 580_000;
 
+/// How long one notch of the scroll wheel holds the zoom stick, in µs.
+const ZOOM_NOTCH: u64 = 150_000;
+
 /// Mouse counts from the wheel's centre to a full stick.
 const WHEEL_RANGE: f32 = 120.0;
 /// Mouse counts per poll that are a full stick on the map and in flight.
@@ -113,6 +118,8 @@ pub(super) struct Play {
     right_drag: Option<(f32, f32)>,
     /// F5: the on-foot keys at the wheel and in the pilot's seat.
     on_foot_keys: bool,
+    /// The zoom the scroll wheel asked for: the stick's way and until when.
+    zoom: (f32, u64),
 }
 
 /// A stick from a place in the unit square: its direction, past the title's dead zone.
@@ -151,7 +158,8 @@ impl Play {
             self.on_foot_keys = !self.on_foot_keys;
         }
         for (vk, factor) in [(BRACKET_LEFT, 1.0 / 1.15), (BRACKET_RIGHT, 1.15)] {
-            if pressed(vk) {
+            // The settings menu's speed, where there is one (it is saved); else the file's, for this run.
+            if pressed(vk) && !crate::settings::step("mouse_speed", if factor > 1.0 { 1 } else { -1 }) {
                 let speed = (self.bindings.option("sensitivity") * factor).clamp(0.05, 10.0);
                 self.bindings.set_option("sensitivity", speed);
                 tracing::info!(speed, "controls: mouse look speed");
@@ -173,7 +181,8 @@ impl Play {
         let mouse_stick = (pad.right_x, pad.right_y);
 
         let flying = title.flying && !self.on_foot_keys;
-        let driving = title.driving && !self.on_foot_keys && map.option("keyboard_driving") != 0.0;
+        let option = |control, name| controls::value(control, map.option(name));
+        let driving = title.driving && !self.on_foot_keys && option(Control::KeyboardDriving, "keyboard_driving") != 0.0;
         let tab = held("weapon_wheel");
         let mut look = Look {
             paused: false,
@@ -259,7 +268,7 @@ impl Play {
         }
         // The scroll wheel cycles weapons; over the open wheel it can turn its pages instead.
         let mut scroll = scroll;
-        if map.option("wheel_invert") != 0.0 {
+        if option(Control::WheelInvert, "wheel_invert") != 0.0 {
             scroll = (if scroll & LEFT != 0 { RIGHT } else { 0 })
                 | (if scroll & RIGHT != 0 { LEFT } else { 0 });
         }
@@ -270,6 +279,17 @@ impl Play {
                 } else {
                     0
                 });
+        }
+        // Aiming on foot, a notch is a short push of the left stick (up zooms in), not a change of weapon.
+        if held("aim_key") && !driving && !flying && !tab && option(Control::ScrollZoom, "scroll_zoom") != 0.0 {
+            if scroll != 0 {
+                let way = if scroll & LEFT != 0 { 1.0 } else { -1.0 };
+                let from = if self.zoom.0 == way { self.zoom.1.max(now) } else { now };
+                self.zoom = (way, from + ZOOM_NOTCH);
+                scroll = 0;
+            }
+        } else {
+            self.zoom = (0.0, 0);
         }
         buttons |= scroll;
 
@@ -286,7 +306,7 @@ impl Play {
             left_x: axis("move_right", "move_left") * walk,
             left_y: axis("move_up", "move_down") * walk,
             right_x: mouse_stick.0,
-            right_y: if map.option("invert_y") != 0.0 {
+            right_y: if option(Control::InvertY, "invert_y") != 0.0 {
                 -mouse_stick.1
             } else {
                 mouse_stick.1
@@ -305,7 +325,10 @@ impl Play {
             out.right_trigger *= scale;
         }
         if out.left_trigger > 0.5 {
-            look.speed *= map.option("ads_sensitivity").clamp(0.1, 2.0);
+            look.speed *= option(Control::AimSpeed, "ads_sensitivity").clamp(0.1, 2.0);
+        }
+        if now < self.zoom.1 {
+            out.left_y = self.zoom.0;
         }
         if map.option("lmb_melee") != 0.0
             && title.unarmed
@@ -554,6 +577,24 @@ mod tests {
         let (pad, look) = play.apply(PadState::default(), &[b'R', b'Q'], FOOT, (0.0, 0.0), 0);
         assert_eq!((pad.buttons, look.speed), (B, 2.0));
         assert_eq!(Bindings::parse(&Bindings::template()).keys("jump"), [b'B']);
+    }
+
+    #[test]
+    fn scrolling_while_aiming_zooms_and_keeps_the_weapon() {
+        let mut play = Play::default();
+        let notch = PadState { buttons: LEFT, ..Default::default() };
+        let (pad, _) = play.apply(notch, &[MOUSE_RIGHT], FOOT, (0.0, 0.0), 0);
+        assert_eq!((pad.buttons, pad.left_y), (0, 1.0));
+        let (pad, _) = play.apply(PadState::default(), &[MOUSE_RIGHT], FOOT, (0.0, 0.0), ZOOM_NOTCH);
+        assert_eq!(pad.left_y, 0.0);
+        let (pad, _) = play.apply(notch, &[], FOOT, (0.0, 0.0), 2 * ZOOM_NOTCH);
+        assert_eq!((pad.buttons, pad.left_y), (LEFT, 0.0));
+    }
+
+    #[test]
+    fn c_crouches() {
+        let (pad, _) = poll(&[b'C'], FOOT);
+        assert_eq!(pad.buttons, B);
     }
 
     #[test]

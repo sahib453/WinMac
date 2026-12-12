@@ -35,6 +35,18 @@ pub enum Target {
 pub enum Control {
     /// The mouse look's speed (`WINMAC_MOUSE_SENS`).
     MouseSpeed,
+    /// The look's speed while aiming, over the mouse look's (`controls.ini` `ads_sensitivity`).
+    AimSpeed,
+    /// `controls.ini` `invert_y`.
+    InvertY,
+    /// The scroll wheel zooms while aiming (`controls.ini` `scroll_zoom`).
+    ScrollZoom,
+    /// `controls.ini` `wheel_invert`.
+    WheelInvert,
+    /// `controls.ini` `keyboard_driving`.
+    KeyboardDriving,
+    /// `controls.ini` `vehicle_auto_center`.
+    AutoCenter,
 }
 
 /// When a changed value takes effect.
@@ -132,9 +144,63 @@ pub const SETTINGS: &[Setting] = &[
         key: "mouse_speed",
         page: Page::Controls,
         label: "Mouse look speed",
-        about: "How fast the camera turns with the mouse or the trackpad. Default 1x (WINMAC_MOUSE_SENS).",
+        about: "How fast the camera turns with the mouse or the trackpad. The [ and ] keys step it in play.",
         target: Target::Control(Control::MouseSpeed),
-        choices: &[c("0.5x", 0.5), c("0.75x", 0.75), c("1x", 1.0), c("1.25x", 1.25), c("1.5x", 1.5), c("2x", 2.0), c("3x", 3.0)],
+        choices: &[c("0.1x", 0.1), c("0.25x", 0.25), c("0.5x", 0.5), c("0.75x", 0.75), c("1x", 1.0), c("1.25x", 1.25), c("1.5x", 1.5), c("2x", 2.0), c("3x", 3.0)],
+        when: When::Now,
+    },
+    Setting {
+        key: "aim_speed",
+        page: Page::Controls,
+        label: "Aim speed",
+        about: "The mouse look's speed while aiming, over the mouse look speed.",
+        target: Target::Control(Control::AimSpeed),
+        choices: &[c("0.25x", 0.25), c("0.5x", 0.5), c("0.75x", 0.75), c("1x", 1.0), c("1.25x", 1.25), c("1.5x", 1.5)],
+        when: When::Now,
+    },
+    Setting {
+        key: "scroll_zoom",
+        page: Page::Controls,
+        label: "Scroll to zoom when aiming",
+        about: "Holding aim, the scroll wheel zooms in and out in place of changing weapons.",
+        target: Target::Control(Control::ScrollZoom),
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "invert_y",
+        page: Page::Controls,
+        label: "Invert mouse up / down",
+        about: "Mouse up looks down.",
+        target: Target::Control(Control::InvertY),
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "wheel_invert",
+        page: Page::Controls,
+        label: "Reverse scroll wheel",
+        about: "The scroll wheel's two directions swapped, for zoom and for changing weapons.",
+        target: Target::Control(Control::WheelInvert),
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "keyboard_driving",
+        page: Page::Controls,
+        label: "Driving keys",
+        about: "At the wheel, W / S are gas and brake and the left button shoots.",
+        target: Target::Control(Control::KeyboardDriving),
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "vehicle_auto_center",
+        page: Page::Controls,
+        label: "Vehicle camera re-centres",
+        about: "Off: in a vehicle the camera stays where you left it.",
+        target: Target::Control(Control::AutoCenter),
+        choices: SWITCH,
         when: When::Now,
     },
 ];

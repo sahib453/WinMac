@@ -24,14 +24,14 @@ pub(super) const ACTIONS: &[(&str, &str)] = &[
     ("confirm", "ENTER"),
     ("jump", "B"),
     ("crouch", "SHIFT"),
-    ("reload", "CTRL"),
+    ("reload", "C, CTRL"),
     ("cancel", "BACKSPACE"),
     ("enter_vehicle", "F, E"),
     ("interact", "none"),
     ("melee", "none"),
     ("weapon_wheel", "TAB"),
     ("cover", "Q, MOUSE3"),
-    ("look_behind", "C"),
+    ("look_behind", "N"),
     ("focus", "CAPSLOCK"),
     ("view", "V, M"),
     ("menu", "ESC"),
@@ -75,6 +75,7 @@ pub(super) const OPTIONS: &[(&str, f32)] = &[
     ("wheel_radial_panels", 0.0),
     ("stick_drag_range", 400.0),
     ("flight_mouse", 0.0),
+    ("scroll_zoom", 1.0),
 ];
 
 /// The virtual key of a binding's name; the mouse's buttons are the Windows codes 1, 2, 4, 5, 6.

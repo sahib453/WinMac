@@ -865,13 +865,10 @@ impl State {
         let (mut pad, look) = self.play.apply(mouse, &down, title, take_motion(), now);
         #[cfg(windows)]
         {
-            let option = |name| self.play.bindings.option(name);
-            crate::modules::title_controls::set_look(
-                look.paused,
-                look.speed,
-                option("invert_y") != 0.0,
-            );
-            crate::modules::title_controls::set_auto_center(option("vehicle_auto_center") != 0.0);
+            use crate::settings::options::Control;
+            let option = |control, name| controls::value(control, self.play.bindings.option(name)) != 0.0;
+            crate::modules::title_controls::set_look(look.paused, look.speed, option(Control::InvertY, "invert_y"));
+            crate::modules::title_controls::set_auto_center(option(Control::AutoCenter, "vehicle_auto_center"));
         }
         #[cfg(not(windows))]
         let _ = look;
@@ -2896,10 +2893,10 @@ mod tests {
     fn pc_keymap_leaves_scripted_keys_on_the_old_table() {
         let (hub, _host) = fake();
         let mut state = hub.state();
-        // Tab and C held by the host: LB and look behind (R3) in the PC layout; scripted Tab is View, scripted C the
+        // Tab and C held by the host: LB and crouch (B) in the PC layout; scripted Tab is View, scripted C the
         // right trigger, as run scripts have them.
         let host_only = state.keyboard_pad_as(&[key(0x09), key(b'C')], &[], 1, true);
-        assert_eq!(host_only.buttons, LEFT_SHOULDER | RIGHT_STICK);
+        assert_eq!(host_only.buttons, LEFT_SHOULDER | B);
         assert_eq!(host_only.right_trigger, 0.0);
         let scripted = state.keyboard_pad_as(&[key(0x09), key(b'C')], &[0x09, b'C'], 2, true);
         assert_eq!(scripted.buttons, VIEW);
