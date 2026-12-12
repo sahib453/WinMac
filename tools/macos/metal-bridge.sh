@@ -1436,28 +1436,28 @@ static id<MTLTexture> fx_in, fx_out;
 static NSUInteger fx_iw, fx_ih, fx_ow, fx_oh;
 static MTLPixelFormat fx_ifmt, fx_ofmt;
 static int fx_failed;
-static id<MTLTexture> fx_prepare(id<MTLTexture> plane, id<MTLTexture> target)
+static id<MTLTexture> fx_prepare(id<MTLTexture> plane, MTLPixelFormat format, NSUInteger width, NSUInteger height)
 {
-    if (fx_failed || plane.width > target.width || plane.height > target.height) return nil;
-    if (fx_scaler && fx_iw == plane.width && fx_ih == plane.height && fx_ow == target.width && fx_oh == target.height &&
-        fx_ifmt == plane.pixelFormat && fx_ofmt == target.pixelFormat)
+    if (fx_failed || plane.width > width || plane.height > height) return nil;
+    if (fx_scaler && fx_iw == plane.width && fx_ih == plane.height && fx_ow == width && fx_oh == height &&
+        fx_ifmt == plane.pixelFormat && fx_ofmt == format)
         return fx_out;
     fx_scaler = nil; fx_in = nil; fx_out = nil;
     if (![MTLFXSpatialScalerDescriptor supportsDevice:device]) { fx_failed = 1; fprintf(stderr, "winmac_metal: MetalFX spatial scaler not supported here\n"); return nil; }
     MTLFXSpatialScalerDescriptor *d = [MTLFXSpatialScalerDescriptor new];
     d.inputWidth = plane.width; d.inputHeight = plane.height;
-    d.outputWidth = target.width; d.outputHeight = target.height;
-    d.colorTextureFormat = plane.pixelFormat; d.outputTextureFormat = target.pixelFormat;
+    d.outputWidth = width; d.outputHeight = height;
+    d.colorTextureFormat = plane.pixelFormat; d.outputTextureFormat = format;
     d.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
     id<MTLFXSpatialScaler> s = [d newSpatialScalerWithDevice:device];
-    if (!s) { fx_failed = 1; fprintf(stderr, "winmac_metal: MetalFX spatial scaler refused %lux%lu format %lu -> %lux%lu format %lu\n", (unsigned long)plane.width, (unsigned long)plane.height, (unsigned long)plane.pixelFormat, (unsigned long)target.width, (unsigned long)target.height, (unsigned long)target.pixelFormat); return nil; }
+    if (!s) { fx_failed = 1; fprintf(stderr, "winmac_metal: MetalFX spatial scaler refused %lux%lu format %lu -> %lux%lu format %lu\n", (unsigned long)plane.width, (unsigned long)plane.height, (unsigned long)plane.pixelFormat, (unsigned long)width, (unsigned long)height, (unsigned long)format); return nil; }
     MTLTextureDescriptor *ti = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:plane.pixelFormat width:plane.width height:plane.height mipmapped:NO];
     ti.storageMode = MTLStorageModePrivate; ti.usage = s.colorTextureUsage | MTLTextureUsageShaderRead;
-    MTLTextureDescriptor *to = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:target.pixelFormat width:target.width height:target.height mipmapped:NO];
+    MTLTextureDescriptor *to = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:width height:height mipmapped:NO];
     to.storageMode = MTLStorageModePrivate; to.usage = s.outputTextureUsage | MTLTextureUsageShaderRead;
     fx_in = [device newTextureWithDescriptor:ti]; fx_out = [device newTextureWithDescriptor:to];
     if (!fx_in || !fx_out) { fx_failed = 1; fx_in = nil; fx_out = nil; return nil; }
-    fx_scaler = s; fx_iw = plane.width; fx_ih = plane.height; fx_ow = target.width; fx_oh = target.height; fx_ifmt = plane.pixelFormat; fx_ofmt = target.pixelFormat;
+    fx_scaler = s; fx_iw = plane.width; fx_ih = plane.height; fx_ow = width; fx_oh = height; fx_ifmt = plane.pixelFormat; fx_ofmt = format;
     fprintf(stderr, "winmac_metal: MetalFX spatial scaler %lux%lu -> %lux%lu\n", (unsigned long)fx_iw, (unsigned long)fx_ih, (unsigned long)fx_ow, (unsigned long)fx_oh);
     return fx_out;
 }
@@ -1867,15 +1867,15 @@ static NTSTATUS panel(void *p)
     return 0;
 }
 
-// The panels shown, over the picture in `target`: the counter's vertex program places each by its rectangle.
-static void draw_panels(id<MTLRenderCommandEncoder> encoder, id<MTLTexture> target)
+// Draw panels over the picture using the counter's vertex program to position them.
+static void draw_panels(id<MTLRenderCommandEncoder> encoder, MTLViewport viewport)
 {
     if ((!panels_shown && !rt_view_tex) || !panel_pipeline) return;
     for (int i = 0; i <= PANELS; i++) {
         // After the panels, the structure view's map: top left, 16 pixels in.
         id<MTLTexture> t = i < PANELS ? panel_tex[i] : rt_view_tex;
         if (!t) continue;
-        float tw = (float)target.width, th = (float)target.height, w = (float)t.width, h = (float)t.height;
+        float tw = (float)viewport.width, th = (float)viewport.height, w = (float)t.width, h = (float)t.height;
         float inset = i < PANELS ? (float)panel_inset[i] : 16.0f;
         struct fps_hud_uniform u;
         memset(&u, 0, sizeof u);
@@ -2135,6 +2135,22 @@ static void frame_levels(id<MTLCommandBuffer> commands, id<MTLTexture> plane)
     }];
 }
 
+// Fit the 16:9 picture to the drawable so this also works in Wine's borderless fullscreen.
+static MTLViewport picture_viewport(NSUInteger width, NSUInteger height, BOOL fit)
+{
+    double w = width, h = height;
+    if (fit && width * 9 > height * 16) w = fmax(1, floor(h * 16 / 9));
+    if (fit && width * 9 < height * 16) h = fmax(1, floor(w * 9 / 16));
+    return (MTLViewport){ floor((width - w) / 2), floor((height - h) / 2), w, h, 0, 1 };
+}
+
+static void set_picture_viewport(id<MTLRenderCommandEncoder> encoder, MTLViewport viewport)
+{
+    [encoder setViewport:viewport];
+    // The fullscreen triangle extends outside its viewport before clipping.
+    [encoder setScissorRect:(MTLScissorRect){ viewport.originX, viewport.originY, viewport.width, viewport.height }];
+}
+
 // `pipes_left` and `pipes_done`: the PE side's pipeline queue, for the counter's shader rows.
 struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns, pipes_left, pipes_done; };
 static NTSTATUS present(void *p)
@@ -2163,12 +2179,18 @@ static NTSTATUS present(void *p)
             return 0;
         }
         id<MTLTexture> target = drawable.texture;
+        const char *fit_env = getenv("WINMAC_METAL_ASPECT_16_9");
+        BOOL fit = fit_env && strcmp(fit_env, "1") == 0;
+        MTLViewport viewport = picture_viewport(target.width, target.height, fit);
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = target;
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
         id<MTLRenderPipelineState> pipeline = a->texture ? make_present_pipeline() : nil;
         if (!pipeline && (fps_overlay_enabled() || panels_shown)) make_present_pipeline();
-        if (pipeline) {
+        if (fit) {
+            pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+            pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+        } else if (pipeline) {
             pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
         } else {
             double f = (double)(a->frame % 240) / 240.0;
@@ -2321,8 +2343,11 @@ static NTSTATUS present(void *p)
                                 MTLRenderPassDescriptor *ipass = [MTLRenderPassDescriptor renderPassDescriptor];
                                 ipass.colorAttachments[0].texture = itarget;
                                 ipass.colorAttachments[0].storeAction = MTLStoreActionStore;
-                                ipass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                                ipass.colorAttachments[0].loadAction = fit ? MTLLoadActionClear : MTLLoadActionDontCare;
+                                if (fit) ipass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+                                MTLViewport iviewport = picture_viewport(itarget.width, itarget.height, fit);
                                 id<MTLRenderCommandEncoder> ienc = [cb_interp renderCommandEncoderWithDescriptor:ipass];
+                                if (fit) set_picture_viewport(ienc, iviewport);
                                 [ienc waitForFence:fence beforeStages:MTLRenderStageFragment];
                                 [ienc setRenderPipelineState:(filter == 1 && present_linear_pipeline) ? present_linear_pipeline : pipeline];
                                 [ienc setFragmentTexture:out_c atIndex:0];
@@ -2339,7 +2364,7 @@ static NTSTATUS present(void *p)
                                     [ienc setFragmentBytes:&fg_hud_last length:sizeof(fg_hud_last) atIndex:0];
                                     [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
                                 }
-                                draw_panels(ienc, itarget);
+                                draw_panels(ienc, iviewport);
                                 [ienc updateFence:fence afterStages:MTLRenderStageFragment];
                                 [ienc endEncoding];
 
@@ -2414,7 +2439,7 @@ static NTSTATUS present(void *p)
             [sblit endEncoding];
         }
         id<MTLTexture> plane = pipeline ? present_src : nil;
-        id<MTLTexture> scaled = (filter == 2 && plane) ? fx_prepare(plane, target) : nil;
+        id<MTLTexture> scaled = (filter == 2 && plane) ? fx_prepare(plane, target.pixelFormat, viewport.width, viewport.height) : nil;
         if (scaled) {
             id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
             [blit waitForFence:fence];
@@ -2426,6 +2451,7 @@ static NTSTATUS present(void *p)
             [fx_scaler encodeToCommandBuffer:commands];
         }
         id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+        if (fit) set_picture_viewport(encoder, viewport);
         // After every encoder submitted before it, and before the next frame
         // overwrites the presented texture (all untracked).
         [encoder waitForFence:fence beforeStages:MTLRenderStageFragment];
@@ -2441,14 +2467,14 @@ static NTSTATUS present(void *p)
         }
         if (fps_overlay_enabled() && fps_hud_pipeline) {
             struct fps_hud_uniform hud;
-            fill_fps_hud(&hud, (float)target.width, (float)target.height, mfx_fg_enabled && mfx_fg_ok);
+            fill_fps_hud(&hud, (float)viewport.width, (float)viewport.height, mfx_fg_enabled && mfx_fg_ok);
             fg_hud_last = hud; fg_hud_saved = 1;
             [encoder setRenderPipelineState:fps_hud_pipeline];
             [encoder setVertexBytes:&hud length:sizeof(hud) atIndex:0];
             [encoder setFragmentBytes:&hud length:sizeof(hud) atIndex:0];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
         }
-        draw_panels(encoder, target);
+        draw_panels(encoder, viewport);
         [encoder updateFence:fence afterStages:MTLRenderStageFragment];
         [encoder endEncoding];
         int lv_frame = frame_levels_on() && pipeline && plane;
