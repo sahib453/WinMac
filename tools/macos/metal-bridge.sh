@@ -57,6 +57,7 @@ dll="$out/x86_64-windows/winmac_metal.dll"
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 typedef uint32_t NTSTATUS;
@@ -89,6 +90,26 @@ static _Atomic u64 archive_dirty_count, archive_save_scheduled;
 static int gpu_family;
 static id<MTLBuffer> ambient_cells, ambient_points;
 
+// The converter library's identity (WINMAC_MSC_LIB: its path, size and
+// modification time, as winmac-metal-host's conversion cache names it), so a
+// new D3DMetal converts and compiles into a cache of its own.
+static const char *converter_id(void)
+{
+    static char hex[17];
+    const char *path = getenv("WINMAC_MSC_LIB");
+    struct stat st;
+    if (!path || stat(path, &st) != 0) return "none";
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    CC_SHA256_Update(&ctx, path, (CC_LONG)strlen(path));
+    uint64_t parts[3] = {(uint64_t)st.st_size, (uint64_t)st.st_mtimespec.tv_sec, (uint64_t)st.st_mtimespec.tv_nsec};
+    CC_SHA256_Update(&ctx, parts, sizeof(parts));
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+    for (int i = 0; i < 8; i++) snprintf(hex + i * 2, 3, "%02x", digest[i]);
+    return hex;
+}
+
 static void init_cache(void)
 {
     for (gpu_family = 1010; gpu_family > 1001 && ![device supportsFamily:(MTLGPUFamily)gpu_family]; gpu_family--) {}
@@ -105,7 +126,7 @@ static void init_cache(void)
     buf[o] = 0;
     if (buf[0] != '/') return;
     NSString *base = [NSString stringWithUTF8String:buf];
-    NSString *tag = [NSString stringWithFormat:@"metal-cache-v1-f%d", gpu_family];
+    NSString *tag = [NSString stringWithFormat:@"metal-cache-v1-f%d-%s", gpu_family, converter_id()];
     NSString *root = [base stringByAppendingPathComponent:tag];
     ir_cache_dir = [root stringByAppendingPathComponent:@"ir"];
     archive_path = [root stringByAppendingPathComponent:@"pipelines.metallib"];
