@@ -57,6 +57,7 @@ dll="$out/x86_64-windows/winmac_metal.dll"
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 typedef uint32_t NTSTATUS;
@@ -89,6 +90,26 @@ static _Atomic u64 archive_dirty_count, archive_save_scheduled;
 static int gpu_family;
 static id<MTLBuffer> ambient_cells, ambient_points;
 
+// The converter library's identity (WINMAC_MSC_LIB: its path, size and
+// modification time, as winmac-metal-host's conversion cache names it), so a
+// new D3DMetal converts and compiles into a cache of its own.
+static const char *converter_id(void)
+{
+    static char hex[17];
+    const char *path = getenv("WINMAC_MSC_LIB");
+    struct stat st;
+    if (!path || stat(path, &st) != 0) return "none";
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    CC_SHA256_Update(&ctx, path, (CC_LONG)strlen(path));
+    uint64_t parts[3] = {(uint64_t)st.st_size, (uint64_t)st.st_mtimespec.tv_sec, (uint64_t)st.st_mtimespec.tv_nsec};
+    CC_SHA256_Update(&ctx, parts, sizeof(parts));
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+    for (int i = 0; i < 8; i++) snprintf(hex + i * 2, 3, "%02x", digest[i]);
+    return hex;
+}
+
 static void init_cache(void)
 {
     for (gpu_family = 1010; gpu_family > 1001 && ![device supportsFamily:(MTLGPUFamily)gpu_family]; gpu_family--) {}
@@ -105,7 +126,7 @@ static void init_cache(void)
     buf[o] = 0;
     if (buf[0] != '/') return;
     NSString *base = [NSString stringWithUTF8String:buf];
-    NSString *tag = [NSString stringWithFormat:@"metal-cache-v1-f%d", gpu_family];
+    NSString *tag = [NSString stringWithFormat:@"metal-cache-v1-f%d-%s", gpu_family, converter_id()];
     NSString *root = [base stringByAppendingPathComponent:tag];
     ir_cache_dir = [root stringByAppendingPathComponent:@"ir"];
     archive_path = [root stringByAppendingPathComponent:@"pipelines.metallib"];
@@ -2696,6 +2717,28 @@ static struct {
     void (*ShaderDetection)(IRCompiler *, bool);
 } ir;
 static pthread_mutex_t converter_lock = PTHREAD_MUTEX_INITIALIZER;
+// mac: one conversion at a time. D3DMetal's converter (GPTK 4.0 beta 4) gave
+// damaged libraries when several workers converted at once: on an M5 Pro under
+// macOS 27.2, a start that handed ~3000 early pipelines to the workers had
+// ~1150 refused ("Failed to materializeAll", "unlowered function call to
+// air.sample_.v4f32") and drew a black screen; one at a time, none was refused.
+// WINMAC_MSC_SERIAL=0 lets conversions overlap again.
+static pthread_mutex_t convert_lock = PTHREAD_MUTEX_INITIALIZER;
+static int convert_serial(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("WINMAC_MSC_SERIAL"); on = !(e && strcmp(e, "0") == 0); }
+    return on;
+}
+static void convert_enter(void) { if (convert_serial()) pthread_mutex_lock(&convert_lock); }
+static void convert_leave(void) { if (convert_serial()) pthread_mutex_unlock(&convert_lock); }
+// An early start (bit 32 of a pipeline's `kind`) takes its programs from the
+// IR cache only: a program not there is not converted, and the pipeline comes
+// back with `ok` 2, to be made when a draw asks for it. Otherwise a start with
+// a cold IR cache and a long early list queues thousands of conversions, one
+// at a time, ahead of the programs its first frames draw with.
+#define ONLY_CACHED (1ull << 32)
+static _Thread_local int only_cached, not_cached;
 
 static int load_converter(char *err, size_t errlen)
 {
@@ -2900,14 +2943,21 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
     }
 
     // 3. Cache miss: run Apple's DXIL-to-Metal-IR converter.
+    if (!library && only_cached) {
+        not_cached = 1;
+        snprintf(err, errlen, "not in the IR cache");
+        return nil;
+    }
     if (!library) {
         if (!load_converter(err, errlen)) return nil;
+        convert_enter();
         IRCompiler *compiler = ir.CompilerCreate();
         configure(compiler);
         if (dual) {
             if (!ir.DualSource) {
                 snprintf(err, errlen, "this converter has no dual-source blending");
                 ir.CompilerDestroy(compiler);
+                convert_leave();
                 return nil;
             }
             // IRDualSourceBlendingConfigurationForceEnabled.
@@ -2917,6 +2967,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
             if (!ir.EnableEmulation || !ir.HasGeometryShader || !ir.InputTopology) {
                 snprintf(err, errlen, "this converter has no geometry emulation");
                 ir.CompilerDestroy(compiler);
+                convert_leave();
                 return nil;
             }
             ir.EnableEmulation(compiler, true);
@@ -2939,6 +2990,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
             if (e) ir.ErrorDestroy(e);
             if (in) ir.ObjectDestroy(in);
             ir.CompilerDestroy(compiler);
+            convert_leave();
             return nil;
         }
         int stage = ir.ObjectStage(out);
@@ -2964,6 +3016,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
         ir.ObjectDestroy(out);
         ir.ObjectDestroy(in);
         ir.CompilerDestroy(compiler);
+        convert_leave();
         if (!bytes) {
             snprintf(err, errlen, "no metallib for stage %d", stage);
             return nil;
@@ -3129,6 +3182,9 @@ static void conc_drop(u64 handle)
 static NTSTATUS make_pipeline(void *p)
 {
     struct pipeline_args *a = p;
+    only_cached = (a->kind & ONLY_CACHED) != 0;
+    not_cached = 0;
+    a->kind &= ~ONLY_CACHED;
     if (a->kind != 0) {
         SAY(a->err, "pipeline kind %llu: use the graphics entry", a->kind);
         return 0;
@@ -3138,7 +3194,10 @@ static NTSTATUS make_pipeline(void *p)
         NSString *json = nil;
         id<MTLFunction> function = convert(a->dxil, a->len, a->err, sizeof(a->err), &json);
         a->convert_us = (now_ns() - t) / 1000;
-        if (!function) return 0;
+        if (!function) {
+            a->ok = not_cached ? 2 : 0;
+            return 0;
+        }
         three(json, "tg_size", &a->threads_x);
         t = now_ns();
         NSError *error = nil;
@@ -3218,6 +3277,9 @@ struct graphics_args {
 static NTSTATUS make_graphics(void *p)
 {
     struct graphics_args *a = p;
+    only_cached = (a->kind & ONLY_CACHED) != 0;
+    not_cached = 0;
+    a->kind &= ~ONLY_CACHED;
     @autoreleasepool {
         u64 t = now_ns();
         NSString *json = nil;
@@ -3240,7 +3302,10 @@ static NTSTATUS make_graphics(void *p)
         id<MTLFunction> fragment = first && (a->kind != 3 || geometry) && a->fragment
             ? convert_as(a->fragment, a->fragment_len, PLAIN, NULL, dual, a->err, sizeof(a->err), NULL) : nil;
         a->convert_us = (now_ns() - t) / 1000;
-        if (!first || (a->kind == 3 && !geometry) || (a->fragment && !fragment)) return 0;
+        if (!first || (a->kind == 3 && !geometry) || (a->fragment && !fragment)) {
+            a->ok = not_cached ? 2 : 0;
+            return 0;
+        }
             t = now_ns();
             NSError *error = nil;
             id<MTLRenderPipelineState> pipeline = nil;

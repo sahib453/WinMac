@@ -13,6 +13,10 @@ d WINMAC_GPU metal
 d WINMAC_METAL_DLL "Z:$(echo "$REPO" | tr '/' '\\')\\target\\$BRIDGE_DIR\\x86_64-windows\\winmac_metal.dll"
 export WINEDLLPATH="$REPO/target/$BRIDGE_DIR:${WINEDLLPATH:-}"
 d WINMAC_MSC_LIB "$REPO/target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
+# The bridge's IR cache (programs converted for Metal) and Metal binary archive, kept across starts. Unset, the bridge
+# keeps neither, since WINMAC_CACHE_DIR is a Windows path: every start converted and compiled each program again on
+# first use (the "Shaders N left" counter ran through the intro on every start), and early starts found nothing cached.
+d WINMAC_METAL_CACHE "$REPO/target/metal-cache"
 d WINMAC_NATIVE_CLEAR_LOOPS 1
 d WINMAC_NATIVE_SSE4A 1
 d WINMAC_METAL_MEMLOG 1

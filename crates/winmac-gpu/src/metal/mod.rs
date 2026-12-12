@@ -35,6 +35,40 @@ use bridge::{
 pub(crate) use bridge::{DepthArgs, SamplerArgs, TextureArgs, VertexInput, ViewArgs, blend_word};
 pub(crate) use stream::{Handle, Stream};
 
+thread_local! {
+    /// Within [`only_cached`]: pipelines take their programs from the IR
+    /// cache only, and whether one was refused for that.
+    static ONLY_CACHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static NOT_CACHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with this thread's pipelines made from the library's IR cache
+/// only: a pipeline with a program not there is refused, and the second
+/// value is true, instead of converting it.
+pub(crate) fn only_cached<T>(f: impl FnOnce() -> T) -> (T, bool) {
+    ONLY_CACHED.set(true);
+    NOT_CACHED.set(false);
+    let made = f();
+    ONLY_CACHED.set(false);
+    (made, NOT_CACHED.take())
+}
+
+/// The bridge's `kind` bit for [`only_cached`], and whether `ok` says the
+/// IR cache lacked a program.
+fn cached_kind() -> u64 {
+    if ONLY_CACHED.get() { bridge::ONLY_CACHED } else { 0 }
+}
+/// Within [`only_cached`]: whether a pipeline was refused for a program
+/// not in the IR cache (no refusal to report).
+pub(crate) fn not_cached() -> bool {
+    NOT_CACHED.get()
+}
+fn note_not_cached(ok: u64) {
+    if ok == 2 {
+        NOT_CACHED.set(true);
+    }
+}
+
 /// Whether `WINMAC_GPU=metal` asks for this backend (read once).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -278,7 +312,7 @@ impl Metal {
     /// signature.
     pub(crate) fn compute_pipeline(&self, dxil: &[u8]) -> Result<ComputePipeline, String> {
         let mut a = PipelineArgs {
-            kind: 0,
+            kind: cached_kind(),
             dxil: dxil.as_ptr() as u64,
             len: dxil.len() as u64,
             ok: 0,
@@ -290,7 +324,8 @@ impl Metal {
         };
         // SAFETY: the entry's struct; `dxil` outlives the call.
         unsafe { self.bridge.call(Call::Pipeline, &mut a) };
-        if a.ok == 0 {
+        note_not_cached(a.ok);
+        if a.ok != 1 {
             return Err(bridge::text(&a.err));
         }
         tracing::debug!(convert_us = a.convert_us, build_us = a.build_us, "metal: compute pipeline");
@@ -318,7 +353,7 @@ impl Metal {
         };
         let mesh = kind == 2;
         let mut a = bridge::GraphicsArgs {
-            kind,
+            kind: kind | cached_kind(),
             first: first.as_ptr() as u64,
             first_len: first.len() as u64,
             geometry: geometry.map_or(0, |g| g.as_ptr() as u64),
@@ -343,7 +378,8 @@ impl Metal {
         };
         // SAFETY: the entry's struct; the containers outlive the call.
         unsafe { self.bridge.call(Call::Graphics, &mut a) };
-        if a.ok == 0 {
+        note_not_cached(a.ok);
+        if a.ok != 1 {
             return Err(bridge::text(&a.err));
         }
         tracing::debug!(convert_us = a.convert_us, build_us = a.build_us, mesh, "metal: render pipeline");

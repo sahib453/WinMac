@@ -374,6 +374,7 @@ impl MetalPipeline {
                     static_samplers: compute_samplers,
                 }))
                 }
+                Err(_) if crate::metal::not_cached() => None,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "metal: compute pipeline refused");
                     refuse(2, "compute pipeline", shaders)
@@ -426,6 +427,7 @@ impl MetalPipeline {
         };
         let pipeline = match m.render_pipeline(first, fragment, &targets, &inputs) {
             Ok(p) => p,
+            Err(_) if crate::metal::not_cached() => return None,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "metal: render pipeline refused");
                 return refuse(2, "render pipeline", shaders);

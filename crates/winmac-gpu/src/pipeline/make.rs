@@ -40,6 +40,9 @@ pub(crate) struct Pending {
     /// whether a worker took it (it may be in both queues).
     now: AtomicBool,
     taken: AtomicBool,
+    /// Queued by [`early`] and not since asked for: on Metal it is made only
+    /// if the bridge's IR cache holds its programs.
+    early: AtomicBool,
     /// The first title frame a use waited for it (`WINMAC_LIVE_BUDGET`); `u64::MAX` before.
     first_wait_frame: AtomicU64,
     made: OnceLock<Option<HostPipeline>>,
@@ -89,6 +92,7 @@ impl Pending {
             queued: AtomicBool::new(false),
             now: AtomicBool::new(false),
             taken: AtomicBool::new(false),
+            early: AtomicBool::new(false),
             first_wait_frame: AtomicU64::new(u64::MAX),
             made,
             metal: OnceLock::new(),
@@ -98,32 +102,35 @@ impl Pending {
     }
 
     fn make(&self) {
-        self.made.get_or_init(|| {
-            let (started, cpu) = (Instant::now(), super::thread_cpu());
-            if crate::metal::on() {
-                let made = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    super::metal::MetalPipeline::new(&self.shaders, self.graphics.as_deref())
-                })) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        let msg = e
-                            .downcast_ref::<&str>()
-                            .copied()
-                            .or_else(|| e.downcast_ref::<String>().map(String::as_str))
-                            .unwrap_or("?");
-                        tracing::error!(shaders = ?self.shaders, panic = msg, "metal pipeline panicked");
-                        None
-                    }
-                };
-                tracing::debug!(
-                    shaders = ?self.shaders,
-                    ms = started.elapsed().as_millis() as u64,
-                    made = made.is_some(),
-                    "metal pipeline made"
-                );
-                let _ = self.metal.set(made);
-                return None;
+        self.make_with(false);
+    }
+
+    /// Makes the pipeline; with `only_cached` (an early start on Metal) from
+    /// the bridge's IR cache only: false, and nothing made, if one of its
+    /// programs is not there.
+    fn make_with(&self, only_cached: bool) -> bool {
+        if crate::metal::on() && self.made.get().is_none() {
+            let started = Instant::now();
+            let (made, not_cached) = if only_cached {
+                crate::metal::only_cached(|| self.new_metal())
+            } else {
+                (self.new_metal(), false)
+            };
+            if not_cached {
+                return false;
             }
+            tracing::debug!(
+                shaders = ?self.shaders,
+                ms = started.elapsed().as_millis() as u64,
+                made = made.is_some(),
+                "metal pipeline made"
+            );
+            let _ = self.metal.set(made);
+            let _ = self.made.set(None);
+        }
+        self.made.get_or_init(|| {
+            let cpu = super::thread_cpu();
+            let started = Instant::now();
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
             #[cfg(feature = "diagnostics")]
             log_built(&self.key);
@@ -140,6 +147,25 @@ impl Pending {
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
+        true
+    }
+
+    /// The Metal pipeline, `None` if refused (or if making it panicked).
+    fn new_metal(&self) -> Option<super::metal::MetalPipeline> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::metal::MetalPipeline::new(&self.shaders, self.graphics.as_deref())
+        })) {
+            Ok(m) => m,
+            Err(e) => {
+                let msg = e
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| e.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("?");
+                tracing::error!(shaders = ?self.shaders, panic = msg, "metal pipeline panicked");
+                None
+            }
+        }
     }
 }
 
@@ -277,6 +303,10 @@ static WAITING: AtomicU64 = AtomicU64::new(0);
 /// Pipelines made so far this run (the FPS counter's shader rows).
 static MADE: AtomicU64 = AtomicU64::new(0);
 
+/// Early starts left for a draw because the bridge's IR cache lacked a
+/// program (Metal).
+static NOT_CACHED: AtomicU64 = AtomicU64::new(0);
+
 /// Pipelines made so far this run, for the FPS counter.
 pub(crate) fn made_so_far() -> u64 {
     MADE.load(Ordering::Relaxed)
@@ -324,6 +354,7 @@ pub(crate) fn ready_metal(p: &Arc<Pending>) -> Option<&super::metal::MetalPipeli
 
 /// Starts making `p` now, without waiting for it.
 pub(crate) fn begin(p: &Arc<Pending>) {
+    p.early.store(false, Ordering::Relaxed);
     if !p.shaders.is_empty() {
         start(p, false);
     }
@@ -365,7 +396,29 @@ pub(crate) fn early(p: &Arc<Pending>) {
     super::library::note_created(&p.key);
     if p.made.get().is_none() && !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
+        p.early.store(true, Ordering::Relaxed);
         start(p, false);
+    }
+}
+
+/// Whether a worker makes `p` from the bridge's IR cache only: an early
+/// start no draw has asked for yet. `WINMAC_EARLY_CACHED=0`: never.
+fn cached_only(p: &Pending) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var("WINMAC_EARLY_CACHED").as_deref() != Ok("0"));
+    p.early.swap(false, Ordering::Relaxed) && !p.now.load(Ordering::Relaxed) && on
+}
+
+/// `p`, an early start whose programs were not in the IR cache, waits for a
+/// draw to queue it ([`ready`]) as if never started; one a draw asked for
+/// meanwhile is queued again at once.
+fn left_for_draw(p: &Arc<Pending>) {
+    NOT_CACHED.fetch_add(1, Ordering::Relaxed);
+    WAITING.fetch_sub(1, Ordering::Relaxed);
+    p.taken.store(false, Ordering::Relaxed);
+    p.queued.store(false, Ordering::Relaxed);
+    if p.now.swap(false, Ordering::Relaxed) {
+        start(p, true);
     }
 }
 
@@ -529,7 +582,10 @@ fn work(kind: usize) {
         if p.taken.swap(true, Ordering::Relaxed) {
             continue; // its other queue entry
         }
-        p.make();
+        if !p.make_with(cached_only(&p)) {
+            left_for_draw(&p);
+            continue;
+        }
         MADE.fetch_add(1, Ordering::Relaxed);
         if p.screen {
             screen::made();
@@ -554,6 +610,7 @@ fn drained() {
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
+            early_not_cached = NOT_CACHED.load(Ordering::Relaxed),
             screen_passes = screen::total(),
             "host pipelines all made"
         );
@@ -614,6 +671,30 @@ mod tests {
         assert_eq!(enqueue(&r, false), None);
         // Counted as waiting by `enqueue`, never handed to a worker.
         WAITING.fetch_sub(3, Ordering::Relaxed);
+    }
+
+    /// An early start is made from the IR cache only until a draw asks for
+    /// it; one the cache could not make is queued again by the next draw.
+    #[test]
+    fn early_starts_not_cached_wait_for_a_draw() {
+        let p = Pending::new(Vec::new(), None, &[]);
+        p.early.store(true, Ordering::Relaxed);
+        assert_eq!(enqueue(&p, false), Some(false));
+        p.taken.store(true, Ordering::Relaxed);
+        assert!(cached_only(&p));
+        assert!(!cached_only(&p), "once");
+        let p = Arc::new(p);
+        left_for_draw(&p);
+        assert!(!p.queued.load(Ordering::Relaxed) && !p.taken.load(Ordering::Relaxed));
+        assert_eq!(enqueue(&p, true), Some(true));
+        let q = Pending::new(Vec::new(), None, &[]);
+        q.early.store(true, Ordering::Relaxed);
+        assert_eq!(enqueue(&q, false), Some(false));
+        assert_eq!(enqueue(&q, true), Some(true));
+        assert!(!cached_only(&q), "a draw asked for it");
+        // Counted as waiting by `enqueue`, never handed to a worker; `left_for_draw` took one off.
+        NOT_CACHED.fetch_sub(1, Ordering::Relaxed);
+        WAITING.fetch_sub(2, Ordering::Relaxed);
     }
 
     /// A first use queues the pipeline and, within the budget, gets the
