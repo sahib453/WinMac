@@ -118,6 +118,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use crate::metal::mipcard::{self, Hosted, Shape};
+#[cfg(windows)]
 use crate::metal::texture::Staging;
 
 /// The bit every handle has set and no address has.
@@ -406,6 +407,7 @@ static BUFFERS: AtomicU64 = AtomicU64::new(0);
 pub(crate) enum Op {
     /// Detiled levels into a change's texture: the staging memory (kept
     /// until the GPU has copied from it) and each piece's rows in it.
+    #[cfg(windows)]
     Upload { into: Arc<Hosted>, buffer: crate::metal::Handle, staging: Staging, pieces: Vec<Piece> },
     /// Levels a change keeps, from the texture the handle showed into the
     /// change's: (title level, slice).
@@ -1190,10 +1192,15 @@ fn detile(
     if parts.is_empty() {
         return d;
     }
+    #[cfg(windows)]
     let Some((buffer, data, staging)) = crate::metal::texture::stage(total as usize) else {
         add(NO_UPLOAD, 1);
         return d;
     };
+    // Native tests can detile into ordinary memory, but have no GPU to upload to.
+    #[cfg(not(windows))]
+    let mut scratch = vec![0u8; total as usize];
+    #[cfg(windows)]
     let mut made = Vec::with_capacity(parts.len());
     let slices: BTreeSet<u32> = parts.iter().map(|p| p.1).collect();
     for slice in slices {
@@ -1210,7 +1217,10 @@ fn detile(
             let size = (image * u64::from(depth)) as usize;
             // SAFETY: inside the staging memory, `total` bytes from `data`,
             // which nothing else names yet.
+            #[cfg(windows)]
             let linear = unsafe { std::slice::from_raw_parts_mut(data.add(at as usize), size) };
+            #[cfg(not(windows))]
+            let linear = &mut scratch[at as usize..][..size];
             if r.detile(bytes, level - shift, in_layout, linear, row as usize, image as usize).is_err() {
                 add(NOT_DETILED, 1);
                 continue;
@@ -1220,6 +1230,7 @@ fn detile(
                 d.hashes.push(((level, slice), piece_hash(linear)));
             }
             add(count, size as u64);
+            #[cfg(windows)]
             made.push(Piece { level, slice, offset: at, row, image, size: hosted.texels(level, depth) });
         }
         // The title's CPU reads level 0: a plain image of it, tight rows.
@@ -1233,6 +1244,7 @@ fn detile(
             }
         }
     }
+    #[cfg(windows)]
     if !made.is_empty() {
         d.upload = Some(Op::Upload { into: hosted.clone(), buffer, staging, pieces: made });
     }
@@ -1526,6 +1538,9 @@ impl Store {
         let frame = crate::frame::current();
         if self.looked != Some(frame) {
             self.looked = Some(frame);
+            #[cfg(not(windows))]
+            let target = 0;
+            #[cfg(windows)]
             let target = crate::metal::governor::figures().map_or(0, |f| f.target());
             self.limit = kept_limit(target, kept_cap());
         }
@@ -2026,6 +2041,18 @@ mod tests {
 
     fn range(kind: Kind, first: u32, size: u64) -> Range {
         Range { kind, texinfo: 0x1000, class: 7, desc: desc(), first, size, cpu_read: false, shifted: false, content: None }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn native_detiling_keeps_cpu_data_without_a_gpu_upload() {
+        let shape = mipcard::handle_shape(&desc(), 0).unwrap();
+        let hosted = Hosted::for_handle(&shape).unwrap();
+        let bytes = vec![0x5a; shape.layout().size as usize];
+        let d = detile(&shape, &hosted, (0, 1), 0, &bytes, true, None, DETILED_BYTES, false);
+        assert_eq!(d.done, [(0, 0)]);
+        assert_eq!(d.cpu, [(0, vec![0x5a; 64 * 64 * 8])]);
+        assert!(d.upload.is_none());
     }
 
     /// A change is complete only when it was issued and every byte of its

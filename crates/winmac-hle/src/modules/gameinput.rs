@@ -26,7 +26,6 @@ use crate::{HleExport, HleModule};
 #[path = "gameinput_mac.rs"]
 mod mac;
 // macOS port: the keyboard, mouse and trackpad controls now (the settings menu's Controls page over the launcher's).
-#[cfg(any(windows, test))]
 #[path = "gameinput_controls.rs"]
 pub(crate) mod controls;
 // macOS port: `WINMAC_KEYS=menu:<key>`, presses at the start screens by state.

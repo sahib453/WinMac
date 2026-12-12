@@ -127,7 +127,13 @@ mod native_format_reads;
 // over it; plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod native_write_dests;
+#[cfg(windows)]
 pub(crate) mod metal;
+// Native builds still exercise mip handles and their layouts, without the Wine bridge.
+#[cfg(not(windows))]
+mod metal {
+    pub(crate) mod mipcard;
+}
 // Streamed mip levels on the card only, under handles (`WINMAC_MIPS_ON_CARD`).
 pub mod mips;
 // mac: the settings menu's panel and what it changes while the title runs; plain std, so their tests run everywhere.

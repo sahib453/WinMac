@@ -30,8 +30,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use winmac_formats::texture::{Dimension, Layout};
 
+#[cfg(windows)]
 use super::Stream;
+#[cfg(windows)]
 use super::texture::{MetalTexture, Staging};
+#[cfg(windows)]
 use crate::mips::Op;
 use crate::resource::ResourceDesc;
 
@@ -115,6 +118,7 @@ pub(crate) struct Hosted {
     depth: u32,
     /// The bytes of its levels as they are uploaded.
     bytes: u64,
+    #[cfg(windows)]
     texture: OnceLock<Option<Arc<MetalTexture>>>,
 }
 
@@ -149,6 +153,7 @@ impl Hosted {
             height: l.desc.height,
             depth: if three_d { l.desc.depth.max(1) } else { 1 },
             bytes,
+            #[cfg(windows)]
             texture: OnceLock::new(),
         }))
     }
@@ -164,6 +169,7 @@ impl Hosted {
     }
 
     /// The Metal texture, made here if it is not yet; none: Metal made none.
+    #[cfg(windows)]
     pub(crate) fn texture(&self) -> Option<&Arc<MetalTexture>> {
         self.texture
             .get_or_init(|| {
@@ -184,7 +190,10 @@ impl Hosted {
 
     /// Whether Metal was asked for it and made none.
     pub(crate) fn unmade(&self) -> bool {
-        matches!(self.texture.get(), Some(None))
+        #[cfg(windows)]
+        { matches!(self.texture.get(), Some(None)) }
+        #[cfg(not(windows))]
+        { false }
     }
 
     /// Its bytes on the card; none for one Metal did not make.
@@ -193,6 +202,7 @@ impl Hosted {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Hosted {
     fn drop(&mut self) {
         if matches!(self.texture.get(), Some(Some(_))) {
@@ -302,6 +312,7 @@ pub(crate) fn take_null_waits() -> [u64; 5] {
 /// mac: the texture `handle` shows now (none before its first exchange) and its [`Entry::ident`]. With `stand_in`,
 /// a handle that shows none yet gets the texture another handle of the same texture of the title's shows (another
 /// level set of it), and says so (the third value).
+#[cfg(windows)]
 pub(crate) fn shown_and_ident(handle: u64, stand_in: bool) -> (Option<Arc<MetalTexture>>, u64, bool) {
     with_registry(|r| {
         let Some(e) = r.get(&handle) else { return (None, 0, false) };
@@ -339,6 +350,7 @@ static LINE_AT: AtomicU64 = AtomicU64::new(0);
 /// the slots showing the handle (queued for `take_late`, which the caller
 /// runs on the same stream after this). The staging memory to keep until
 /// the GPU ran the stream.
+#[cfg(windows)]
 pub(crate) fn drain(stream: &mut Stream) -> Vec<Staging> {
     let frame = crate::frame::current();
     let last = LINE_AT.load(Relaxed);
@@ -447,8 +459,12 @@ mod tests {
         assert_eq!(with_by_ident(|m| m.get(&ident).copied()), Some(b), "another handle's release leaves it");
         handle_released(b);
         assert_eq!(with_by_ident(|m| m.get(&ident).copied()), None, "its own release forgets it");
-        let (shown, id, stood) = shown_and_ident(b, true);
-        assert!(shown.is_none() && id == 0 && !stood, "a released handle shows nothing");
+        assert!(with_registry(|r| !r.contains_key(&b)));
+        #[cfg(windows)]
+        {
+            let (shown, id, stood) = shown_and_ident(b, true);
+            assert!(shown.is_none() && id == 0 && !stood, "a released handle shows nothing");
+        }
     }
 
     /// mac: how long handles stayed null, by bucket.
