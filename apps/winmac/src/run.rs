@@ -75,6 +75,8 @@ pub fn run(
     winmac_hle::modules::fidelityfx::use_host_dir(cfg.fidelityfx_dir.as_deref());
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = winmac_loader::prepare(&original)?;
+    // Which build this is, for what is known about one build only (the controls).
+    let build = blake3::hash(&original).to_hex();
     // The user's title profile, checked against this executable before the
     // image is mapped and any hook placed (winmac_core::profile). Nothing
     // reads it yet.
@@ -121,6 +123,9 @@ pub fn run(
     drop(prepared);
     winmac_hle::runtime::set_main_image(image.base());
     winmac_hle::runtime::set_image_path(image.base(), exe);
+    // Driving keys and direct mouse look (build 1.0.2.1 only). No title thread runs yet.
+    // SAFETY: `image` is the mapped title.
+    unsafe { winmac_hle::modules::title_controls::install(&build, image.base()) };
     // mac, diagnostics: every thread's stack while a frame is overdue
     // (`WINMAC_METAL_HITCH_STACKS` with `WINMAC_METAL_HITCH_MS`; off unless set).
     winmac_gpu::watch_hitches(winmac_loader::dump_stacks_now);

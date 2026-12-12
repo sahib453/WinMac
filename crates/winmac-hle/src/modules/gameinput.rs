@@ -22,6 +22,10 @@ use super::xasync::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+#[path = "gameinput_bind.rs"]
+mod bind;
+#[path = "gameinput_play.rs"]
+mod play;
 // macOS port: input switches of our own (`WINMAC_INPUT_*`), off by default.
 #[path = "gameinput_mac.rs"]
 mod mac;
@@ -180,35 +184,6 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
     (b'H', RIGHT_STICK),
 ];
 
-/// PC stand-in gamepad layout (`WINMAC_KEYMAP=pc`, on in `tools/macos/play-main-mac.sh`):
-/// WASD move / steer (Left Alt walks), Left Shift / Enter = A
-/// (sprint / confirm), Space = X (jump / handbrake), F = Y (enter vehicle), R / Backspace = B (reload / cancel), Tab =
-/// LB (weapon wheel), Q / E = RB (cover / interact), Left Ctrl / C = L3 (crouch / horn), Z / middle button = R3 (look
-/// behind), V = View (camera), Esc / P = Menu (pause), arrows = D-pad, left button = RT, right button = LT; I/J/K/L
-/// still swing the camera. Scripted keys (`WINMAC_KEYS`) keep the table above, so run scripts mean what they did.
-const PC_BUTTONS: [(u8, u32); 20] = [
-    (0x1B, MENU),           // Esc -> Pause
-    (b'P', MENU),           // P -> Pause
-    (b'V', VIEW),           // V -> Camera view
-    (0xA0, A),              // Left Shift -> Sprint / Confirm
-    (0xA1, A),              // Right Shift -> Sprint / Confirm
-    (0x0D, A),              // Enter -> Confirm
-    (b'R', B),              // R -> Reload / Cancel
-    (0x08, B),              // Backspace -> Cancel
-    (0x20, X),              // Space -> Jump / Handbrake
-    (b'F', Y),              // F -> Enter / Exit vehicle
-    (0x09, LEFT_SHOULDER),  // Tab -> Weapon wheel / LB
-    (b'Q', RIGHT_SHOULDER), // Q -> Cover / RB
-    (b'E', RIGHT_SHOULDER), // E -> Interact / RB
-    (0xA2, LEFT_STICK),     // Left Ctrl -> Crouch / Horn (L3)
-    (b'C', LEFT_STICK),     // C -> Crouch (L3)
-    (b'Z', RIGHT_STICK),    // Z -> Look behind (R3)
-    (0x26, UP),             // Arrows -> D-Pad
-    (0x28, DOWN),
-    (0x25, LEFT),
-    (0x27, RIGHT),
-];
-
 fn pc_keymap_enabled() -> bool {
     static PC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *PC.get_or_init(|| {
@@ -216,7 +191,7 @@ fn pc_keymap_enabled() -> bool {
             .ok()
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("pc"));
         if pc {
-            tracing::info!("keyboard: PC layout (WINMAC_KEYMAP=pc): WASD, Shift sprint, Space jump, F vehicle, mouse look");
+            tracing::info!("keyboard: PC layout (WINMAC_KEYMAP=pc), docs/macos.md");
         }
         pc
     })
@@ -284,9 +259,9 @@ fn mouse_velocity_stick(vx: f64, vy: f64, sens_mul: f64, deadzone: f64) -> (f32,
 #[cfg(any(windows, test))]
 fn scroll_pulse(scroll_y: f64, pending: &mut u32, last: &mut u32) -> u32 {
     if scroll_y > 0.0 {
-        *pending |= LEFT_SHOULDER;
+        *pending |= LEFT;
     } else if scroll_y < 0.0 {
-        *pending |= RIGHT_SHOULDER;
+        *pending |= RIGHT;
     }
     let out = *pending & !*last;
     *pending &= !out;
@@ -318,6 +293,19 @@ struct KeyState {
 }
 
 const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28);
+
+/// The mouse's travel not yet given to the weapon wheel, in the host's counts.
+static MOTION_DX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static MOTION_DY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// The mouse's buttons while it is captured: bits 0 left, 1 right, 2 middle, 3 back, 4 forward.
+static MOUSE_HELD: AtomicU32 = AtomicU32::new(0);
+
+fn take_motion() -> (f32, f32) {
+    (
+        MOTION_DX.swap(0, Ordering::Relaxed) as f32,
+        MOTION_DY.swap(0, Ordering::Relaxed) as f32,
+    )
+}
 
 /// Host input, or a fake in tests.
 trait Source: Send {
@@ -352,19 +340,14 @@ fn fallback_with(keys: &[KeyState], pc: bool) -> PadState {
         }
     };
     if pc {
-        let walk_scale = if on(0xA4) != 0.0 { 0.42 } else { 1.0 }; // Left Alt -> walk
-        PadState {
-            buttons: PC_BUTTONS
-                .iter()
-                .filter(|(vk, _)| on(*vk) != 0.0)
-                .fold(0, |all, (_, bit)| all | bit),
-            left_trigger: 0.0,
-            right_trigger: 0.0,
-            left_x: (on(b'D') - on(b'A')) * walk_scale,
-            left_y: (on(b'W') - on(b'S')) * walk_scale,
-            right_x: on(b'L') - on(b'J'),
-            right_y: on(b'I') - on(b'K'),
-        }
+        let down: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+        let title = crate::modules::title_controls::Title {
+            playing: true,
+            ..Default::default()
+        };
+        play::Play::default()
+            .apply(PadState::default(), &down, title, (0.0, 0.0), 0)
+            .0
     } else {
         PadState {
             buttons: FALLBACK_BUTTONS
@@ -612,6 +595,8 @@ struct State {
     /// Smoothed keyboard steering axis (`left_x`) and previous poll timestamp (`WINMAC_STEER_RAMP`).
     steer_x: f32,
     last_steer_us: u64,
+    /// The PC layout's bindings and state.
+    play: play::Play,
 }
 
 pub struct Hub {
@@ -659,6 +644,7 @@ impl Hub {
                 mac: mac::Mac::default(),
                 steer_x: 0.0,
                 last_steer_us: 0,
+                play: play::Play::default(),
             }),
             returned: Condvar::new(),
         }));
@@ -676,6 +662,7 @@ impl Hub {
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source, mac::one_pad_from_env());
         hub.state().mac = mac::Mac::from_env();
+        hub.state().play.bindings = bind::load();
         hub.poll();
         std::thread::spawn(move || {
             // mac: a panic in one poll (the settings menu's, on 9 Dec 2026) ended this thread, and with it every
@@ -797,7 +784,7 @@ impl State {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         let fallback = (!any_pad).then(|| {
-            let base = merge_pad(self.keyboard_pad(&keys, script_keys, now), mouse);
+            let base = self.keyboard_and_mouse(&keys, script_keys, mouse, now);
             #[cfg(any(test, feature = "diagnostics"))]
             if !scripted.is_empty() {
                 return merge_pad(base, fallback(scripted));
@@ -834,7 +821,7 @@ impl State {
             let _ = self.mac.latch(slot, None, now);
             self.update(devices, slot, None, now, &mut events);
         }
-        let base = merge_pad(self.keyboard_pad(&keys, script_keys, now), mouse);
+        let base = self.keyboard_and_mouse(&keys, script_keys, mouse, now);
         #[cfg(any(test, feature = "diagnostics"))]
         let base = if scripted.is_empty() {
             base
@@ -851,10 +838,60 @@ impl State {
         events
     }
 
-    /// The keyboard's stand-in pad: the PC layout (`WINMAC_KEYMAP=pc`) for the host's keys, with its steering
-    /// ramp, and the old table for the scripted keys among them (`script_keys`), so run scripts mean what they did.
-    fn keyboard_pad(&mut self, keys: &[KeyState], script_keys: &[u8], now: u64) -> PadState {
-        self.keyboard_pad_as(keys, script_keys, now, pc_keymap_enabled())
+    /// The keyboard's stand-in pad with the mouse's share. In the PC layout the keys and mouse buttons go through
+    /// the bindings ([`play`]); the old table is kept for the legacy layout and for scripted keys.
+    fn keyboard_and_mouse(
+        &mut self,
+        keys: &[KeyState],
+        script_keys: &[u8],
+        mouse: PadState,
+        now: u64,
+    ) -> PadState {
+        if !pc_keymap_enabled() {
+            return merge_pad(self.keyboard_pad_as(keys, script_keys, now, false), mouse);
+        }
+        let (scripted, host): (Vec<KeyState>, Vec<KeyState>) = keys
+            .iter()
+            .partition(|k| script_keys.contains(&k.virtual_key));
+        let mut down: Vec<u8> = host.iter().map(|k| k.virtual_key).collect();
+        let buttons = MOUSE_HELD.load(Ordering::Relaxed);
+        down.extend(
+            [(1, 0x01), (2, 0x02), (4, 0x04), (8, 0x05), (16, 0x06)]
+                .into_iter()
+                .filter(|b| buttons & b.0 != 0)
+                .map(|b| b.1),
+        );
+        let title = crate::modules::title_controls::look();
+        let (mut pad, look) = self.play.apply(mouse, &down, title, take_motion(), now);
+        #[cfg(windows)]
+        {
+            let option = |name| self.play.bindings.option(name);
+            crate::modules::title_controls::set_look(
+                look.paused,
+                look.speed,
+                option("invert_y") != 0.0,
+            );
+            crate::modules::title_controls::set_auto_center(option("vehicle_auto_center") != 0.0);
+        }
+        #[cfg(not(windows))]
+        let _ = look;
+        if steer_ramp_enabled() && title.driving {
+            let dt_s = if self.last_steer_us != 0 {
+                (now.saturating_sub(self.last_steer_us) as f32 * 1e-6).clamp(0.001, 0.1)
+            } else {
+                0.008
+            };
+            self.steer_x = ramp_steer(self.steer_x, pad.left_x, dt_s);
+            pad.left_x = self.steer_x;
+        } else {
+            self.steer_x = pad.left_x;
+        }
+        self.last_steer_us = now;
+        if scripted.is_empty() {
+            pad
+        } else {
+            merge_pad(pad, fallback(&scripted))
+        }
     }
 
     fn keyboard_pad_as(&mut self, keys: &[KeyState], script_keys: &[u8], now: u64, pc: bool) -> PadState {
@@ -1623,7 +1660,7 @@ mod host {
                         sens = Self::sensitivity(),
                         deadzone = Self::deadzone(),
                         keymap = if pc_keymap_enabled() { "pc" } else { "legacy" },
-                        "mouse-to-gamepad look enabled (WINMAC_MOUSE_PAD): click game window to capture cursor, LMB=RT, RMB=LT, MMB=R3, Scroll=LB/RB, F8 or Option+Esc releases"
+                        "mouse-to-gamepad look enabled (WINMAC_MOUSE_PAD): click game window to capture cursor, the buttons and wheel as controls.ini binds them, F6 or Option+Esc releases"
                     );
                 }
                 on
@@ -1659,6 +1696,18 @@ mod host {
                     .map(|v| v.clamp(0.0, 0.45))
                     .unwrap_or(DEFAULT_MOUSE_DEADZONE)
             })
+        }
+
+        /// The mouse's travel to the camera (direct when it can be) and to the bindings.
+        fn look(&mut self, dx: f64, dy: f64) -> (f32, f32) {
+            MOTION_DX.fetch_add(dx.round() as i32, Ordering::Relaxed);
+            MOTION_DY.fetch_add(dy.round() as i32, Ordering::Relaxed);
+            crate::modules::title_controls::add_motion(dx.round() as i32, dy.round() as i32);
+            if crate::modules::title_controls::camera_live() {
+                self.reset_velocity();
+                return (0.0, 0.0);
+            }
+            self.step_velocity(dx, dy)
         }
 
         fn step_velocity(&mut self, dx: f64, dy: f64) -> (f32, f32) {
@@ -1701,15 +1750,21 @@ mod host {
                 if !m.captured {
                     self.wheel = 0;
                     self.last_wheel = 0;
+                    MOUSE_HELD.store(0, Ordering::Relaxed);
                     self.reset_velocity();
+                    crate::modules::title_controls::drop_motion();
                     return PadState::default();
                 }
-                let (right_x, right_y) = self.step_velocity(m.dx, m.dy);
+                let (right_x, right_y) = self.look(m.dx, m.dy);
                 let mut btns = scroll_pulse(m.scroll_y, &mut self.wheel, &mut self.last_wheel);
-                if m.buttons & 4 != 0 {
-                    btns |= RIGHT_STICK; // MMB -> R3 (look behind / zoom)
+                MOUSE_HELD.store(m.buttons, Ordering::Relaxed);
+                let pc = pc_keymap_enabled();
+                // The PC layout's bindings take the buttons; the legacy one has them as they were.
+                if !pc && m.buttons & 4 != 0 {
+                    btns |= RIGHT_STICK;
                 }
-                let (right_trigger, left_trigger) = mouse_triggers(&m);
+                let (right_trigger, left_trigger) =
+                    if pc { (0.0, 0.0) } else { mouse_triggers(&m) };
                 return PadState {
                     buttons: btns,
                     right_trigger, // LMB -> RT
@@ -1757,11 +1812,10 @@ mod host {
 
             // SAFETY: plain key-state queries.
             let key_down = |vk: i32| unsafe { GetAsyncKeyState(vk) } < 0;
-            let f8 = key_down(0x77); // VK_F8
-            let mbtn = in_client && key_down(0x04); // VK_MBUTTON
+            let f6 = key_down(0x75); // VK_F6
             let esc = key_down(0x1B); // VK_ESCAPE
 
-            let toggle_now = f8 || mbtn;
+            let toggle_now = f6;
             if toggle_now && !self.toggle_held {
                 self.locked = !self.locked;
                 if self.locked {
@@ -1798,9 +1852,15 @@ mod host {
                 return PadState::default();
             };
 
-            let (right_x, right_y) = self.step_velocity(f64::from(dx), f64::from(dy));
-            let right_trigger = if key_down(0x01) { 1.0 } else { 0.0 }; // VK_LBUTTON -> RT
-            let left_trigger = if key_down(0x02) { 1.0 } else { 0.0 }; // VK_RBUTTON -> LT
+            let (right_x, right_y) = self.look(f64::from(dx), f64::from(dy));
+            let held = [(0x01, 1), (0x02, 2), (0x04, 4), (0x05, 8), (0x06, 16)]
+                .into_iter()
+                .filter(|&(vk, _)| key_down(vk))
+                .fold(0, |all, (_, bit)| all | bit);
+            MOUSE_HELD.store(held, Ordering::Relaxed);
+            let pc = pc_keymap_enabled();
+            let right_trigger = if !pc && key_down(0x01) { 1.0 } else { 0.0 }; // VK_LBUTTON -> RT
+            let left_trigger = if !pc && key_down(0x02) { 1.0 } else { 0.0 }; // VK_RBUTTON -> LT
             PadState {
                 left_trigger,
                 right_trigger,
@@ -2796,14 +2856,14 @@ mod tests {
 
     #[test]
     fn pc_keymap_mouse_deadzone_and_steer_ramp() {
-        // PC keymap: LShift=A (sprint), Space=X (jump/handbrake), F=Y (vehicle),
-        // R=B (reload), Tab=LB (wheel), Q=RB (cover), LCtrl=L3 (crouch), Esc=Menu, LAlt=walk.
+        // PC keymap: LShift=L3 (sprint), Space=A (jump/handbrake), F=Y (vehicle),
+        // B=X (melee), Tab=LB (wheel), Q=RB (cover), LCtrl=B (crouch), Esc=Menu, G=walk.
         let pc = fallback_with(
-            &[key(b'W'), key(0xA4), key(0xA0), key(0x20), key(b'F'), key(b'R'), key(0x09), key(b'Q'), key(0xA2), key(0x1B)],
+            &[key(b'W'), key(b'G'), key(0xA0), key(0x20), key(b'F'), key(b'B'), key(0x09), key(b'Q'), key(0xA2), key(0x1B)],
             true,
         );
         assert_eq!(pc.buttons, A | X | Y | B | LEFT_SHOULDER | RIGHT_SHOULDER | LEFT_STICK | MENU);
-        assert!((pc.left_y - 0.42).abs() < 1e-5, "LAlt scales movement to walk speed");
+        assert!((pc.left_y - 0.4).abs() < 1e-5, "G scales movement to walk speed");
 
         // Mouse velocity deadzone compensation: tiny movement immediately clears default deadzone.
         let (rx, ry) = mouse_velocity_stick(50.0, 0.0, 1.0, DEFAULT_MOUSE_DEADZONE);
@@ -2819,12 +2879,12 @@ mod tests {
         let s3 = ramp_steer(1.0, 0.0, 0.03);
         assert!(s3 < 0.6 && s3 > 0.3, "fast recenter: {s3}");
 
-        // Scroll wheel pulses LB/RB with a release poll between repeats (63ec651).
+        // Scroll wheel pulses d-pad left / right with a release poll between repeats (63ec651).
         let (mut pending, mut last) = (0, 0);
-        assert_eq!(scroll_pulse(1.0, &mut pending, &mut last), LEFT_SHOULDER);
+        assert_eq!(scroll_pulse(1.0, &mut pending, &mut last), LEFT);
         assert_eq!(scroll_pulse(1.0, &mut pending, &mut last), 0);
-        assert_eq!(scroll_pulse(0.0, &mut pending, &mut last), LEFT_SHOULDER);
-        assert_eq!(scroll_pulse(-1.0, &mut pending, &mut last), RIGHT_SHOULDER);
+        assert_eq!(scroll_pulse(0.0, &mut pending, &mut last), LEFT);
+        assert_eq!(scroll_pulse(-1.0, &mut pending, &mut last), RIGHT);
 
         // Mouse look and buttons merge onto the keyboard's pad (4025563).
         let merged = merge_pad(pc, PadState { right_trigger: 1.0, right_x: 0.4, ..Default::default() });
@@ -2836,10 +2896,10 @@ mod tests {
     fn pc_keymap_leaves_scripted_keys_on_the_old_table() {
         let (hub, _host) = fake();
         let mut state = hub.state();
-        // Tab and C held by the host: LB and crouch (L3) in the PC layout; scripted Tab is View, scripted C the
+        // Tab and C held by the host: LB and look behind (R3) in the PC layout; scripted Tab is View, scripted C the
         // right trigger, as run scripts have them.
         let host_only = state.keyboard_pad_as(&[key(0x09), key(b'C')], &[], 1, true);
-        assert_eq!(host_only.buttons, LEFT_SHOULDER | LEFT_STICK);
+        assert_eq!(host_only.buttons, LEFT_SHOULDER | RIGHT_STICK);
         assert_eq!(host_only.right_trigger, 0.0);
         let scripted = state.keyboard_pad_as(&[key(0x09), key(b'C')], &[0x09, b'C'], 2, true);
         assert_eq!(scripted.buttons, VIEW);

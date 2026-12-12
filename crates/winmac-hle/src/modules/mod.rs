@@ -33,6 +33,7 @@ pub mod read_stats;
 pub mod rpcrt4;
 pub mod speech;
 pub mod storage;
+pub mod title_controls;
 pub mod xasync;
 pub mod xg;
 pub mod xgame;

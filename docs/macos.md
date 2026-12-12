@@ -72,24 +72,34 @@ Pads come from XInput (host slots 0 to 3). While no pad is connected, the keyboa
 
 ### PC layout (`WINMAC_KEYMAP=pc`, set by the launcher)
 
-Click the window to capture the mouse for the camera; F8 or Option+Esc gives the cursor back. The left and right buttons are the right and left triggers, each a full press.
+After LARP's "Classic PC" profile, for the title's **Default** controller scheme. Click the window to capture the mouse; F6 or Option+Esc gives the cursor back.
 
-| Key | Pad input |
+| Input | On foot |
 |---|---|
-| W / A / S / D | Left stick (Left Alt walks) |
-| I / J / K / L | Right stick (camera) |
-| Left Shift, Right Shift, Enter | A |
-| R, Backspace | B |
-| Space | X |
-| F | Y |
-| Tab | Left shoulder |
-| Q, E | Right shoulder |
-| Left Ctrl, C | Left stick click |
-| Z, middle button | Right stick click |
-| V | View |
-| Esc, P | Menu |
-| Arrow keys | D-pad |
-| Left button / right button | Right trigger / left trigger |
+| W A S D, G (held) | Move, walk |
+| Mouse | Camera (direct on build 1.0.2.1) |
+| Left / right button, or X / Z | Shoot / aim (RT / LT) |
+| 1 to 8 (top row or keypad) | Weapon wheel slot |
+| Tab (held) + mouse | Weapon wheel; middle click or Q turns its page |
+| Scroll wheel | Cycle weapons (d-pad left / right) |
+| Shift / Space / Left Ctrl | Sprint (L3) / jump (A) / crouch (B) |
+| F or E | Interact, enter or leave a vehicle (Y) |
+| Q or middle click | Cover (RB) |
+| B | Melee (X) |
+| R or Mouse5, Mouse4 (held) + mouse | Right / left stick drag, for puzzles |
+| Alt (held) + mouse | Mouse as the right stick, for minigames |
+| C / Caps Lock | Look behind (R3) / focus (L3+R3) |
+| V or M, Esc or P | View, menu |
+| T or arrows | D-pad |
+| `[` / `]` | Mouse look slower / faster |
+
+**At the wheel** (car, boat, bike): W / S gas / brake, A / D steer, Space handbrake, Shift / Ctrl lean, left button shoot (RB), G horn, Q radio, H headlights. F5 switches back to the on-foot keys.
+
+**Flying:** W / S throttle, A / D (or keypad 7 / 9) rudder, keypad 8 / 5 (or I / K) pitch, keypad 4 / 6 (or J / L) roll, Space or keypad 0 fire, G gear.
+
+**Map:** the mouse pans, the wheel zooms, left click A, right click B, middle click X.
+
+Every binding, and the options (`sensitivity`, `ads_sensitivity`, `invert_y`, `wheel_invert`, `keyboard_driving`, `vehicle_auto_center`, `walk_scale`, `soft_trigger_scale`, `lmb_melee`, `wheel_radial_panels`, `stick_drag_range`, `flight_mouse`), are in `controls.ini` in WinMac's data folder, written on the first start. `WINMAC_WHEEL_SLOTS` reorders the number keys' slots (angles clockwise from the top). Driving, flying, the direct camera and the map need build 1.0.2.1.
 
 ### Legacy layout (`WINMAC_KEYMAP=legacy`, or no `WINMAC_KEYMAP`)
 

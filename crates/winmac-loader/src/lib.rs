@@ -27,6 +27,8 @@ pub mod descriptor_sites;
 #[cfg(windows)]
 mod after;
 #[cfg(windows)]
+pub mod callhook;
+#[cfg(windows)]
 pub mod detour;
 pub mod relocate;
 #[cfg(windows)]

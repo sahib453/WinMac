@@ -629,7 +629,7 @@ static CGSize fit_layer(void)
 
 // Mouse look through AppKit (`WINMAC_MOUSE_PAD`, on unless 0): clicking inside the game window hides the cursor and
 // frees it from the pointer
-// (CGAssociateMouseAndMouseCursorPosition), so event.deltaX/deltaY give relative motion with no screen edge; F8,
+// (CGAssociateMouseAndMouseCursorPosition), so event.deltaX/deltaY give relative motion with no screen edge; F6,
 // Option+Esc or the window losing the focus give it back. Plain Esc goes to the title (its pause menu). Buttons while
 // captured: bit 0 left, bit 1 right, bit 2 middle (entry 23 hands them out).
 //
@@ -817,7 +817,7 @@ static void install_mouse_monitor_main(void)
             unsigned short kc = event.keyCode;
             if (kc == 53 && (event.modifierFlags & NSEventModifierFlagOption)) { // Option+Esc releases capture (plain Esc opens pause menu)
                 if (mouse_captured) set_mouse_captured_main(0);
-            } else if (kc == 100) { // F8 toggles capture
+            } else if (kc == 97) { // F6 toggles capture (F8 is the game's: vehicle camera auto-center)
                 if (mouse_captured) {
                     set_mouse_captured_main(0);
                 } else if (gw && gw.isKeyWindow && NSApp.isActive) {
@@ -827,7 +827,9 @@ static void install_mouse_monitor_main(void)
             return event;
         }
         if (type == NSEventTypeLeftMouseUp || type == NSEventTypeRightMouseUp || type == NSEventTypeOtherMouseUp) {
-            uint32_t bit = type == NSEventTypeLeftMouseUp ? 1u : type == NSEventTypeRightMouseUp ? 2u : 4u;
+            // Button 3 / 4 (back, forward) are bits 8 / 16.
+            uint32_t bit = type == NSEventTypeLeftMouseUp ? 1u : type == NSEventTypeRightMouseUp ? 2u
+                : event.buttonNumber == 3 ? 8u : event.buttonNumber == 4 ? 16u : 4u;
             os_unfair_lock_lock(&mouse_lock);
             mouse_held &= ~bit;
             if (!(mouse_held & 3u)) {
@@ -854,7 +856,8 @@ static void install_mouse_monitor_main(void)
         }
         if (type == NSEventTypeRightMouseDown || type == NSEventTypeOtherMouseDown) {
             if (mouse_captured) {
-                uint32_t bit = type == NSEventTypeRightMouseDown ? 2u : 4u;
+                uint32_t bit = type == NSEventTypeRightMouseDown ? 2u
+                    : event.buttonNumber == 3 ? 8u : event.buttonNumber == 4 ? 16u : 4u;
                 if (pressure && bit == 2u) [pressure_config() set];
                 press_down(event, bit, pressure);
             }
