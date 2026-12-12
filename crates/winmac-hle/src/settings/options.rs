@@ -49,6 +49,8 @@ pub enum Control {
     AutoCenter,
     /// The mouse flies and I / J / K / L do nothing, or the other way (`controls.ini` `flight_mouse`).
     FlightMouse,
+    /// The left button also presses the fight button with no weapon out (`controls.ini` `lmb_melee`).
+    ClickFights,
 }
 
 /// When a changed value takes effect.
@@ -212,6 +214,15 @@ pub const SETTINGS: &[Setting] = &[
         about: "mouse: pull it down to climb, push to dive, sideways to roll; Alt held looks around; I J K L do nothing. keys: I J K L fly and move the camera.",
         target: Target::Control(Control::FlightMouse),
         choices: &[c("keys", 0.0), c("mouse", 1.0)],
+        when: When::Now,
+    },
+    Setting {
+        key: "click_fights",
+        page: Page::Controls,
+        label: "Left click fights",
+        about: "With no weapon out, the left button also presses X, the fight button.",
+        target: Target::Control(Control::ClickFights),
+        choices: SWITCH,
         when: When::Now,
     },
 ];

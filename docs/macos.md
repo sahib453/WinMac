@@ -93,6 +93,8 @@ After LARP's "Classic PC" profile, for the title's **Default** controller scheme
 | T or arrows | D-pad |
 | `[` / `]` | Mouse look slower / faster (the F10 Controls page's speed; aim speed, zoom and more are there too) |
 
+With no weapon out, the left button also presses X to fight (F10's "Left click fights").
+
 **At the wheel** (car, boat, bike): W / S gas / brake, A / D steer, Space handbrake, Shift / Ctrl lean, left button shoot (RB), G horn, Z or Q radio, H headlights. F5 switches back to the on-foot keys.
 
 **Driving** also works on the arrow keys (gas, brake, steer); `T` is still the phone.

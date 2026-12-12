@@ -338,7 +338,7 @@ impl Play {
         if now < self.zoom.1 {
             out.left_y = self.zoom.0;
         }
-        if map.option("lmb_melee") != 0.0
+        if option(Control::ClickFights, "lmb_melee") != 0.0
             && title.unarmed
             && !driving
             && !flying
@@ -634,6 +634,13 @@ mod tests {
         assert_eq!((pad.right_trigger, pad.left_x, pad.buttons), (1.0, -1.0, 0));
         let (pad, _) = poll(&[0x25], FOOT);
         assert_eq!((pad.left_x, pad.buttons), (0.0, LEFT));
+    }
+
+    #[test]
+    fn left_click_fights_only_with_no_weapon_out() {
+        let unarmed = Title { unarmed: true, ..FOOT };
+        assert_eq!(poll(&[MOUSE_LEFT], unarmed).0.buttons & X, X);
+        assert_eq!(poll(&[MOUSE_LEFT], FOOT).0.buttons & X, 0);
     }
 
     #[test]

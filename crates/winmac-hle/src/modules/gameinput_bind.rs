@@ -75,7 +75,7 @@ pub(super) const OPTIONS: &[(&str, f32)] = &[
     ("vehicle_auto_center", 1.0),
     ("walk_scale", 0.4),
     ("soft_trigger_scale", 0.45),
-    ("lmb_melee", 0.0),
+    ("lmb_melee", 1.0),
     ("wheel_radial_panels", 0.0),
     ("stick_drag_range", 400.0),
     ("flight_mouse", 1.0),
