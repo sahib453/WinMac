@@ -2711,6 +2711,13 @@ static int convert_serial(void)
 }
 static void convert_enter(void) { if (convert_serial()) pthread_mutex_lock(&convert_lock); }
 static void convert_leave(void) { if (convert_serial()) pthread_mutex_unlock(&convert_lock); }
+// An early start (bit 32 of a pipeline's `kind`) takes its programs from the
+// IR cache only: a program not there is not converted, and the pipeline comes
+// back with `ok` 2, to be made when a draw asks for it. Otherwise a start with
+// a cold IR cache and a long early list queues thousands of conversions, one
+// at a time, ahead of the programs its first frames draw with.
+#define ONLY_CACHED (1ull << 32)
+static _Thread_local int only_cached, not_cached;
 
 static int load_converter(char *err, size_t errlen)
 {
@@ -2915,6 +2922,11 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
     }
 
     // 3. Cache miss: run Apple's DXIL-to-Metal-IR converter.
+    if (!library && only_cached) {
+        not_cached = 1;
+        snprintf(err, errlen, "not in the IR cache");
+        return nil;
+    }
     if (!library) {
         if (!load_converter(err, errlen)) return nil;
         convert_enter();
@@ -3149,6 +3161,9 @@ static void conc_drop(u64 handle)
 static NTSTATUS make_pipeline(void *p)
 {
     struct pipeline_args *a = p;
+    only_cached = (a->kind & ONLY_CACHED) != 0;
+    not_cached = 0;
+    a->kind &= ~ONLY_CACHED;
     if (a->kind != 0) {
         SAY(a->err, "pipeline kind %llu: use the graphics entry", a->kind);
         return 0;
@@ -3158,7 +3173,10 @@ static NTSTATUS make_pipeline(void *p)
         NSString *json = nil;
         id<MTLFunction> function = convert(a->dxil, a->len, a->err, sizeof(a->err), &json);
         a->convert_us = (now_ns() - t) / 1000;
-        if (!function) return 0;
+        if (!function) {
+            a->ok = not_cached ? 2 : 0;
+            return 0;
+        }
         three(json, "tg_size", &a->threads_x);
         t = now_ns();
         NSError *error = nil;
@@ -3238,6 +3256,9 @@ struct graphics_args {
 static NTSTATUS make_graphics(void *p)
 {
     struct graphics_args *a = p;
+    only_cached = (a->kind & ONLY_CACHED) != 0;
+    not_cached = 0;
+    a->kind &= ~ONLY_CACHED;
     @autoreleasepool {
         u64 t = now_ns();
         NSString *json = nil;
@@ -3260,7 +3281,10 @@ static NTSTATUS make_graphics(void *p)
         id<MTLFunction> fragment = first && (a->kind != 3 || geometry) && a->fragment
             ? convert_as(a->fragment, a->fragment_len, PLAIN, NULL, dual, a->err, sizeof(a->err), NULL) : nil;
         a->convert_us = (now_ns() - t) / 1000;
-        if (!first || (a->kind == 3 && !geometry) || (a->fragment && !fragment)) return 0;
+        if (!first || (a->kind == 3 && !geometry) || (a->fragment && !fragment)) {
+            a->ok = not_cached ? 2 : 0;
+            return 0;
+        }
             t = now_ns();
             NSError *error = nil;
             id<MTLRenderPipelineState> pipeline = nil;

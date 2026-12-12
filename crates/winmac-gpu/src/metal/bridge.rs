@@ -299,9 +299,13 @@ pub(crate) struct ReleaseArgs {
     pub(crate) handle: u64,
 }
 
+/// Set in a pipeline's `kind`: its programs come from the library's IR cache
+/// only; `ok` 2 when one is not there.
+pub(crate) const ONLY_CACHED: u64 = 1 << 32;
+
 #[repr(C)]
 pub(crate) struct PipelineArgs {
-    /// 0: compute.
+    /// 0: compute; with [`ONLY_CACHED`].
     pub(crate) kind: u64,
     pub(crate) dxil: u64,
     pub(crate) len: u64,
