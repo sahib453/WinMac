@@ -47,6 +47,8 @@ pub enum Control {
     KeyboardDriving,
     /// `controls.ini` `vehicle_auto_center`.
     AutoCenter,
+    /// The mouse flies and I / J / K / L do nothing, or the other way (`controls.ini` `flight_mouse`).
+    FlightMouse,
 }
 
 /// When a changed value takes effect.
@@ -201,6 +203,15 @@ pub const SETTINGS: &[Setting] = &[
         about: "Off: in a vehicle the camera stays where you left it.",
         target: Target::Control(Control::AutoCenter),
         choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "flying",
+        page: Page::Controls,
+        label: "Fly the plane with",
+        about: "mouse: pull it down to climb, push to dive, sideways to roll; Alt held looks around; I J K L do nothing. keys: I J K L fly and move the camera.",
+        target: Target::Control(Control::FlightMouse),
+        choices: &[c("keys", 0.0), c("mouse", 1.0)],
         when: When::Now,
     },
 ];

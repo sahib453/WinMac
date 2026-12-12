@@ -10,7 +10,7 @@ use crate::settings::options::Control;
 
 /// No value from the page: the environment's.
 const UNSET: u32 = u32::MAX;
-static PAGE: [AtomicU32; 7] = [const { AtomicU32::new(UNSET) }; 7];
+static PAGE: [AtomicU32; 8] = [const { AtomicU32::new(UNSET) }; 8];
 
 fn slot(control: Control) -> &'static AtomicU32 {
     &PAGE[control as usize]

@@ -42,9 +42,13 @@ pub(super) const ACTIONS: &[(&str, &str)] = &[
     ("dpad_left", "LEFT"),
     ("dpad_right", "RIGHT"),
     ("right_stick_mouse", "ALT"),
+    ("drive_gas", "UP"),
+    ("drive_brake", "DOWN"),
+    ("drive_left", "LEFT"),
+    ("drive_right", "RIGHT"),
     ("handbrake", "SPACE"),
     ("horn", "G"),
-    ("radio_wheel", "Q"),
+    ("radio_wheel", "Z, Q"),
     ("headlights", "H"),
     ("soft_trigger", "none"),
     ("left_stick_drag", "MOUSE4"),
@@ -74,7 +78,7 @@ pub(super) const OPTIONS: &[(&str, f32)] = &[
     ("lmb_melee", 0.0),
     ("wheel_radial_panels", 0.0),
     ("stick_drag_range", 400.0),
-    ("flight_mouse", 0.0),
+    ("flight_mouse", 1.0),
     ("scroll_zoom", 1.0),
 ];
 

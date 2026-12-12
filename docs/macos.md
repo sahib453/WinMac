@@ -93,9 +93,11 @@ After LARP's "Classic PC" profile, for the title's **Default** controller scheme
 | T or arrows | D-pad |
 | `[` / `]` | Mouse look slower / faster (the F10 Controls page's speed; aim speed, zoom and more are there too) |
 
-**At the wheel** (car, boat, bike): W / S gas / brake, A / D steer, Space handbrake, Shift / Ctrl lean, left button shoot (RB), G horn, Q radio, H headlights. F5 switches back to the on-foot keys.
+**At the wheel** (car, boat, bike): W / S gas / brake, A / D steer, Space handbrake, Shift / Ctrl lean, left button shoot (RB), G horn, Z or Q radio, H headlights. F5 switches back to the on-foot keys.
 
-**Flying:** W / S throttle, A / D (or keypad 7 / 9) rudder, keypad 8 / 5 (or I / K) pitch, keypad 4 / 6 (or J / L) roll, Space or keypad 0 fire, G gear.
+**Driving** also works on the arrow keys (gas, brake, steer); `T` is still the phone.
+
+**Flying:** W / S throttle, A / D (or keypad 7 / 9) rudder, the mouse pitches and rolls (pull it down to climb; Alt held looks around), keypad 8 / 5 and 4 / 6 too (F10's "Fly the plane with" set to keys gives I / K pitch, J / L roll and I J K L the camera instead), Space or keypad 0 fire, G gear.
 
 **Map:** the mouse pans, the wheel zooms, left click A, right click B, middle click X.
 

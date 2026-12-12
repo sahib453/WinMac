@@ -95,6 +95,10 @@ const WHEEL_RANGE: f32 = 120.0;
 /// Mouse counts per poll that are a full stick on the map and in flight.
 const PAN_RANGE: f32 = 12.0;
 
+/// Mouse counts from the flying stick's centre to full, and how fast it returns there, in µs.
+const FLY_RANGE: f32 = 150.0;
+const FLY_RETURN: f32 = 350_000.0;
+
 /// What a poll asks of the mouse look.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Look {
@@ -120,6 +124,8 @@ pub(super) struct Play {
     on_foot_keys: bool,
     /// The zoom the scroll wheel asked for: the stick's way and until when.
     zoom: (f32, u64),
+    /// Where the mouse has put the flying stick, and when.
+    fly: ((f32, f32), u64),
 }
 
 /// A stick from a place in the unit square: its direction, past the title's dead zone.
@@ -251,7 +257,7 @@ impl Play {
         } else if driving && !tab {
             claim(
                 &mut claimed,
-                &["handbrake", "horn", "radio_wheel", "headlights"],
+                &["handbrake", "horn", "radio_wheel", "headlights", "drive_gas", "drive_brake", "drive_left", "drive_right"],
             );
             claimed.extend([0xA0, 0xA1, 0xA2, 0xA3]); // Shift / Ctrl lean
         }
@@ -312,10 +318,12 @@ impl Play {
                 mouse_stick.1
             },
         };
-        let right_keys = (
-            axis("right_stick_right", "right_stick_left"),
-            axis("right_stick_up", "right_stick_down"),
-        );
+        // With the mouse flying, I / J / K / L are neither the camera nor the stick.
+        let mouse_flies = option(Control::FlightMouse, "flight_mouse") != 0.0;
+        let free: Vec<u8> = down.iter().copied().filter(|vk| !(mouse_flies && b"IJKL".contains(vk))).collect();
+        let free_value = |action: &str| f32::from(u8::from(map.held(action, &free)));
+        let free_axis = |plus: &str, minus: &str| free_value(plus) - free_value(minus);
+        let right_keys = (free_axis("right_stick_right", "right_stick_left"), free_axis("right_stick_up", "right_stick_down"));
         if !flying && right_keys != (0.0, 0.0) {
             (out.right_x, out.right_y) = right_keys;
         }
@@ -344,9 +352,9 @@ impl Play {
                 value("flight_throttle_up").max(f32::from(u8::from(down.contains(&MOUSE_LEFT))));
             out.left_trigger =
                 value("flight_throttle_down").max(f32::from(u8::from(down.contains(&MOUSE_RIGHT))));
-            out.left_x = axis("flight_roll_right", "flight_roll_left");
+            out.left_x = free_axis("flight_roll_right", "flight_roll_left");
             // Forward (stick up) is nose down.
-            out.left_y = axis("flight_pitch_down", "flight_pitch_up");
+            out.left_y = free_axis("flight_pitch_down", "flight_pitch_up");
             for (action, bits) in [
                 ("flight_yaw_left", X),
                 ("flight_yaw_right", B),
@@ -357,20 +365,29 @@ impl Play {
                     out.buttons |= bits;
                 }
             }
-            if map.option("flight_mouse") != 0.0 {
-                let (x, y) = Self::travel((0.0, 0.0), motion, PAN_RANGE);
+            // The mouse is a stick that springs back: pulled down (towards the player) it raises the nose. With
+            // the look-around key held it moves the camera instead.
+            if mouse_flies && !held("right_stick_mouse") {
+                let (at, since) = self.fly;
+                let kept = (-(now.saturating_sub(since) as f32) / FLY_RETURN).exp();
+                let place = Self::travel((at.0 * kept, at.1 * kept), motion, FLY_RANGE);
+                self.fly = (place, now);
+                let (x, y) = past_dead_zone(place);
                 out.left_x = (out.left_x + x).clamp(-1.0, 1.0);
-                out.left_y = (out.left_y - y).clamp(-1.0, 1.0);
+                out.left_y = (out.left_y + y).clamp(-1.0, 1.0);
                 (out.right_x, out.right_y) = (0.0, 0.0);
                 look.paused = true;
+            } else {
+                self.fly = ((0.0, 0.0), now);
             }
         } else if driving && !tab {
-            // W / S are the triggers; the shoot button fires as RB.
+            // W / S and the up / down arrows are the triggers; the shoot button fires as RB.
             if down.contains(&MOUSE_LEFT) {
                 out.buttons |= RIGHT_SHOULDER;
             }
-            out.right_trigger = value("move_up");
-            out.left_trigger = value("move_down");
+            out.right_trigger = value("move_up").max(value("drive_gas"));
+            out.left_trigger = value("move_down").max(value("drive_brake"));
+            out.left_x = (out.left_x + axis("drive_right", "drive_left")).clamp(-1.0, 1.0);
             out.left_y = f32::from(
                 i8::from(down.contains(&0xA0) || down.contains(&0xA1))
                     - i8::from(down.contains(&0xA2) || down.contains(&0xA3)),
@@ -595,6 +612,28 @@ mod tests {
     fn c_crouches() {
         let (pad, _) = poll(&[b'C'], FOOT);
         assert_eq!(pad.buttons, B);
+    }
+
+    #[test]
+    fn the_mouse_flies_and_pulling_it_down_raises_the_nose() {
+        let mut play = Play::default();
+        let (pad, look) = play.apply(PadState::default(), &[b'I', b'J'], PILOT, (0.0, 90.0), 0);
+        assert!(pad.left_y < -0.5 && pad.left_x == 0.0 && pad.right_x == 0.0 && look.paused);
+        // Left alone it springs back.
+        let (pad, _) = play.apply(PadState::default(), &[], PILOT, (0.0, 0.0), 3_000_000);
+        assert_eq!(pad.left_y, 0.0);
+        let mut play = Play { bindings: Bindings::parse("flight_mouse = 0"), ..Default::default() };
+        let (pad, _) = play.apply(PadState::default(), &[b'K'], PILOT, (0.0, 90.0), 0);
+        assert_eq!(pad.left_y, -1.0);
+    }
+
+    #[test]
+    fn the_arrows_drive_at_the_wheel_and_are_the_d_pad_on_foot() {
+        let driver = Title { driving: true, ..FOOT };
+        let (pad, _) = poll(&[0x26, 0x25], driver);
+        assert_eq!((pad.right_trigger, pad.left_x, pad.buttons), (1.0, -1.0, 0));
+        let (pad, _) = poll(&[0x25], FOOT);
+        assert_eq!((pad.left_x, pad.buttons), (0.0, LEFT));
     }
 
     #[test]
