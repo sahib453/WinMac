@@ -97,7 +97,7 @@ With no weapon out, the left button also presses X to fight (F10's "Left click f
 
 **At the wheel** (car, boat, bike): W / S gas / brake, A / D steer, Space handbrake, Shift / Ctrl lean, left button shoot (RB), G horn, Z or Q radio, H headlights. F5 switches back to the on-foot keys.
 
-**Driving** also works on the arrow keys (gas, brake, steer); `T` is still the phone.
+**Driving** also works on the arrow keys (gas, brake, steer); the d-pad is also on `T` (up, phone), `U` (down, HUD), `O` (left) and `Y` (right), which work everywhere.
 
 **Flying:** W / S throttle, A / D (or keypad 7 / 9) rudder, the mouse pitches and rolls (pull it down to climb; Alt held looks around), keypad 8 / 5 and 4 / 6 too (F10's "Fly the plane with" set to keys gives I / K pitch, J / L roll and I J K L the camera instead), Space or keypad 0 fire, G gear.
 

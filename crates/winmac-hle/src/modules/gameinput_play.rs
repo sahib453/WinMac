@@ -408,6 +408,11 @@ impl Play {
             }
         }
 
+        // Shift + N is a prompt of its own (both sticks pressed), also where Shift leans or does nothing.
+        if held("crouch") && held("look_behind") {
+            out.buttons |= LEFT_STICK | RIGHT_STICK;
+        }
+
         // Drags: a held key's stick follows the mouse and stays where it is left.
         let range = map.option("stick_drag_range").clamp(50.0, 5000.0);
         let (drag_left, drag_right) = (held("left_stick_drag"), held("right_stick_drag"));
@@ -646,6 +651,14 @@ mod tests {
         let unarmed = Title { unarmed: true, ..FOOT };
         assert_eq!(poll(&[MOUSE_LEFT], unarmed).0.buttons & X, X);
         assert_eq!(poll(&[MOUSE_LEFT], FOOT).0.buttons & X, 0);
+    }
+
+    #[test]
+    fn at_the_wheel_the_d_pad_has_letters_and_shift_n_is_still_both_sticks() {
+        let driver = Title { driving: true, ..FOOT };
+        assert_eq!(poll(&[b'U'], driver).0.buttons, DOWN);
+        let sticks = LEFT_STICK | RIGHT_STICK;
+        assert_eq!(poll(&[0xA0, b'N'], driver).0.buttons & sticks, sticks);
     }
 
     #[test]
