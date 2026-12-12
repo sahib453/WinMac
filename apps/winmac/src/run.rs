@@ -126,6 +126,28 @@ pub fn run(
     // Driving keys and direct mouse look (build 1.0.2.1 only). No title thread runs yet.
     // SAFETY: `image` is the mapped title.
     unsafe { winmac_hle::modules::title_controls::install(&build, image.base()) };
+    // The on-screen button prompts show the keyboard's keys (WINMAC_PROMPTS=xbox keeps the pad's pictures). The
+    // offsets are build 1.0.2.1's.
+    const PROMPTS_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    if build.as_str() == PROMPTS_BUILD
+        && !std::env::var("WINMAC_PROMPTS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("xbox"))
+        && let Some(keys) = winmac_hle::modules::gameinput::bound_keys()
+    {
+        use winmac_game::prompts::{self, Style, hook};
+        let offsets = prompts::HookOffsets {
+            movie_address_builder: prompts::PointerOffset(0x62f_3388),
+            string_assign: prompts::CodeOffset(0xeb_ba60),
+            class_lookup: prompts::CodeOffset(0x58f_2b90),
+            // push rsi; push rdi; push rbx; sub rsp, 0x60
+            class_lookup_entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x60],
+        };
+        prompts::use_bound_keys(keys);
+        // SAFETY: the mapped, bound title image of that build; no title thread runs yet.
+        match unsafe { hook::install(&image, offsets, vec![Style::KeyCaps], Box::new(|| Some(Style::KeyCaps))) } {
+            Ok(()) => println!("prompts        keyboard keys: hook placed"),
+            Err(refused) => println!("prompts        keyboard keys: {refused}"),
+        }
+    }
     // mac, diagnostics: every thread's stack while a frame is overdue
     // (`WINMAC_METAL_HITCH_STACKS` with `WINMAC_METAL_HITCH_MS`; off unless set).
     winmac_gpu::watch_hitches(winmac_loader::dump_stacks_now);

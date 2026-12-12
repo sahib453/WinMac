@@ -37,6 +37,44 @@ pub(crate) mod controls;
 #[path = "gameinput_menu.rs"]
 mod menu;
 
+/// What the on-screen prompts show for each pad control: the keys `controls.ini` binds to it, first choice
+/// first; `None` outside the PC layout. A right stick direction with no key is drawn as a mouse movement.
+pub fn bound_keys() -> Option<Vec<(winmac_core::pad::PadControl, Vec<u8>)>> {
+    use winmac_core::pad::PadControl as C;
+    if !std::env::var("WINMAC_KEYMAP").is_ok_and(|v| v.trim().eq_ignore_ascii_case("pc")) {
+        return None;
+    }
+    let bindings = bind::load();
+    let of = |actions: &[&str]| actions.iter().flat_map(|a| bindings.keys(a)).copied().collect::<Vec<u8>>();
+    let actions: [(C, &[&str]); 20] = [
+        (C::Menu, &["menu", "pause"]),
+        (C::View, &["view", "map"]),
+        (C::A, &["sprint", "confirm"]),
+        (C::B, &["reload", "cancel"]),
+        (C::X, &["jump", "melee"]),
+        (C::Y, &["enter_vehicle"]),
+        (C::Up, &["dpad_up"]),
+        (C::Down, &["dpad_down"]),
+        (C::Left, &["dpad_left"]),
+        (C::Right, &["dpad_right", "interact"]),
+        (C::LeftShoulder, &["weapon_wheel"]),
+        (C::RightShoulder, &["cover"]),
+        (C::LeftStick, &["crouch"]),
+        (C::RightStick, &["look_behind"]),
+        (C::LeftTrigger, &["aim_key"]),
+        (C::RightTrigger, &["shoot_key"]),
+        (C::LeftStickUp, &["move_up"]),
+        (C::LeftStickDown, &["move_down"]),
+        (C::LeftStickLeft, &["move_left"]),
+        (C::LeftStickRight, &["move_right"]),
+    ];
+    let mut keys: Vec<(C, Vec<u8>)> = actions.into_iter().map(|(control, names)| (control, of(names))).collect();
+    for control in [C::RightStickUp, C::RightStickDown, C::RightStickLeft, C::RightStickRight] {
+        keys.push((control, Vec::new()));
+    }
+    Some(keys)
+}
+
 /// A `WINMAC_KEYS` key: a letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`,
 /// `Up`, `Down`, `Left`, `Right` (the stand-in pad's table maps them to
 /// buttons).

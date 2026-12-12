@@ -101,6 +101,8 @@ After LARP's "Classic PC" profile, for the title's **Default** controller scheme
 
 Every binding, and the options (`sensitivity`, `ads_sensitivity`, `invert_y`, `wheel_invert`, `keyboard_driving`, `vehicle_auto_center`, `walk_scale`, `soft_trigger_scale`, `lmb_melee`, `wheel_radial_panels`, `stick_drag_range`, `flight_mouse`, `scroll_zoom`), are in `controls.ini` in WinMac's data folder, written on the first start. `WINMAC_WHEEL_SLOTS` reorders the number keys' slots (angles clockwise from the top). Driving, flying, the direct camera and the map need build 1.0.2.1.
 
+On-screen button prompts show the bound keys in place of the pad's pictures (build 1.0.2.1; from LARP). `WINMAC_PROMPTS=xbox` keeps the pad's.
+
 ### Legacy layout (`WINMAC_KEYMAP=legacy`, or no `WINMAC_KEYMAP`)
 
 Scripted key presses (`WINMAC_KEYS`) always use this table.

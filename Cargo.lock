@@ -975,6 +975,12 @@ dependencies = [
  "memchr",
  "miniz_oxide",
  "serde",
+ "thiserror",
+ "tracing",
+ "windows-sys",
+ "winmac-core",
+ "winmac-formats",
+ "winmac-loader",
 ]
 
 [[package]]
@@ -1009,6 +1015,7 @@ dependencies = [
  "windows",
  "windows-core",
  "windows-sys",
+ "winmac-core",
  "winmac-formats",
  "winmac-game",
  "winmac-gpu",
