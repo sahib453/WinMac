@@ -2696,6 +2696,21 @@ static struct {
     void (*ShaderDetection)(IRCompiler *, bool);
 } ir;
 static pthread_mutex_t converter_lock = PTHREAD_MUTEX_INITIALIZER;
+// mac: one conversion at a time. D3DMetal's converter (GPTK 4.0 beta 4) gave
+// damaged libraries when several workers converted at once: on an M5 Pro under
+// macOS 27.2, a start that handed ~3000 early pipelines to the workers had
+// ~1150 refused ("Failed to materializeAll", "unlowered function call to
+// air.sample_.v4f32") and drew a black screen; one at a time, none was refused.
+// WINMAC_MSC_SERIAL=0 lets conversions overlap again.
+static pthread_mutex_t convert_lock = PTHREAD_MUTEX_INITIALIZER;
+static int convert_serial(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("WINMAC_MSC_SERIAL"); on = !(e && strcmp(e, "0") == 0); }
+    return on;
+}
+static void convert_enter(void) { if (convert_serial()) pthread_mutex_lock(&convert_lock); }
+static void convert_leave(void) { if (convert_serial()) pthread_mutex_unlock(&convert_lock); }
 
 static int load_converter(char *err, size_t errlen)
 {
@@ -2902,12 +2917,14 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
     // 3. Cache miss: run Apple's DXIL-to-Metal-IR converter.
     if (!library) {
         if (!load_converter(err, errlen)) return nil;
+        convert_enter();
         IRCompiler *compiler = ir.CompilerCreate();
         configure(compiler);
         if (dual) {
             if (!ir.DualSource) {
                 snprintf(err, errlen, "this converter has no dual-source blending");
                 ir.CompilerDestroy(compiler);
+                convert_leave();
                 return nil;
             }
             // IRDualSourceBlendingConfigurationForceEnabled.
@@ -2917,6 +2934,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
             if (!ir.EnableEmulation || !ir.HasGeometryShader || !ir.InputTopology) {
                 snprintf(err, errlen, "this converter has no geometry emulation");
                 ir.CompilerDestroy(compiler);
+                convert_leave();
                 return nil;
             }
             ir.EnableEmulation(compiler, true);
@@ -2939,6 +2957,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
             if (e) ir.ErrorDestroy(e);
             if (in) ir.ObjectDestroy(in);
             ir.CompilerDestroy(compiler);
+            convert_leave();
             return nil;
         }
         int stage = ir.ObjectStage(out);
@@ -2964,6 +2983,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
         ir.ObjectDestroy(out);
         ir.ObjectDestroy(in);
         ir.CompilerDestroy(compiler);
+        convert_leave();
         if (!bytes) {
             snprintf(err, errlen, "no metallib for stage %d", stage);
             return nil;
