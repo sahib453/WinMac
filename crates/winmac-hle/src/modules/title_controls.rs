@@ -35,7 +35,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
 }
 
 #[cfg(windows)]
-pub(crate) use image::{add_motion, camera_live, drop_motion, look, set_auto_center, set_look};
+pub(crate) use image::{add_motion, camera_live, drop_motion, look, set_auto_center, set_look, set_zoom};
 
 #[cfg(not(windows))]
 pub(crate) fn look() -> Title {
@@ -70,6 +70,36 @@ mod image {
 
     const LOOK_PULL: usize = 0x00e4_e3d0;
     const LOOK_PULL_PROLOGUE: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
+
+    /// The call that makes the main viewport from a camera frame (`rdx`), and its target; the frame's vertical
+    /// field of view in degrees. From LARP's `fov.rs`.
+    const VIEWPORT_CALL_SITE: usize = 0x04a2_4896;
+    const VIEWPORT_FROM_FRAME: usize = 0x0087_4e80;
+    const FRAME_FOV: usize = 0x50;
+    /// The aim zoom asked for, `f32` bits.
+    static ZOOM_BITS: AtomicU32 = AtomicU32::new(0);
+
+    pub(crate) fn set_zoom(zoom: f32) {
+        ZOOM_BITS.store(zoom.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Before the viewport is made: the copy's field of view narrowed by the zoom.
+    unsafe extern "C" fn making_viewport(regs: *mut Regs) {
+        // SAFETY: `callhook`'s saved registers.
+        let frame = unsafe { (*regs).rdx } as usize;
+        let zoom = f32::from_bits(ZOOM_BITS.load(Ordering::Relaxed));
+        if frame == 0 || zoom <= 1.0 {
+            return;
+        }
+        let at = (frame + FRAME_FOV) as *mut f32;
+        // SAFETY: the call's second argument, the title's own local copy of the camera frame.
+        let fov = unsafe { at.read_unaligned() };
+        if (1.0..130.0).contains(&fov) {
+            let narrowed = 2.0 * ((fov.to_radians() / 2.0).tan() / zoom).atan();
+            // SAFETY: as above.
+            unsafe { at.write_unaligned(narrowed.to_degrees()) };
+        }
+    }
 
     const PED_COMP_STRIDE: usize = 0x0abb_eecc;
     const PED_COMP_MAP: usize = 0x0abb_eed8;
@@ -163,6 +193,11 @@ mod image {
         tracing::info!("controls: build 1.0.2.1: W / S are gas / brake at the wheel");
         // SAFETY: the caller's promise; each hook checks the bytes it replaces.
         unsafe { install_vehicle_and_map(base) };
+        // SAFETY: the caller's promise; the bytes are checked to be that call first.
+        match unsafe { callhook::redirect_call(base + VIEWPORT_CALL_SITE, base + VIEWPORT_FROM_FRAME, making_viewport) } {
+            Ok(()) => tracing::info!("controls: scroll zoom hooked"),
+            Err(e) => tracing::warn!(error = %e, "controls: scroll zoom not hooked"),
+        }
         if std::env::var("WINMAC_MOUSE_CAMERA")
             .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "stick"))
         {

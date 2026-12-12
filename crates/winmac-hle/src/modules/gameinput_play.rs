@@ -87,8 +87,9 @@ const POINT_AT: u64 = 200_000;
 const RELEASE_AT: u64 = 500_000;
 const DONE_AT: u64 = 580_000;
 
-/// How long one notch of the scroll wheel holds the zoom stick, in µs.
-const ZOOM_NOTCH: u64 = 150_000;
+/// What one notch of the scroll wheel does to the aim zoom, and the most it zooms.
+const ZOOM_STEP: f32 = 1.25;
+const ZOOM_MOST: f32 = 4.0;
 
 /// Mouse counts from the wheel's centre to a full stick.
 const WHEEL_RANGE: f32 = 120.0;
@@ -106,6 +107,8 @@ pub(super) struct Look {
     pub paused: bool,
     /// The camera's speed, over the settings menu's.
     pub speed: f32,
+    /// How far the scroll wheel has zoomed the aim; 0 or 1 not at all.
+    pub zoom: f32,
 }
 
 #[derive(Default)]
@@ -122,8 +125,8 @@ pub(super) struct Play {
     right_drag: Option<(f32, f32)>,
     /// F5: the on-foot keys at the wheel and in the pilot's seat.
     on_foot_keys: bool,
-    /// The zoom the scroll wheel asked for: the stick's way and until when.
-    zoom: (f32, u64),
+    /// The aim zoom the scroll wheel has set; 0 not aiming.
+    zoom: f32,
     /// Where the mouse has put the flying stick, and when.
     fly: ((f32, f32), u64),
 }
@@ -193,6 +196,7 @@ impl Play {
         let mut look = Look {
             paused: false,
             speed: map.option("sensitivity"),
+            zoom: 1.0,
         };
 
         if title.map {
@@ -286,16 +290,19 @@ impl Play {
                     0
                 });
         }
-        // Aiming on foot, a notch is a short push of the left stick (up zooms in), not a change of weapon.
+        // Aiming on foot, the wheel zooms the camera instead of changing weapon; letting go of aim ends it.
         if held("aim_key") && !driving && !flying && !tab && option(Control::ScrollZoom, "scroll_zoom") != 0.0 {
+            let mut zoom = self.zoom.max(1.0);
             if scroll != 0 {
-                let way = if scroll & LEFT != 0 { 1.0 } else { -1.0 };
-                let from = if self.zoom.0 == way { self.zoom.1.max(now) } else { now };
-                self.zoom = (way, from + ZOOM_NOTCH);
+                zoom *= if scroll & LEFT != 0 { ZOOM_STEP } else { 1.0 / ZOOM_STEP };
                 scroll = 0;
             }
+            self.zoom = zoom.clamp(1.0, ZOOM_MOST);
+            look.zoom = self.zoom;
+            // Turn slower the closer the view.
+            look.speed /= self.zoom;
         } else {
-            self.zoom = (0.0, 0);
+            self.zoom = 0.0;
         }
         buttons |= scroll;
 
@@ -334,9 +341,6 @@ impl Play {
         }
         if out.left_trigger > 0.5 {
             look.speed *= option(Control::AimSpeed, "ads_sensitivity").clamp(0.1, 2.0);
-        }
-        if now < self.zoom.1 {
-            out.left_y = self.zoom.0;
         }
         if option(Control::ClickFights, "lmb_melee") != 0.0
             && title.unarmed
@@ -600,12 +604,13 @@ mod tests {
     fn scrolling_while_aiming_zooms_and_keeps_the_weapon() {
         let mut play = Play::default();
         let notch = PadState { buttons: LEFT, ..Default::default() };
-        let (pad, _) = play.apply(notch, &[MOUSE_RIGHT], FOOT, (0.0, 0.0), 0);
-        assert_eq!((pad.buttons, pad.left_y), (0, 1.0));
-        let (pad, _) = play.apply(PadState::default(), &[MOUSE_RIGHT], FOOT, (0.0, 0.0), ZOOM_NOTCH);
-        assert_eq!(pad.left_y, 0.0);
-        let (pad, _) = play.apply(notch, &[], FOOT, (0.0, 0.0), 2 * ZOOM_NOTCH);
-        assert_eq!((pad.buttons, pad.left_y), (LEFT, 0.0));
+        let (pad, look) = play.apply(notch, &[MOUSE_RIGHT], FOOT, (0.0, 0.0), 0);
+        assert_eq!((pad.buttons, pad.left_y, look.zoom), (0, 0.0, ZOOM_STEP));
+        assert!(look.speed < 1.0);
+        let (_, look) = play.apply(PadState::default(), &[MOUSE_RIGHT], FOOT, (0.0, 0.0), 1);
+        assert_eq!(look.zoom, ZOOM_STEP);
+        let (pad, look) = play.apply(notch, &[], FOOT, (0.0, 0.0), 2);
+        assert_eq!((pad.buttons, look.zoom), (LEFT, 1.0));
     }
 
     #[test]

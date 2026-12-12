@@ -905,6 +905,7 @@ impl State {
         {
             use crate::settings::options::Control;
             let option = |control, name| controls::value(control, self.play.bindings.option(name)) != 0.0;
+            crate::modules::title_controls::set_zoom(look.zoom);
             crate::modules::title_controls::set_look(look.paused, look.speed, option(Control::InvertY, "invert_y"));
             crate::modules::title_controls::set_auto_center(option(Control::AutoCenter, "vehicle_auto_center"));
         }

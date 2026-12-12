@@ -81,7 +81,7 @@ After LARP's "Classic PC" profile, for the title's **Default** controller scheme
 | Left / right button, or X / Z | Shoot / aim (RT / LT) |
 | 1 to 8 (top row or keypad) | Weapon wheel slot |
 | Tab (held) + mouse | Weapon wheel; middle click or Q turns its page |
-| Scroll wheel | Cycle weapons (d-pad left / right); while aiming, zoom |
+| Scroll wheel | Cycle weapons (d-pad left / right); while aiming, zoom the camera (up in, down out; letting go of aim ends it) |
 | Shift / Space / C or Left Ctrl | Sprint (L3) / jump (A) / crouch (B) |
 | F or E | Interact, enter or leave a vehicle (Y) |
 | Q or middle click | Cover (RB) |
