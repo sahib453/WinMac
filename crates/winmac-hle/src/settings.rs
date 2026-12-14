@@ -35,9 +35,46 @@ impl Opt {
     fn text(&self, pick: Pick) -> String {
         match pick {
             Some(i) => self.def.choices[i].text.to_owned(),
-            None => "default (launcher's)".to_owned(),
+            None => match launcher_value(self.def) {
+                Some(value) => format!("default ({value})"),
+                None => "default (launcher's)".to_owned(),
+            },
         }
     }
+}
+
+/// What an option left at default is: the launcher's environment variable for it, or `controls.ini`'s value, as one
+/// of the option's choices where one matches. `None` when neither says.
+fn launcher_value(def: &options::Setting) -> Option<String> {
+    use options::Control as C;
+    let env = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    let raw = match def.target {
+        Target::Upscaler => env("WINMAC_FIDELITYFX_METALFX")?,
+        Target::FrameGeneration => env("WINMAC_METALFX_FG")?,
+        Target::FrameGenerationClean => env("WINMAC_METALFX_FG_CLEAN")?,
+        Target::PresentFilter => env("WINMAC_METAL_PRESENT_FILTER")?,
+        Target::FrameCounter => env("WINMAC_METAL_FPS_OVERLAY")?,
+        Target::Control(C::MouseSpeed) => env("WINMAC_MOUSE_SENS").unwrap_or_else(|| "1".to_owned()),
+        Target::Control(control) => {
+            let name = match control {
+                C::AimSpeed => "ads_sensitivity",
+                C::InvertY => "invert_y",
+                C::ScrollZoom => "scroll_zoom",
+                C::WheelInvert => "wheel_invert",
+                C::KeyboardDriving => "keyboard_driving",
+                C::AutoCenter => "vehicle_auto_center",
+                C::FlightMouse => "flight_mouse",
+                C::ClickFights => "lmb_melee",
+                C::MouseSpeed => return None,
+            };
+            crate::modules::gameinput::controls_option(name)?.to_string()
+        }
+    };
+    let number = raw.parse::<f64>().ok();
+    let choice = def.choices.iter().find(|c| {
+        c.text.eq_ignore_ascii_case(&raw) || number.is_some_and(|n| (n - c.value).abs() < 1e-4)
+    });
+    Some(choice.map_or(raw, |c| c.text.to_owned()))
 }
 
 struct State {
@@ -136,6 +173,23 @@ fn ours_status(target: Target) -> String {
         Target::Control(control) => crate::modules::gameinput::controls::status(control),
         Target::FrameCounter => String::new(),
     }
+}
+
+/// Moves option `key` `by` choices along, as the menu would (written to the file, in effect at once); from
+/// default it starts at 1x. False if there is no settings file in this run.
+pub(crate) fn step(key: &str, by: isize) -> bool {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else {
+        return false;
+    };
+    let Some(o) = s.opts.iter().position(|o| o.def.key == key) else {
+        return false;
+    };
+    let choices = s.opts[o].def.choices;
+    let from = s.opts[o].wanted.or_else(|| choices.iter().position(|c| (c.value - 1.0).abs() < 1e-4)).unwrap_or(0);
+    let to = from.saturating_add_signed(by).min(choices.len() - 1);
+    menu::change(s, o, Some(to));
+    true
 }
 
 /// Writes the file's text, through a new file put in its place.
