@@ -200,6 +200,94 @@ struct CompletionState {
 static STATE: Mutex<State> = Mutex::new(State { refreshed: u64::MAX, held: Held::new() });
 static SUBMIT: Mutex<VecDeque<SubmitJob>> = Mutex::new(VecDeque::new());
 static SUBMIT_CV: Condvar = Condvar::new();
+/// `WINMAC_METAL_PARALLEL_SUBMIT` above 1: what the extra submit workers wait on. They are woken on every push but
+/// take a job only when a backlog is queued ([`backlog`]); the first worker waits on [`SUBMIT_CV`] as before.
+static SUBMIT_EXTRA_CV: Condvar = Condvar::new();
+/// The most words of back-to-back batches merged into one command buffer.
+const MAX_MERGED_WORDS: usize = 56_000;
+
+/// Whether the queue's front is a run of non-empty batches of at least [`MAX_MERGED_WORDS`] words: work for an
+/// extra worker. Below that the first worker would merge it into its next command buffer, which an extra worker
+/// taking it at once would split into small command buffers (more command buffers, a slower GPU: seen at two
+/// workers on a base M5, GPU 40.5 -> 46.5 ms a frame).
+fn backlog(q: &VecDeque<SubmitJob>) -> bool {
+    let mut words = 0usize;
+    for job in q {
+        match job {
+            SubmitJob::Batch { words: w, .. } if !w.is_empty() => {
+                words += w.len();
+                if words >= MAX_MERGED_WORDS {
+                    return true;
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn notify_submit() {
+    SUBMIT_CV.notify_one();
+    if submit_workers() > 1 {
+        SUBMIT_EXTRA_CV.notify_one();
+    }
+}
+
+/// `WINMAC_METAL_SUBMIT_QOS=1`: the submit and completion threads ask macOS for the user-interactive class, so the
+/// scheduler keeps them on performance cores (a thread with no class can be moved to an efficiency core when many
+/// threads are busy; the submit thread's Metal calls then take several times as long).
+fn promote_queue_thread(name: &str) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| crate::switch::on("WINMAC_METAL_SUBMIT_QOS")) {
+        return;
+    }
+    let (ok, status, qos_rc, _) = super::bridge::promote_current_thread_qos(false);
+    tracing::info!(thread = name, ok, status, qos_rc, "metal: queue thread asks for the user-interactive class (WINMAC_METAL_SUBMIT_QOS)");
+}
+
+/// `WINMAC_METAL_PARALLEL_SUBMIT=<n>` (1 to 4; unset 1): `n` submit workers. Each job gets a ticket as it is taken
+/// from [`SUBMIT`], in order. A batch waits for its turn in [`TURN`] only to put its command buffer in Metal's queue
+/// (the bridge passes the turn on at once) and encodes beside the next batch; what is done once a job is
+/// submitted (what it owes, its token) waits for its turn in [`FINISHED_TURN`]. Every other job (a present, a
+/// signal, uploads, a sync) runs alone in its turn, after everything ahead of it was submitted and accounted for,
+/// as with one worker. Workers past the first take only a backlog (see [`backlog`]). 1: no tickets, no extra
+/// workers, no turn call: the old single-worker path.
+fn submit_workers() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("WINMAC_METAL_PARALLEL_SUBMIT").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1).clamp(1, 4);
+        if n > 1 {
+            tracing::info!(workers = n, "metal: submissions are encoded by several threads at once, in order (WINMAC_METAL_PARALLEL_SUBMIT)");
+        }
+        n
+    })
+}
+/// The next job's ticket (taken under [`SUBMIT`]'s lock).
+static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
+/// Whose turn it is to put a command buffer in the queue (the bridge reads and writes it too).
+static TURN: AtomicU64 = AtomicU64::new(1);
+/// Whose turn it is to account for its submission. A lock and a condition variable, not a spin: a worker waits
+/// here for the whole of the encode ahead of it, and spinning (yield / 20 us sleeps) under Rosetta cost CPU time
+/// the title needs and woke late.
+static FINISHED_TURN: Mutex<u64> = Mutex::new(1);
+static FINISHED_CV: Condvar = Condvar::new();
+
+fn wait_finished_turn(ticket: u64) {
+    let mut turn = FINISHED_TURN.lock().unwrap_or_else(|e| e.into_inner());
+    while *turn != ticket {
+        turn = FINISHED_CV.wait(turn).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Passes both turns on when a job's work is over, whichever way it ended.
+struct TurnDone(u64);
+impl Drop for TurnDone {
+    fn drop(&mut self) {
+        TURN.fetch_max(self.0 + 1, Ordering::AcqRel);
+        *FINISHED_TURN.lock().unwrap_or_else(|e| e.into_inner()) = self.0 + 1;
+        FINISHED_CV.notify_all();
+    }
+}
 static PENDING_PRESENTS: Mutex<u64> = Mutex::new(0);
 static PRESENT_CV: Condvar = Condvar::new();
 static COMPLETION: Mutex<CompletionState> = Mutex::new(CompletionState { owed: VecDeque::new(), last: 0 });
@@ -308,7 +396,7 @@ fn enqueue_submit(mut job: SubmitJob) {
         _ => {}
     }
     q.push_back(job);
-    SUBMIT_CV.notify_one();
+    notify_submit();
 }
 
 /// Waits until all queued submissions have been committed to the Metal command queue.
@@ -321,7 +409,7 @@ pub(crate) fn flush_submits() {
     {
         let mut q = SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
         q.push_back(SubmitJob::Sync(pair.clone()));
-        SUBMIT_CV.notify_one();
+        notify_submit();
     }
     let (lock, cv) = &*pair;
     let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -688,13 +776,23 @@ pub(crate) fn holds(queue: usize) -> bool {
 fn workers() {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
-        let _ = std::thread::Builder::new().name("winmac metal submit".into()).spawn(|| {
+        for worker in 0..submit_workers() {
+        let name = if worker == 0 { "winmac metal submit".to_string() } else { format!("winmac metal submit {worker}") };
+        let _ = std::thread::Builder::new().name(name).spawn(move || {
             let Some(m) = super::metal() else { return };
+            promote_queue_thread("submit");
+            let ordered = submit_workers() > 1;
             loop {
-                let job = {
+                let (job, ticket) = {
                     let mut q = SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
-                    while q.is_empty() {
-                        q = SUBMIT_CV.wait(q).unwrap_or_else(|e| e.into_inner());
+                    if worker == 0 {
+                        while q.is_empty() {
+                            q = SUBMIT_CV.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                    } else {
+                        while !backlog(&q) {
+                            q = SUBMIT_EXTRA_CV.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
                     }
                     let first = q.pop_front().unwrap();
                     // `WINMAC_METAL_LATE_ENTRIES`: `execute` enqueues its batch right after
@@ -724,7 +822,6 @@ fn workers() {
                     if let SubmitJob::Batch { ref mut seq, ref mut words, ref mut keep_bytes, ref mut owed } = job
                         && !words.is_empty()
                     {
-                        const MAX_MERGED_WORDS: usize = 56_000;
                         while matches!(
                             q.front(),
                             Some(SubmitJob::Batch { words: next, .. })
@@ -747,7 +844,18 @@ fn workers() {
                             owed.staging.extend(next_owed.staging);
                         }
                     }
-                    job
+                    let ticket = if ordered { NEXT_TICKET.fetch_add(1, Ordering::Relaxed) } else { 0 };
+                    (job, ticket)
+                };
+                // One worker (ticket 0): no turns at all, the path as it was before WINMAC_METAL_PARALLEL_SUBMIT.
+                let _turn = if ticket != 0 {
+                    let batch = matches!(&job, SubmitJob::Batch { words, .. } if !words.is_empty());
+                    if !batch {
+                        wait_finished_turn(ticket);
+                    }
+                    Some(TurnDone(ticket))
+                } else {
+                    None
                 };
                 match job {
                     SubmitJob::Batch { seq, words, keep_bytes, owed } => {
@@ -772,7 +880,14 @@ fn workers() {
                             }
                             continue;
                         }
-                        let res = m.submit_words(&words);
+                        let res = if ticket != 0 {
+                            let res = m.submit_words_turn(&words, ticket, &TURN);
+                            TURN.fetch_max(ticket + 1, Ordering::AcqRel);
+                            wait_finished_turn(ticket);
+                            res
+                        } else {
+                            m.submit_words(&words)
+                        };
                         drop(keep_bytes);
                         let serial = match res {
                             Ok(serial) => {
@@ -866,8 +981,10 @@ fn workers() {
                 }
             }
         });
+        }
         let _ = std::thread::Builder::new().name("winmac metal completion".into()).spawn(|| {
             let Some(m) = super::metal() else { return };
+            promote_queue_thread("completion");
             loop {
                 let next = {
                     let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());

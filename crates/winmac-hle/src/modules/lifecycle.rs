@@ -267,6 +267,15 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
 
 /// Shows a stand-in for the top-level title window `title` (see
 /// [`STAND_IN`]); `ShowWindow` on `title` then shows or hides the stand-in.
+/// mac: `WINMAC_WINDOW_TITLE=<text>`: the stand-in window shows this instead of the title's own text,
+/// and the title's later renames are not passed on. Unset or empty: the title's text.
+fn window_title() -> Option<&'static str> {
+    static TITLE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    TITLE
+        .get_or_init(|| std::env::var("WINMAC_WINDOW_TITLE").ok().map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()))
+        .as_deref()
+}
+
 fn stand_in(title: HWND, ex_style: u32, style: u32, x: i32, y: i32, width: i32, height: i32) {
     if title.is_null() {
         return;
@@ -301,6 +310,8 @@ fn stand_in(title: HWND, ex_style: u32, style: u32, x: i32, y: i32, width: i32, 
         text.push(0);
         (wm::GetClassLongPtrW(title, wm::GCLP_HICON), text)
     };
+    // mac: `WINMAC_WINDOW_TITLE=<text>` shows that in place of the title's own window text.
+    let text = window_title().map_or(text, |t| t.encode_utf16().chain([0]).collect());
     let (sender, receiver) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("winmac-window".into())
@@ -562,7 +573,7 @@ extern "system" fn window_proc(
         let result = wm::CallWindowProcW(title, hwnd, message, wparam, lparam);
         // The stand-in shows the title's text. Its thread never waits for
         // The title's, so this cannot deadlock.
-        if message == wm::WM_SETTEXT && !window.is_null() {
+        if message == wm::WM_SETTEXT && !window.is_null() && window_title().is_none() {
             wm::SendMessageTimeoutW(
                 window,
                 wm::WM_SETTEXT,

@@ -383,6 +383,23 @@ pub extern "system" fn SuspendThread(thread: *mut c_void) -> u32 {
     host::suspend_thread(thread)
 }
 
+/// The title's thread priorities go to Wine as asked, where `THREAD_PRIORITY_TIME_CRITICAL` (15)
+/// becomes a macOS fixed real-time priority (63), which takes cores ahead of every other thread.
+/// Each thread's first ask of each priority is logged (thread id, its start, the priority).
+/// `WINMAC_THREAD_PRIORITY_CAP=<n>`: an ask above `n` (-15..15) is `n` instead (2 is
+/// `THREAD_PRIORITY_HIGHEST`, which stays timeshare). Unset: as asked.
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    static CAP: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    let cap = *CAP.get_or_init(|| std::env::var("WINMAC_THREAD_PRIORITY_CAP").ok().and_then(|v| v.trim().parse::<i32>().ok()).filter(|n| (-15..=15).contains(n)));
+    // THREAD_MODE_BACKGROUND_BEGIN / _END are not levels.
+    let given = match cap {
+        Some(c) if priority > c && priority < 0x10000 => c,
+        _ => priority,
+    };
+    host::note_priority(thread, priority, given);
+    host::set_thread_priority(thread, given)
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -416,6 +433,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SuspendThread),
+            hle_export!(SetThreadPriority),
         ],
     }
 }
@@ -584,6 +602,25 @@ mod host {
         }
         host!("kernel32.dll", "SuspendThread": extern "system" fn(*mut c_void) -> u32)(thread)
     }
+
+    pub(super) fn set_thread_priority(thread: *mut c_void, priority: i32) -> i32 {
+        host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, priority)
+    }
+
+    pub(super) fn note_priority(thread: *mut c_void, asked: i32, given: i32) {
+        static SEEN: std::sync::Mutex<Vec<(u32, i32)>> = std::sync::Mutex::new(Vec::new());
+        let tid = host!("kernel32.dll", "GetThreadId": extern "system" fn(*mut c_void) -> u32)(thread);
+        {
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.contains(&(tid, asked)) || seen.len() > 512 {
+                return;
+            }
+            seen.push((tid, asked));
+        }
+        let start = start_address(thread);
+        let title = winmac_loader::in_title_image(start);
+        tracing::info!(tid, asked, given, start = format_args!("{start:#x}"), title, "thread priority asked by the title");
+    }
 }
 
 #[cfg(not(windows))]
@@ -653,6 +690,12 @@ mod host {
     pub(super) fn suspend_thread(_: *mut c_void) -> u32 {
         0
     }
+
+    pub(super) fn set_thread_priority(_: *mut c_void, _: i32) -> i32 {
+        1
+    }
+
+    pub(super) fn note_priority(_: *mut c_void, _: i32, _: i32) {}
 }
 
 #[cfg(test)]

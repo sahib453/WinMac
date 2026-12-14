@@ -630,7 +630,7 @@ static CGSize fit_layer(void)
 
 // Mouse look through AppKit (`WINMAC_MOUSE_PAD`, on unless 0): clicking inside the game window hides the cursor and
 // frees it from the pointer
-// (CGAssociateMouseAndMouseCursorPosition), so event.deltaX/deltaY give relative motion with no screen edge; F8,
+// (CGAssociateMouseAndMouseCursorPosition), so event.deltaX/deltaY give relative motion with no screen edge; F6,
 // Option+Esc or the window losing the focus give it back. Plain Esc goes to the title (its pause menu). Buttons while
 // captured: bit 0 left, bit 1 right, bit 2 middle (entry 23 hands them out).
 //
@@ -818,7 +818,7 @@ static void install_mouse_monitor_main(void)
             unsigned short kc = event.keyCode;
             if (kc == 53 && (event.modifierFlags & NSEventModifierFlagOption)) { // Option+Esc releases capture (plain Esc opens pause menu)
                 if (mouse_captured) set_mouse_captured_main(0);
-            } else if (kc == 100) { // F8 toggles capture
+            } else if (kc == 97) { // F6 toggles capture (F8 is the game's: vehicle camera auto-center)
                 if (mouse_captured) {
                     set_mouse_captured_main(0);
                 } else if (gw && gw.isKeyWindow && NSApp.isActive) {
@@ -828,7 +828,9 @@ static void install_mouse_monitor_main(void)
             return event;
         }
         if (type == NSEventTypeLeftMouseUp || type == NSEventTypeRightMouseUp || type == NSEventTypeOtherMouseUp) {
-            uint32_t bit = type == NSEventTypeLeftMouseUp ? 1u : type == NSEventTypeRightMouseUp ? 2u : 4u;
+            // Button 3 / 4 (back, forward) are bits 8 / 16.
+            uint32_t bit = type == NSEventTypeLeftMouseUp ? 1u : type == NSEventTypeRightMouseUp ? 2u
+                : event.buttonNumber == 3 ? 8u : event.buttonNumber == 4 ? 16u : 4u;
             os_unfair_lock_lock(&mouse_lock);
             mouse_held &= ~bit;
             if (!(mouse_held & 3u)) {
@@ -855,7 +857,8 @@ static void install_mouse_monitor_main(void)
         }
         if (type == NSEventTypeRightMouseDown || type == NSEventTypeOtherMouseDown) {
             if (mouse_captured) {
-                uint32_t bit = type == NSEventTypeRightMouseDown ? 2u : 4u;
+                uint32_t bit = type == NSEventTypeRightMouseDown ? 2u
+                    : event.buttonNumber == 3 ? 8u : event.buttonNumber == 4 ? 16u : 4u;
                 if (pressure && bit == 2u) [pressure_config() set];
                 press_down(event, bit, pressure);
             }
@@ -890,6 +893,57 @@ static void install_mouse_monitor_main(void)
 }
 
 // 2: a Metal layer on window `hwnd`'s client area, through winemac.
+// The app's identity, on the main thread once the game's window has its layer (original Mac work for the packaged app):
+// - `WINMAC_APP_NAME=<name>`: the name macOS shows for this process in the menu bar, the Dock and the app switcher
+//   (LaunchServices' display name, the call Java's -Xdock:name makes), and the title of the application menu. Without
+//   it the process is Wine's loader and shows as "wine".
+// - `WINMAC_APP_ICON=<path of an .icns or image>`: the Dock icon.
+// - `WINMAC_FULLSCREEN=1`: the window goes to macOS full screen (its own Space) a moment after it is shown.
+static void app_identity_main(void)
+{
+    const char *name = getenv("WINMAC_APP_NAME");
+    if (name && *name) {
+        NSString *n = [NSString stringWithUTF8String:name];
+        typedef CFTypeRef (*asn_fn)(void);
+        typedef OSStatus (*set_fn)(int, CFTypeRef, CFStringRef, CFTypeRef, CFDictionaryRef *);
+        asn_fn get_asn = (asn_fn)dlsym(RTLD_DEFAULT, "_LSGetCurrentApplicationASN");
+        set_fn set_item = (set_fn)dlsym(RTLD_DEFAULT, "_LSSetApplicationInformationItem");
+        CFStringRef *key = (CFStringRef *)dlsym(RTLD_DEFAULT, "_kLSDisplayNameKey");
+        int st = -1;
+        if (get_asn && set_item && key && *key) {
+            CFTypeRef asn = get_asn();
+            if (asn) st = (int)set_item(-2, asn, *key, (__bridge CFStringRef)n, NULL);
+        }
+        NSMenu *menu = NSApp.mainMenu;
+        if (menu.numberOfItems > 0) {
+            NSMenuItem *app = [menu itemAtIndex:0];
+            app.title = n;
+            app.submenu.title = n;
+        }
+        fprintf(stderr, "winmac_metal: app name \"%s\" (WINMAC_APP_NAME; LaunchServices answered %d, 0 is done)\n", name, st);
+    }
+    const char *icon = getenv("WINMAC_APP_ICON");
+    if (icon && *icon) {
+        NSImage *image = [[NSImage alloc] initWithContentsOfFile:[NSString stringWithUTF8String:icon]];
+        if (image) NSApp.applicationIconImage = image;
+        fprintf(stderr, "winmac_metal: Dock icon %s (WINMAC_APP_ICON)\n", image ? "set" : "not read");
+    }
+    const char *fs = getenv("WINMAC_FULLSCREEN");
+    if (fs && strcmp(fs, "1") == 0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            NSView *view = (__bridge NSView *)metal_view;
+            NSWindow *w = [view isKindOfClass:[NSView class]] ? view.window : nil;
+            if (!w) { fprintf(stderr, "winmac_metal: full screen: no window (WINMAC_FULLSCREEN)\n"); return; }
+            if (w.styleMask & NSWindowStyleMaskFullScreen) return;
+            w.collectionBehavior = (w.collectionBehavior & ~NSWindowCollectionBehaviorFullScreenAuxiliary) | NSWindowCollectionBehaviorFullScreenPrimary;
+            [NSApp activateIgnoringOtherApps:YES];
+            [w makeKeyAndOrderFront:nil];
+            [w toggleFullScreen:nil];
+            fprintf(stderr, "winmac_metal: full screen asked (WINMAC_FULLSCREEN)\n");
+        });
+    }
+}
+
 struct layer_args { u64 hwnd, ok, width, height; char err[128]; };
 static NTSTATUS make_layer(void *p)
 {
@@ -925,6 +979,7 @@ static NTSTATUS make_layer(void *p)
                 const char *ds = getenv("WINMAC_METAL_DISPLAY_SYNC");
                 if (ds && strcmp(ds, "0") == 0) layer.displaySyncEnabled = NO;
                 install_mouse_monitor_main();
+                app_identity_main();
             });
         }
         CGSize size = fit_layer();
@@ -1057,7 +1112,7 @@ static NSString *const PRESENT_SOURCE = @
     "    float2 ndc = float2(px.x * h.inv_target.x * 2.0 - 1.0, 1.0 - px.y * h.inv_target.y * 2.0);\n"
     "    V o; o.position = float4(ndc, 0.0, 1.0); o.uv = k * h.rect.zw; return o;\n"
     "}\n"
-    "fragment float4 fps_hud_fragment(V v [[stage_in]], constant FpsHud &h [[buffer(0)]]) {\n"
+    "static float4 fps_hud_shade(V v, constant FpsHud &h) {\n"
     "    float sc = h.inv_target.z;\n"
     "    float radius = 3.5 * sc;\n"
     "    float2 half_sz = h.rect.zw * 0.5;\n"
@@ -1095,6 +1150,12 @@ static NSString *const PRESENT_SOURCE = @
     "    }\n"
     "    return bg;\n"
     "}\n"
+    // The counter's opacity (inv_target.w, 0 meaning whole): the settings menu's transparency.
+    "fragment float4 fps_hud_fragment(V v [[stage_in]], constant FpsHud &h [[buffer(0)]]) {\n"
+    "    float4 c = fps_hud_shade(v, h);\n"
+    "    float op = h.inv_target.w > 0.0 ? h.inv_target.w : 1.0;\n"
+    "    return float4(c.rgb, c.a * op);\n"
+    "}\n"
     // A panel of the layer's own (entry 18): its texels as they are, one to a pixel of the drawable.
     "fragment float4 panel_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
@@ -1114,6 +1175,23 @@ static int fps_overlay_enabled(void)
     if (fps_overlay_on < 0) fps_overlay_on = fps_overlay_env();
     return fps_overlay_on;
 }
+// The counter's corner and opacity (original Mac work): `WINMAC_METAL_HUD_CORNER=left|right` (top left, the default, or
+// top right) and `WINMAC_METAL_HUD_OPACITY=<10..100>` (percent, 100 the default); the settings menu changes both while
+// the title runs (entry 18, options 4 and 5).
+static int hud_corner_env(void)
+{
+    const char *e = getenv("WINMAC_METAL_HUD_CORNER");
+    return e && strcasecmp(e, "right") == 0 ? 1 : 0;
+}
+static int hud_opacity_env(void)
+{
+    const char *e = getenv("WINMAC_METAL_HUD_OPACITY");
+    int v = e ? atoi(e) : 100;
+    return v < 10 ? (e ? 10 : 100) : v > 100 ? 100 : v;
+}
+static int hud_corner = -1, hud_opacity = -1;
+static int hud_corner_now(void) { if (hud_corner < 0) hud_corner = hud_corner_env(); return hud_corner; }
+static int hud_opacity_now(void) { if (hud_opacity < 0) hud_opacity = hud_opacity_env(); return hud_opacity; }
 
 static uint8_t hud_char_code(char ch)
 {
@@ -1355,14 +1433,14 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     float box_w = (text_w + 10.0f) * sc;
     float box_h = ((lens[2] > 0 ? 41.0f : 17.0f) + 6.0f) * sc;
     float margin = 6.0f * sc;
-    hud->rect[0] = margin;
+    hud->rect[0] = hud_corner_now() == 1 && target_w > box_w + 2.0f * margin ? target_w - margin - box_w : margin;
     hud->rect[1] = margin;
     hud->rect[2] = box_w;
     hud->rect[3] = box_h;
     hud->inv_target[0] = target_w > 0.0f ? (1.0f / target_w) : 0.0f;
     hud->inv_target[1] = target_h > 0.0f ? (1.0f / target_h) : 0.0f;
     hud->inv_target[2] = sc;
-    hud->inv_target[3] = 0.0f;
+    hud->inv_target[3] = (float)hud_opacity_now() / 100.0f;
 
     if (disp_fps < 0.0 || disp_fps >= 28.0) {
         hud->color[0] = 0.35f; hud->color[1] = 0.96f; hud->color[2] = 0.55f; hud->color[3] = 1.0f;
@@ -1803,7 +1881,9 @@ static id<MTLFXFrameInterpolator> mfx_get_frame_interpolator(
 //         0: MetalFX frame interpolation (0 off, 1 on, 2 as WINMAC_METALFX_FG says);
 //         1: the frame-rate counter (0 off, 1 on, 2 as WINMAC_METAL_FPS_OVERLAY says);
 //         2: the present filter (0 nearest, 1 linear, 2 MetalFX spatial, 3 as WINMAC_METAL_PRESENT_FILTER says);
-//         3: frame interpolation's mended motion vectors and real camera (0 off, 1 on, 2 as WINMAC_METALFX_FG_CLEAN says).
+//         3: frame interpolation's mended motion vectors and real camera (0 off, 1 on, 2 as WINMAC_METALFX_FG_CLEAN says);
+//         4: the counter's corner (0 top left, 1 top right, 2 as WINMAC_METAL_HUD_CORNER says);
+//         5: the counter's opacity in percent (10 to 100; 0 as WINMAC_METAL_HUD_OPACITY says).
 #define PANELS 3
 static id<MTLTexture> panel_tex[PANELS];
 static u64 panel_place[PANELS], panel_inset[PANELS];
@@ -1858,6 +1938,14 @@ static NTSTATUS panel(void *p)
         } else if (a->op == 2 && a->slot == 2) {
             present_filter_mode = a->value >= 3 ? present_filter_env() : (int)a->value;
             a->value = present_filter_mode;
+            a->ok = 1;
+        } else if (a->op == 2 && a->slot == 4) {
+            hud_corner = a->value >= 2 ? hud_corner_env() : (int)a->value;
+            a->value = hud_corner;
+            a->ok = 1;
+        } else if (a->op == 2 && a->slot == 5) {
+            hud_opacity = a->value == 0 || a->value > 100 ? hud_opacity_env() : a->value < 10 ? 10 : (int)a->value;
+            a->value = hud_opacity;
             a->ok = 1;
         } else if (a->op == 2 && a->slot == 3) {
             fg_clean_on = a->value >= 2 ? fg_clean_env() : a->value != 0;
@@ -4854,6 +4942,10 @@ static id<MTLComputePipelineState> rt_positions_pipeline(void)
 // gets the number the completion word reaches when the GPU has finished it.
 // `bad` names the word where decoding stopped, when it did.
 struct submit_args { u64 stream, words, ok, serial, bad; };
+// 24 (WINMAC_METAL_PARALLEL_SUBMIT only): 7 in turn `ticket`; `turn` is the address of the word that says whose
+// turn it is to enqueue. A call of its own, so 7 and its struct stay as they were: a layer and a bridge built
+// apart can never read a ticket that was not passed (and wait for a turn that never comes).
+struct submit_turn_args { struct submit_args a; u64 ticket, turn; };
 static id<MTLCounterSet> gt_set;
 // WINMAC_METAL_GPU_TIMES=1: GPU timestamps at the start and end of every
 // compute and render encoder, summed per kind and printed every 5 s with the
@@ -4996,9 +5088,81 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
     os_unfair_lock_unlock(&gt_lock);
 }
 
-static NTSTATUS submit(void *p)
+// WINMAC_METAL_SUBMIT_PROF=1: the submit thread's CPU time by command kind (the decode loop), and the rest of each
+// submission (before the loop, after it: residency, commit), summed and logged every 5 s in ms a second.
+static _Atomic u64 sp_kind_ns[64], sp_kind_n[64], sp_pre_ns, sp_post_ns, sp_subs;
+static u64 sp_last;
+static int sp_on(void)
 {
-    struct submit_args *a = p;
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("WINMAC_METAL_SUBMIT_PROF"); on = e && strcmp(e, "0") != 0; }
+    return on;
+}
+static void sp_report(void)
+{
+    u64 now = now_ns();
+    if (!sp_last) { sp_last = now; return; }
+    if (now - sp_last < 5000000000ull) return;
+    double secs = (now - sp_last) / 1e9; sp_last = now;
+    char line[2000]; int n = snprintf(line, sizeof line, "winmac_metal: submit prof (ms/s): %llu submits, before loop %.1f, after loop %.1f; by kind:",
+        (unsigned long long)atomic_exchange(&sp_subs, 0), atomic_exchange(&sp_pre_ns, 0) / 1e6 / secs, atomic_exchange(&sp_post_ns, 0) / 1e6 / secs);
+    for (int shown = 0; shown < 22; shown++) {
+        int best = -1; u64 bv = 0;
+        for (int k = 0; k < 64; k++) { u64 v = atomic_load(&sp_kind_ns[k]); if (v > bv) { bv = v; best = k; } }
+        if (best < 0 || n > (int)sizeof line - 60) break;
+        u64 cnt = atomic_exchange(&sp_kind_n[best], 0);
+        atomic_store(&sp_kind_ns[best], 0);
+        n += snprintf(line + n, sizeof line - n, " k%d %.1f (%llu, %.1f us)", best, bv / 1e6 / secs, (unsigned long long)cnt, cnt ? bv / 1e3 / cnt : 0);
+    }
+    for (int k = 0; k < 64; k++) { atomic_store(&sp_kind_ns[k], 0); atomic_store(&sp_kind_n[k], 0); }
+    {
+        // A fixed loop timed on this thread, and its QoS class: a thread moved to an efficiency core runs it slower.
+        u64 c0 = now_ns(); volatile u64 x = 1;
+        for (u64 q = 0; q < 2000000; q++) x = x * 6364136223846793005ull + q;
+        qos_class_t qc = qos_class_self();
+        thread_time_constraint_policy_data_t tc = {0}; mach_msg_type_number_t tcn = THREAD_TIME_CONSTRAINT_POLICY_COUNT; boolean_t tcd = 0;
+        kern_return_t tkr = thread_policy_get(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&tc, &tcn, &tcd);
+        thread_precedence_policy_data_t pp = {0}; mach_msg_type_number_t ppn = THREAD_PRECEDENCE_POLICY_COUNT; boolean_t ppd = 0;
+        thread_policy_get(mach_thread_self(), THREAD_PRECEDENCE_POLICY, (thread_policy_t)&pp, &ppn, &ppd);
+        n += snprintf(line + n, sizeof line - n, "; calib %.2f ms qos 0x%x rt kr=%d default=%d period=%u comp=%u constr=%u; precedence %d default=%d; tid %u",
+                      (now_ns() - c0) / 1e6, (unsigned)qc, tkr, tcd, tc.period, tc.computation, tc.constraint, pp.importance, ppd, pthread_mach_thread_np(pthread_self()));
+    }
+    fprintf(stderr, "%s\n", line);
+}
+
+// WINMAC_METAL_PARALLEL_SUBMIT: the sync depth scratch buffer is one for every submission; two encoded at once take
+// it under this lock.
+static os_unfair_lock sync_scratch_lock = OS_UNFAIR_LOCK_INIT;
+static id<MTLBuffer> sync_depth_scratch_locked(u64 bytes, NSMutableArray * __strong *keep)
+{
+    os_unfair_lock_lock(&sync_scratch_lock);
+    id<MTLBuffer> b = sync_depth_scratch_buf(bytes, keep);
+    os_unfair_lock_unlock(&sync_scratch_lock);
+    return b;
+}
+// Waits until `turn` holds `ticket` (WINMAC_METAL_PARALLEL_SUBMIT): the jobs before have their command buffers in
+// the queue.
+static void wait_turn(_Atomic u64 *turn, u64 ticket)
+{
+    for (unsigned spins = 0; atomic_load_explicit(turn, memory_order_acquire) != ticket; spins++) {
+        if (spins < 256) sched_yield(); else usleep(20);
+    }
+}
+
+// WINMAC_METAL_PARALLEL_SUBMIT=<n> (the layer's side, crates/winmac-gpu/src/metal/queue.rs): n threads submit at
+// once. Each takes its turn (`ticket`) to make its command buffer, take the pooled buffers and its serial, and put
+// the command buffer in the queue (`enqueue`), under the submit lock; it gives the turn on and encodes outside the
+// lock, and commits. The queue runs command buffers in the order they were put in it, so the GPU sees the
+// submissions in the layer's order whoever finishes encoding first. A submission that commits command buffers of
+// its own on the way (the MetalFX scalers, structure builds) or uses state of the bridge's that one encoder at a
+// time may change keeps the lock and the turn to its commit, as before.
+static NTSTATUS submit_in_turn(struct submit_args *a, u64 ticket, u64 turn)
+{
+    u64 sp_t0 = sp_on() ? now_ns() : 0, sp_loop_end = 0;
+    // NULL for every call to 7: the single-worker path, exactly as before WINMAC_METAL_PARALLEL_SUBMIT.
+    _Atomic u64 *turn_word = (ticket && turn) ? (_Atomic u64 *)(uintptr_t)turn : NULL;
+    u64 par_serial = 0;
+    if (turn_word) wait_turn(turn_word, ticket);
     @autoreleasepool {
         const u64 *w = (const u64 *)(uintptr_t)a->stream;
         // Encoded and committed under the submit lock, in one piece: fence
@@ -5184,9 +5348,11 @@ static NTSTATUS submit(void *p)
         u64 indirect = 0, scratch_bytes = 16, tlab_bytes = 0;
         u64 rect_expands = 0, rect_scratch_bytes = 0;
         u64 rt_scratch_bytes = 0, rt_scratch_one = 0, *rt_scratch_serial_slot = NULL;
+        int alone = 0;
         for (u64 i = 0; i < a->words;) {
             u64 h = w[i], k = h & 0xffff, l = (h >> 16) & 0xffff;
             if (l == 0) break;
+            if (k == K_SPATIAL_UPSCALE || k == K_TEMPORAL_UPSCALE || k == K_AMBIENT || k >= K_BUILD_BOTTOM) alone = 1;
             if (k == K_DISPATCH && l == 12) {
                 tlab_bytes += (w[i + 5] + 15) & ~15ull;
             } else if (k == K_ARGS && l == 6) {
@@ -5290,14 +5456,28 @@ static NTSTATUS submit(void *p)
                 tlab_cap = tlab.length;
             }
         }
+        // In turn only: the pooled buffers are this submission's until its serial is known and finished (another
+        // worker may pick buffers while this one encodes outside the lock). One worker holds the lock to its commit.
+        if (turn_word) {
+            if (scratch_slot >= 0) scratch_serial[scratch_slot] = ~0ull;
+            if (tlab_slot >= 0) tlab_serial[tlab_slot] = ~0ull;
+        }
+        if (turn_word && !alone && frame_levels_on() != 2) {
+            par_serial = ++last_serial;
+            [commands enqueue];
+            pthread_mutex_unlock(&submit_lock);
+            atomic_store_explicit(turn_word, ticket + 1, memory_order_release);
+        }
         u64 at = 0;
         int ok = 1;
         u64 cur_begin[52], prev_begin[52];
         int have_cur = 0, adj = 0, adj_bar = 0;
+        if (sp_t0) atomic_fetch_add(&sp_pre_ns, now_ns() - sp_t0);
         while (at < a->words) {
             u64 header = w[at];
             u64 kind = header & 0xffff, len = (header >> 16) & 0xffff;
             if (len == 0 || at + len > a->words) { ok = 0; break; }
+            u64 sp_k = sp_t0 ? now_ns() : 0;
             const u64 *o = w + at + 1;
             if (kind != K_PASS && kind != K_END_PASS) {
                 if (adj && kind == K_BARRIER) { if (!adj_bar) atomic_fetch_add(&bp_bar, 1); adj_bar = 1; }
@@ -6045,8 +6225,10 @@ static NTSTATUS submit(void *p)
                           fprintf(stderr, "%s; %u draws, %u commands\n", line, draws, kinds);
                       }
                   } }
+                u64 sp_pe = sp_k ? now_ns() : 0;
                 END_BLIT
                 END_RENDER
+                if (sp_k) { atomic_fetch_add(&sp_kind_ns[55], now_ns() - sp_pe); atomic_fetch_add(&sp_kind_n[55], 1); }
                 // The pass's indirect draws, clamped in one batched compute dispatch before it starts.
                 if (clamped_at && scratch) {
                     u64 n_jobs = 0;
@@ -6184,7 +6366,9 @@ static NTSTATUS submit(void *p)
                         }
                     }
                 }
+                u64 sp_p0 = sp_k ? now_ns() : 0;
                 END_COMPUTE
+                u64 sp_p1 = sp_k ? now_ns() : 0;
                 MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
                 static const MTLLoadAction loads[3] = {MTLLoadActionLoad, MTLLoadActionClear, MTLLoadActionDontCare};
                 static const MTLStoreAction stores[2] = {MTLStoreActionStore, MTLStoreActionDontCare};
@@ -6236,11 +6420,21 @@ static NTSTATUS submit(void *p)
                 } else {
                     gt_cur = NULL;
                 }
+                u64 sp_p2 = sp_k ? now_ns() : 0;
                 render = [commands renderCommandEncoderWithDescriptor:pass];
                 ENC_LABEL(render, 'R')
                 if (!render) { ok = 0; break; }
                 RESET_RENDER_CACHE();
+                u64 sp_p3 = sp_k ? now_ns() : 0;
                 [render waitForFence:fence beforeStages:ALL_RENDER];
+                if (sp_k) {
+                    u64 sp_p4 = now_ns();
+                    atomic_fetch_add(&sp_kind_ns[50], sp_p0 - sp_k); atomic_fetch_add(&sp_kind_n[50], 1);
+                    atomic_fetch_add(&sp_kind_ns[51], sp_p1 - sp_p0); atomic_fetch_add(&sp_kind_n[51], 1);
+                    atomic_fetch_add(&sp_kind_ns[52], sp_p2 - sp_p1); atomic_fetch_add(&sp_kind_n[52], 1);
+                    atomic_fetch_add(&sp_kind_ns[53], sp_p3 - sp_p2); atomic_fetch_add(&sp_kind_n[53], 1);
+                    atomic_fetch_add(&sp_kind_ns[54], sp_p4 - sp_p3); atomic_fetch_add(&sp_kind_n[54], 1);
+                }
                 pass_w = o[48];
                 pass_h = o[49];
                 break;
@@ -6486,7 +6680,7 @@ static NTSTATUS submit(void *p)
                         __unsafe_unretained id<MTLComputePipelineState> sp = sync_depth_pipeline(0);
                         u64 bpr = ((w * 4) + 255ull) & ~255ull;
                         u64 bytes = bpr * h;
-                        id<MTLBuffer> scratch = sp ? sync_depth_scratch_buf(bytes, &cb_retain) : nil;
+                        id<MTLBuffer> scratch = sp ? (turn_word ? sync_depth_scratch_locked(bytes, &cb_retain) : sync_depth_scratch_buf(bytes, &cb_retain)) : nil;
                         if (!scratch) break;
                         uint32_t stride = (uint32_t)(bpr / 4);
                         COMPUTE
@@ -6507,7 +6701,7 @@ static NTSTATUS submit(void *p)
                         u64 bpp = (mode == 0) ? 2 : (mode == 2 ? 4 : 1);
                         u64 bpr = ((w * bpp) + 255ull) & ~255ull;
                         u64 bytes = bpr * h;
-                        id<MTLBuffer> scratch = sync_depth_scratch_buf(bytes, &cb_retain);
+                        id<MTLBuffer> scratch = (turn_word ? sync_depth_scratch_locked(bytes, &cb_retain) : sync_depth_scratch_buf(bytes, &cb_retain));
                         if (!scratch) break;
                         BLIT
                         [blit copyFromTexture:st sourceSlice:ss sourceLevel:sl
@@ -6756,13 +6950,17 @@ static NTSTATUS submit(void *p)
             default:
                 ok = 0;
             }
+            if (sp_k) { u64 d = now_ns() - sp_k; atomic_fetch_add(&sp_kind_ns[kind & 63], d); atomic_fetch_add(&sp_kind_n[kind & 63], 1); }
             if (!ok) break;
             at += len;
         }
+        u64 sp_e = sp_t0 ? now_ns() : 0;
         END_COMPUTE
         END_BLIT
         END_RENDER
         END_ACCEL
+        if (sp_e) atomic_fetch_add(&sp_kind_ns[63], now_ns() - sp_e);
+        sp_loop_end = sp_t0 ? now_ns() : 0;
         free(clamped_at);
         free(rect_offs);
 #undef GT_OWN
@@ -6784,7 +6982,16 @@ static NTSTATUS submit(void *p)
         if (!ok) {
             a->bad = at;
             if (rt_scratch_serial_slot) *rt_scratch_serial_slot = 0;
+            if (turn_word && scratch_slot >= 0) scratch_serial[scratch_slot] = 0;
+            if (turn_word && tlab_slot >= 0) tlab_serial[tlab_slot] = 0;
+            if (par_serial) {
+                // Already in the queue: it must be committed, or every command buffer behind it waits for good.
+                [commands encodeSignalEvent:event value:par_serial];
+                [commands commit];
+                return 0;
+            }
             pthread_mutex_unlock(&submit_lock);
+            if (turn_word) atomic_store_explicit(turn_word, ticket + 1, memory_order_release);
             return 0;
         }
         os_unfair_lock_lock(&residency_lock);
@@ -6799,7 +7006,7 @@ static NTSTATUS submit(void *p)
             commit_took(began, "submit");
         }
         os_unfair_lock_unlock(&residency_lock);
-        u64 serial = ++last_serial;
+        u64 serial = par_serial ? par_serial : ++last_serial;
         if (scratch_slot >= 0) scratch_serial[scratch_slot] = serial;
         if (tlab_slot >= 0) tlab_serial[tlab_slot] = serial;
         if (rt_scratch_serial_slot) *rt_scratch_serial_slot = serial;
@@ -6865,11 +7072,24 @@ static NTSTATUS submit(void *p)
         }];
         atomic_fetch_add(&cb_inflight, 1); atomic_store(&cb_last_commit_ns, now_ns());
         [commands commit];
-        pthread_mutex_unlock(&submit_lock);
+        if (!par_serial) {
+            pthread_mutex_unlock(&submit_lock);
+            if (turn_word) atomic_store_explicit(turn_word, ticket + 1, memory_order_release);
+        }
         a->serial = serial;
         a->ok = 1;
     }
+    if (sp_t0) { atomic_fetch_add(&sp_post_ns, now_ns() - sp_loop_end); atomic_fetch_add(&sp_subs, 1); sp_report(); }
     return 0;
+}
+static NTSTATUS submit(void *p)
+{
+    return submit_in_turn(p, 0, 0);
+}
+static NTSTATUS submit_turn(void *p)
+{
+    struct submit_turn_args *t = p;
+    return submit_in_turn(&t->a, t->ticket, t->turn);
 }
 
 // 8: waits until the GPU has finished serial `serial` or `timeout_ms` passed;
@@ -7548,6 +7768,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     placed,
     structure,
     poll_mouse,
+    submit_turn,
 };
 OBJC
 codesign -s - -f "$so" 2>/dev/null

@@ -4,12 +4,15 @@
 //! is defined in docs/asset-policy.md.
 
 pub mod cityhash;
+pub mod graphics_settings;
 pub mod hooks;
 // The title functions of mip streaming that name memory (`WINMAC_MIPS_ON_CARD`).
 pub mod mips;
 // The title's streaming pager's table (`WINMAC_PAGER_ARENA`).
 pub mod pager;
 pub mod pipelines;
+/// Keyboard key caps in place of the title's button pictures, from LARP (GPL-3.0-or-later).
+pub mod prompts;
 // The sections of a title profile, as subsystems read them.
 pub mod profile;
 pub mod sgd5;

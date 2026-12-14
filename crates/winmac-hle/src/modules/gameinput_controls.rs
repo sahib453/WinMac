@@ -10,7 +10,7 @@ use crate::settings::options::Control;
 
 /// No value from the page: the environment's.
 const UNSET: u32 = u32::MAX;
-static PAGE: [AtomicU32; 1] = [const { AtomicU32::new(UNSET) }; 1];
+static PAGE: [AtomicU32; 9] = [const { AtomicU32::new(UNSET) }; 9];
 
 fn slot(control: Control) -> &'static AtomicU32 {
     &PAGE[control as usize]
@@ -34,9 +34,13 @@ pub(crate) fn mouse_speed(env: f64) -> f64 {
     page(Control::MouseSpeed).map_or(env, |v| f64::from(v).clamp(0.1, 8.0))
 }
 
+/// The page's value for `control`, over `controls.ini`'s.
+pub(crate) fn value(control: Control, file: f32) -> f32 {
+    page(control).unwrap_or(file)
+}
+
 /// A line for the menu: how the control stands now.
 pub(crate) fn status(control: Control) -> String {
-    match control {
-        Control::MouseSpeed => String::new(),
-    }
+    let _ = control;
+    String::new()
 }

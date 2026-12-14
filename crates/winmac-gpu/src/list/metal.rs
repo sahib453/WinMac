@@ -2020,7 +2020,40 @@ extern "system" fn dispatch_mesh_x(this: This, x: u32, _flags: u64, _indirect: u
 /// (`crate::pipeline::held_back`; partial runs leave garbage bounds in title
 /// memory), and ray passes with nothing to trace.
 fn held_back(pipeline: This) -> bool {
-    crate::pipeline::held_back(pipeline) || crate::pipeline::ray_pass_left_out(pipeline, false)
+    crate::pipeline::held_back(pipeline)
+        || crate::pipeline::ray_pass_left_out(pipeline, false)
+        || skipped_compute(pipeline)
+}
+
+/// mac, a measuring tool (from github.com/dhwaj1108/WinMac 3e379f9): `WINMAC_SKIP_COMPUTE_HASHES=<prefix,...>`
+/// leaves out every compute dispatch whose program hash starts with one of the prefixes. Off when unset. What a
+/// pass costs is what leaving it out gives back; the picture may be wrong without it.
+fn skipped_compute(pipeline: This) -> bool {
+    static RULE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let hashes = RULE.get_or_init(|| {
+        let v = std::env::var("WINMAC_SKIP_COMPUTE_HASHES").unwrap_or_default();
+        let list: Vec<String> = v.split(',').map(|h| h.trim().to_owned()).filter(|h| !h.is_empty()).collect();
+        if !list.is_empty() {
+            tracing::info!(programs = ?list, "WINMAC_SKIP_COMPUTE_HASHES: matching compute dispatches left out");
+        }
+        list
+    });
+    !hashes.is_empty() && crate::pipeline::has_shader(pipeline, hashes)
+}
+
+/// mac, a measuring tool (from github.com/dhwaj1108/WinMac 3e379f9): `WINMAC_SKIP_PROBE_RESOLVE=1` leaves out the
+/// screen probes' temporal resolve (the ambient stand-in's RESOLVES role) while the stand-in
+/// (`WINMAC_AMBIENT=estimate`) is on; the stand-in's own tracking still runs. Off when unset.
+fn skip_probe_resolve(pipeline: This) -> bool {
+    static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *SKIP.get_or_init(|| {
+        let on = std::env::var("WINMAC_SKIP_PROBE_RESOLVE").is_ok_and(|v| v.trim() == "1") && crate::ambient_estimate::on();
+        if on {
+            tracing::info!("WINMAC_SKIP_PROBE_RESOLVE=1: the screen probes' temporal resolve is left out");
+        }
+        on
+    });
+    on && crate::pipeline::ambient_role(pipeline) & crate::ambient::RESOLVES != 0
 }
 
 /// Whether the command buffer is committed before the indirect dispatch of
@@ -2295,6 +2328,13 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             }
         }
         r.apply_pending_twin_uses();
+        if skip_probe_resolve(r.pipeline as This) {
+            r.arg_buf = args;
+            r.arg_fixes = arg_fixes;
+            r.ambient(p);
+            r.alpha_light(p);
+            return;
+        }
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
         r.current.stream.fix_bytes(&arg_fixes);
         r.arg_buf = args;

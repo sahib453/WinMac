@@ -43,6 +43,10 @@ pub struct Hooks {
     /// Where the title's start-up stores its world detail distance scale, which the draw
     /// distance option holds (`winmac_hle::population`).
     pub detail_scale: Option<ScaleStore>,
+    /// `frame_settings_mgr_apply(manager, settings, flag) -> u64`: commits the title's `0x6F8`-byte graphics
+    /// settings block. `WINMAC_GRAPHICS_PRESET` / `WINMAC_GRAPHICS_SET` write fields of the block before it runs
+    /// (`crate::graphics_settings`). From github.com/dhwaj1108/WinMac 3e379f9, for the same build.
+    pub settings_apply: Option<Function>,
 }
 
 /// The title's density getters. Each returns a `f32` multiplier in `xmm0`; a detour runs the
@@ -105,6 +109,12 @@ const HOOKS: Hooks = Hooks {
         traffic_parked: Function { rva: 0x4F5_66A0, entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x16, 0x55, 0x05], rip_relative: &[4] },
     }),
     // sub rsp, 28h; vbroadcastss xmm0, [rip+disp32]; vmovups [rip+disp32], xmm0.
+    // push r15, r14, r13, r12, rsi, rdi, rbp, rbx.
+    settings_apply: Some(Function {
+        rva: 0x1D7_0C40,
+        entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53],
+        rip_relative: &[],
+    }),
     detail_scale: Some(ScaleStore {
         rva: 0x1DF_5040,
         code: &[

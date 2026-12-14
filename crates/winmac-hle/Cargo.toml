@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+winmac-core.workspace = true
 winmac-gpu.workspace = true
 winmac-game.workspace = true
 winmac-loader.workspace = true

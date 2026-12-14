@@ -50,6 +50,8 @@ pub(crate) enum Call {
     Placed = 21,
     Structure = 22,
     PollMouse = 23,
+    /// [`Call::Submit`] in a turn (`WINMAC_METAL_PARALLEL_SUBMIT` above 1 only): [`SubmitTurnArgs`].
+    SubmitTurn = 24,
 }
 
 /// `poll_mouse`'s: the AppKit mouse look's input since the last call: relative motion
@@ -402,6 +404,17 @@ pub(crate) struct SubmitArgs {
     pub(crate) ok: u64,
     pub(crate) serial: u64,
     pub(crate) bad: u64,
+}
+
+/// [`Call::SubmitTurn`]'s: a [`SubmitArgs`] with the job's place in order (`ticket`) and the address of the word
+/// holding whose turn it is to put a command buffer in the queue (`turn`). Only the several-worker path
+/// (`WINMAC_METAL_PARALLEL_SUBMIT` above 1) uses it, so [`Call::Submit`] and its struct are unchanged.
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct SubmitTurnArgs {
+    pub(crate) a: SubmitArgs,
+    pub(crate) ticket: u64,
+    pub(crate) turn: u64,
 }
 
 #[repr(C)]

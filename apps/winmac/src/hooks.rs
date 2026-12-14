@@ -220,6 +220,67 @@ pub fn draw_scale(base: usize) {
     println!("draw distance  the world detail scale is held at {scale} of the title's own (WINMAC_DRAW_SCALE)");
 }
 
+/// The title's `frame_settings_mgr_apply` as it was, and the writes made to its settings block before it runs
+/// (`WINMAC_GRAPHICS_PRESET`, then `WINMAC_GRAPHICS_SET`; `winmac_game::graphics_settings`).
+static ORIG_SETTINGS_APPLY: AtomicUsize = AtomicUsize::new(0);
+static SETTINGS_WRITES: std::sync::OnceLock<Vec<(&'static str, winmac_game::graphics_settings::Value)>> =
+    std::sync::OnceLock::new();
+
+/// In place of `frame_settings_mgr_apply(manager, settings, flag)`: the title's own values are logged once, the
+/// writes are made, and the function runs as it was.
+extern "system" fn settings_apply_hook(manager: usize, settings: *mut u8, flag: u32) -> u64 {
+    use winmac_game::graphics_settings as gs;
+    if !settings.is_null()
+        && let Some(writes) = SETTINGS_WRITES.get()
+    {
+        // SAFETY: `frame_settings_mgr_apply` takes the title's live settings block of `BLOCK_LEN` bytes.
+        let block = unsafe { std::slice::from_raw_parts_mut(settings, gs::BLOCK_LEN) };
+        static OWN: std::sync::Once = std::sync::Once::new();
+        OWN.call_once(|| tracing::info!(own = %gs::describe(block), "graphics settings: the title's own values"));
+        let n = gs::apply(block, writes);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!(written = n, now = %gs::describe(block), "graphics settings: written before the title applied them"));
+    }
+    type Original = extern "system" fn(usize, *mut u8, u32) -> u64;
+    // SAFETY: the detour stored the function as it was before this could be reached.
+    let original: Original = unsafe { std::mem::transmute(ORIG_SETTINGS_APPLY.load(Ordering::Acquire)) };
+    original(manager, settings, flag)
+}
+
+/// `WINMAC_GRAPHICS_PRESET` and `WINMAC_GRAPHICS_SET` (`winmac_game::graphics_settings`): fields of the title's
+/// graphics settings written before it applies them. Neither set: no hook. Call before the title runs.
+pub fn graphics_settings(base: usize) {
+    use winmac_game::graphics_settings as gs;
+    let preset_raw = std::env::var("WINMAC_GRAPHICS_PRESET").ok().filter(|v| !v.trim().is_empty());
+    let set_raw = std::env::var("WINMAC_GRAPHICS_SET").ok().filter(|v| !v.trim().is_empty());
+    if preset_raw.is_none() && set_raw.is_none() {
+        return;
+    }
+    let mut writes = Vec::new();
+    if let Some(raw) = &preset_raw {
+        match gs::Preset::parse(raw) {
+            Some(p) => writes.extend(p.writes()),
+            None => println!("graphics set   WINMAC_GRAPHICS_PRESET={raw:?} is not inspect, cap, shadows, low or ultralow: left out"),
+        }
+    }
+    if let Some(raw) = &set_raw {
+        let (ok, bad) = gs::parse_set(raw);
+        for e in bad {
+            println!("graphics set   WINMAC_GRAPHICS_SET: {e}: left out");
+        }
+        writes.extend(ok);
+    }
+    let Some(f) = winmac_game::hooks::hooks().settings_apply.as_ref() else { return };
+    let summary = writes.iter().map(|(n, v)| format!("{n}={v:?}")).collect::<Vec<_>>().join(" ");
+    let _ = SETTINGS_WRITES.set(writes);
+    // SAFETY: the image is mapped at `base` and no title code runs yet; the detour compares the
+    // entry's bytes with the table's before it writes and runs the function as it was.
+    match unsafe { winmac_loader::detour(base + f.rva, f.entry, f.rip_relative, settings_apply_hook as *const () as usize, &ORIG_SETTINGS_APPLY) } {
+        Ok(()) => println!("graphics set   written at frame_settings_mgr_apply (title+{:#x}): {}", f.rva, if summary.is_empty() { "nothing (inspect)".into() } else { summary }),
+        Err(e) => println!("graphics set   hook at title+{:#x} not placed ({e}): the title's own settings", f.rva),
+    }
+}
+
 static RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
 
 static RENDER_PERCENT: OnceLock<i32> = OnceLock::new();
