@@ -26,6 +26,13 @@ use winmac_shader::{HwStage, RootType};
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+static INCOMPLETE: AtomicBool = AtomicBool::new(false);
+
+/// A result was returned to the caller but could not be cached. Do not
+/// mark an offline pass complete when the store is out of space.
+pub fn incomplete() -> bool {
+    INCOMPLETE.load(Ordering::Relaxed)
+}
 
 /// Keeps translated shaders in a folder of `dir` from now on: the folder
 /// of this translator, `None` if it cannot be opened.
@@ -73,7 +80,13 @@ fn build() -> &'static [u8; 32] {
 /// (made here if it is not yet: the cache belongs to the GPU it was filled
 /// on, as the pipeline library does); none without one.
 fn host_wave32() -> bool {
-    crate::metal::on() || crate::host::host().is_some_and(crate::host::Host::wave32)
+    if crate::metal::on() {
+        return true;
+    }
+    #[cfg(windows)]
+    return crate::host::host().is_some_and(crate::host::Host::wave32);
+    #[cfg(not(windows))]
+    false
 }
 
 /// This file, whose `encode` and `decode` define the entries.
@@ -305,9 +318,11 @@ pub(crate) fn under_wine() -> bool {
     .is_some()
 }
 
-#[cfg(not(windows))]
+// Only used for offline Metal translation, with the same workarounds as
+// the target. Check the effective translation key before warming anything.
+#[cfg(target_os = "macos")]
 pub(crate) fn under_wine() -> bool {
-    false
+    crate::metal::on()
 }
 
 /// [`build`] for translations with host workarounds (atomic locks, their
@@ -1020,6 +1035,7 @@ fn cached(
         let _ = std::fs::remove_file(&path);
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
+    INCOMPLETE.store(true, Ordering::Relaxed);
     // A translation whose entry could not be written is not made again.
     (
         made().unwrap_or_else(|| (converter.translate)(container)),

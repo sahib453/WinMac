@@ -245,6 +245,17 @@ If memory is tight or textures turn to coloured noise:
 
 **Shader cache.** Native Metal launches prepare the pack before play by default. `WINMAC_PREWARM=0` skips preparation, `1` forces a rescan and `only` prepares shaders without starting the game. Automatic launches skip completed passes. Use a forced rescan after manually removing individual cache entries. Apple's converter output and the compiled GPU pipelines are kept too, in the `metal` folder beside the translated shaders (`target/wineprefix-play/drive_c/users/crossover/AppData/Local/winmac/cache/metal`), so later starts skip that work as well. New pipelines are saved in small batch files (`pipelines-*.metallib`) every 256 pipelines, 30 s after the first new one, and when the game quits. A new converter (a D3DMetal update) or GPU starts a new folder. `WINMAC_METAL_CACHE=<folder>` moves it; `WINMAC_METAL_CACHE=0` or `WINMAC_METAL_NO_CACHE=1` turns it off.
 
+**Native shader preparation on Apple Silicon (optional).** Set `WINMAC_PREWARM_NATIVE=1` with a cache outside the checkout. The default Wine prefix lives under `target/`, so use a separate cache folder or an external prefix. Keep the same cache setting when you play. For example, to prepare once without launching the game, then use the prepared cache with the same graphics settings, run
+
+```bash
+export WINMAC_CACHE_DIR="Z:$HOME/Library/Caches/WinMac"
+export WINMAC_PREWARM_NATIVE=1
+WINMAC_PREWARM=only tools/macos/repro-native.sh "/path/to/game.exe"
+tools/macos/repro-native.sh "/path/to/game.exe"
+```
+
+The Windows executable checks the existing completion marker first. For a full scan, the launcher builds a native Rust helper on first use and after source changes. The helper checks the Windows translation key and cache generation, then uses the same translator, cache format and atomic entry writes. Refused shaders remain cached as refusals. Unmapped paths, an in-tree cache, different translation options, custom replacement directories and unavailable helpers use the Wine path. Pipeline preparation (`recent`) stays in Wine. For the first comparison, build both targets before timing. A normal completed auto pass already skips translation.
+
 **Recent Metal pipelines.** After playing, you can prepare matching pipelines from your play history and exit. This is useful after a Metal cache reset if the pipeline history is still available. Use the same rendering options and cache folders as during play. For example, with hardware ray tracing run
 
 ```bash

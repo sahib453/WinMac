@@ -16,6 +16,8 @@ use winmac_shader::{
 use winmac_shader::{io, resource};
 
 use crate::shader::{MAX_FILE, Source, sources};
+pub(crate) use crate::warm::{lock, report};
+use crate::warm::thread_count;
 
 #[derive(Default)]
 struct Tally {
@@ -465,6 +467,15 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
         println!("Shader pack scan skipped (previously processed). Metal pipelines are built during play.");
         return Ok(());
     }
+    // Only the Windows process decides which cache, options and pack stamp
+    // belong to this launch. A ready auto pass above never builds a helper.
+    if !pipelines && std::env::var("WINMAC_PREWARM_QUERY").as_deref() == Ok("1") {
+        let marker = stamp.as_deref().and_then(Path::to_str)
+            .ok_or_else(|| anyhow::anyhow!("no single shader pack to prepare"))?;
+        let key = blake3::Hash::from(*winmac_gpu::shader_warmup_key());
+        println!("WINMAC_WARMUP {key} {marker}");
+        return Ok(());
+    }
     let threads = thread_count(jobs);
     // Recent pipelines fetch their own shaders on demand. Leave the full
     // shader pack completion marker alone, even on a cold cache.
@@ -476,148 +487,11 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
     if pipelines && std::env::var_os("WINMAC_PREBUILD_KEYS").is_some() {
         return crate::prebuild::run(&paths, threads, false);
     }
-    let started = std::time::Instant::now();
-    let seen = Mutex::new(HashSet::new());
-    // Usable cache hits, new translations, and refusals (including cached errors).
-    let counts = [const { AtomicUsize::new(0) }; 3];
-    for root in &paths {
-        for entry in walkdir::WalkDir::new(root)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
-                continue;
-            }
-            let Ok(data) = std::fs::read(entry.path()) else {
-                continue;
-            };
-            let jobs = sources(&data);
-            let next = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                let workers: Vec<_> = (0..threads.min(jobs.len()))
-                    .map(|_| {
-                        s.spawn(|| {
-                            while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                                let Some(bytes) = job.bytes() else { continue };
-                                // As the title passes it: the container's own size
-                                // (a raw source runs on to the end of the file).
-                                let size = bytes.get(0x18..0x1c).map_or(0, |b| {
-                                    u32::from_le_bytes(b.try_into().expect("4")) as usize
-                                });
-                                let container = &bytes[..size.min(bytes.len())];
-                                let hash = blake3::hash(container);
-                                if !lock(&seen).insert(hash) {
-                                    continue;
-                                }
-                                let one = std::time::Instant::now();
-                                let (done, cached) =
-                                    winmac_gpu::shader_cache::host_shader(container);
-                                let k = match (done.is_ok(), cached) {
-                                    (false, _) => 2,
-                                    (true, true) => 0,
-                                    (true, false) => 1,
-                                };
-                                counts[k].fetch_add(1, Ordering::Relaxed);
-                                tracing::debug!(
-                                    hash = %&hash.to_hex()[..16],
-                                    ms = one.elapsed().as_millis() as u64,
-                                    cached,
-                                    ok = done.is_ok(),
-                                    "warm-up"
-                                );
-                            }
-                        })
-                    })
-                    .collect();
-                let [c, t, r] = &counts;
-                report(
-                    entry.path(),
-                    jobs.len(),
-                    "containers",
-                    &next,
-                    started,
-                    &workers,
-                    || {
-                        let n = |a: &AtomicUsize| a.load(Ordering::Relaxed);
-                        format!(
-                            "; all files so far: {} cached, {} translated, {} refused",
-                            n(c),
-                            n(t),
-                            n(r)
-                        )
-                    },
-                );
-            });
-        }
-    }
-    let [cached, translated, refused] = counts.map(AtomicUsize::into_inner);
-    let bytes: u64 = walkdir::WalkDir::new(&dir)
-        .into_iter()
-        .filter_map(Result::ok)
-        .filter_map(|e| e.metadata().ok())
-        .filter(|m| m.is_file())
-        .map(|m| m.len())
-        .sum();
-    println!("cache        {} ({} MB)", dir.display(), bytes >> 20);
-    println!(
-        "containers   {} in {:.1} s: {cached} already cached, {translated} translated, {refused} refused",
-        cached + translated + refused,
-        started.elapsed().as_secs_f64()
-    );
-    if let Some(path) = stamp.filter(|_| cached + translated > 0 && bytes > 0) {
-        std::fs::write(path, b"ok")?;
-    }
+    crate::warm::scan(&paths, threads, &dir, stamp)?;
     if pipelines {
         crate::prebuild::run(&paths, threads, false)?;
     }
     Ok(())
-}
-
-/// Shows on stderr how far `workers` are through `file`'s `jobs` (`next`
-/// hands them out) until they finish: on a terminal one line rewritten
-/// every second, else a line every 10 s; then the file's last line.
-pub(crate) fn report<T>(
-    file: &Path,
-    jobs: usize,
-    what: &str,
-    next: &AtomicUsize,
-    started: std::time::Instant,
-    workers: &[std::thread::ScopedJoinHandle<'_, T>],
-    extra: impl Fn() -> String,
-) {
-    use std::io::IsTerminal;
-    if workers.is_empty() {
-        return;
-    }
-    let terminal = std::io::stderr().is_terminal();
-    let live = terminal || std::env::var_os("WINMAC_PREWARM").is_some();
-    let every = std::time::Duration::from_secs(if live { 1 } else { 10 });
-    let line = || {
-        // `next` counts jobs handed out; a worker still running holds one.
-        let busy = workers.iter().filter(|w| !w.is_finished()).count();
-        let taken = next.load(Ordering::Relaxed).min(jobs);
-        let done = taken.saturating_sub(busy);
-        format!(
-            "{}: {done} of {jobs} {what} ({}%), {:.0} s{}",
-            file.display(),
-            done * 100 / jobs.max(1),
-            started.elapsed().as_secs_f64(),
-            extra()
-        )
-    };
-    let mut shown = std::time::Instant::now();
-    while !workers.iter().all(|w| w.is_finished()) {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        if shown.elapsed() >= every {
-            shown = std::time::Instant::now();
-            if terminal {
-                eprint!("\r{}", line());
-            } else {
-                eprintln!("{}", line());
-            }
-        }
-    }
-    eprintln!("{}{}", if terminal { "\r" } else { "" }, line());
 }
 
 fn translate(
@@ -1039,14 +913,6 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
 }
 
 /// The worker threads to use: `--jobs`, else one per core.
-fn thread_count(jobs: Option<usize>) -> usize {
-    jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
-}
-
-pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 #[cfg(test)]
 mod tests {
     /// Shader dumps are game-derived, so a dump directory in the repo is refused.

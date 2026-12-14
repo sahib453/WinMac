@@ -138,6 +138,13 @@ mod metal {
     #[allow(dead_code)]
     pub(crate) mod format;
     pub(crate) mod mipcard;
+
+    // The native shader warmer targets the Wine Metal device. Never create a
+    // device, pipeline library or game window in the translation process.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn on() -> bool {
+        std::env::var("WINMAC_GPU").as_deref() == Ok("metal")
+    }
 }
 // Streamed mip levels on the card only, under handles (`WINMAC_MIPS_ON_CARD`).
 pub mod mips;
@@ -194,18 +201,18 @@ pub mod streamed;
 pub mod pager;
 #[cfg(windows)]
 mod sampler;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod shader_cache;
 
 /// Translation settings shared by a launch and its offline shader pass.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn shader_warmup_key() -> &'static [u8; 32] {
     shader_cache::translation_build(shader_cache::runtime_options())
 }
 
 /// mac: replacement shaders in place of a named program's
 /// translation (`WINMAC_SHADER_REPLACE`).
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod shader_replace;
 #[cfg(windows)]
 mod shadow;
@@ -243,7 +250,7 @@ mod mac_switches;
 // mac (prep115): the read and write marks' switches (`WINMAC_READ_MARKS`,
 // `WINMAC_WRITE_MARKS`) and the read marks the host sets; plain std, so
 // its tests run everywhere.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod marks;
 mod memory_kinds;
 mod sync_census;

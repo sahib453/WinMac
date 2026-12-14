@@ -34,8 +34,42 @@ progress() {
     done
 }
 
-WINMAC_PREWARM="${WINMAC_PREWARM:-auto}" "$wine" "$exe" translate --cache --jobs "$jobs" "$pack" 2>&1 |
-    tee -a "$log" | progress
+# Let the Windows binary resolve winmac.toml, Wine's directories, runtime
+# switches and completion stamp. An auto hit exits without building anything.
+native_pass() {
+    local reply plan target
+    case "$exe" in
+        */x86_64-pc-windows-gnullvm/release/winmac.exe) target=${exe%/x86_64-pc-windows-gnullvm/release/winmac.exe} ;;
+        *) return 1 ;;
+    esac
+    # Wine services may outlive the client. A pipe for the query would wait
+    # for the last inherited descriptor to close even on an auto hit.
+    WINMAC_PREWARM_QUERY=1 "$wine" "$exe" translate --cache --jobs "$jobs" "$pack" >"$log" 2>&1 || return 1
+    reply=$(grep -E '^(WINMAC_WARMUP |Shader pack scan skipped )' "$log") || return 1
+    reply=${reply%$'\r'}
+    case "$reply" in
+      'Shader pack scan skipped (previously processed).'*)
+          printf '%s\n' "$reply"
+          return 0 ;;
+      'WINMAC_WARMUP '*) plan=${reply#WINMAC_WARMUP } ;;
+      *) return 1 ;;
+    esac
+    set -- --quiet --release -p winmac --target-dir "$target"
+    if [[ ${WINMAC_DIAGNOSTICS:-0} == 1 ]]; then set -- "$@" --features diagnostics; fi
+    cargo build "$@" 2>>"$log" || return 1
+    WINMAC_PREWARM_PLAN="$plan" "$target/release/winmac" translate --cache --jobs "$jobs" "$pack"
+}
+prepare() {
+    export WINMAC_PREWARM="${WINMAC_PREWARM:-auto}"
+    if [[ ${WINMAC_PREWARM_NATIVE:-0} == 1 && ${WINMAC_GPU:-} == metal &&
+          -z ${WINMAC_SHADER_REPLACE_DIR:-} && -z ${WINMAC_HALVES_REPORT:-} ]]; then
+        if native_pass; then return 0; fi
+        echo "Native prewarm unavailable. Retrying under Wine." >&2
+    fi
+    "$wine" "$exe" translate --cache --jobs "$jobs" "$pack"
+}
+prepare 2>&1 | tee -a "$log" | progress
+
 grep -Fq 'Shader pack scan skipped (previously processed).' "$log" && exit 0
 grep -Eq '^containers +[1-9][0-9]* in .*: ([1-9][0-9]* already cached|[0-9]+ already cached, [1-9][0-9]* translated)' "$log" ||
     { echo "No usable shader entries reported for $pack" >&2; exit 1; }
