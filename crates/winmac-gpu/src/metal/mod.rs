@@ -267,6 +267,15 @@ impl Metal {
         (a.ok != 0).then_some(Object { handle: a.handle, resource_id: a.resource_id })
     }
 
+    /// After all prebuild workers join, persist the last batch and return
+    /// binary archive hits, successful additions, failures and save status.
+    pub(crate) fn flush_archive(&self) -> [u64; 4] {
+        let mut report = [0u64; 4];
+        // SAFETY: entry 24 writes exactly four u64 words synchronously.
+        unsafe { self.bridge.call(Call::FlushArchive, &mut report) };
+        report
+    }
+
     /// Releases a handle the library handed out.
     pub(crate) fn release(&self, handle: Handle) {
         let mut a = ReleaseArgs { handle };

@@ -440,7 +440,7 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
     }
     let started = std::time::Instant::now();
     let seen = Mutex::new(HashSet::new());
-    // Containers already cached, translated now, refused now.
+    // Usable cache hits, new translations, and refusals (including cached errors).
     let counts = [const { AtomicUsize::new(0) }; 3];
     for root in &paths {
         for entry in walkdir::WalkDir::new(root)
@@ -474,12 +474,10 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
                                 let one = std::time::Instant::now();
                                 let (done, cached) =
                                     winmac_gpu::shader_cache::host_shader(container);
-                                let k = if cached {
-                                    0
-                                } else if done.is_ok() {
-                                    1
-                                } else {
-                                    2
+                                let k = match (done.is_ok(), cached) {
+                                    (false, _) => 2,
+                                    (true, true) => 0,
+                                    (true, false) => 1,
                                 };
                                 counts[k].fetch_add(1, Ordering::Relaxed);
                                 tracing::debug!(
@@ -551,7 +549,8 @@ pub(crate) fn report<T>(
         return;
     }
     let terminal = std::io::stderr().is_terminal();
-    let every = std::time::Duration::from_secs(if terminal { 1 } else { 10 });
+    let live = terminal || std::env::var_os("WINMAC_OFFLINE_PIPELINES").is_some();
+    let every = std::time::Duration::from_secs(if live { 1 } else { 10 });
     let line = || {
         // `next` counts jobs handed out; a worker still running holds one.
         let busy = workers.iter().filter(|w| !w.is_finished()).count();

@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 28;
+pub(crate) const ABI: u64 = 29;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -50,6 +50,7 @@ pub(crate) enum Call {
     Placed = 21,
     Structure = 22,
     PollMouse = 23,
+    FlushArchive = 24,
 }
 
 /// `poll_mouse`'s: the AppKit mouse look's input since the last call: relative motion

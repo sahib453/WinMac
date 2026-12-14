@@ -1531,6 +1531,19 @@ impl Prebuild {
     /// Makes the host pipeline, or finds it in the library; why not if it
     /// gets none.
     pub fn make(&self) -> Result<(), String> {
+        if crate::metal::on() {
+            let mut state = metal::MetalPipeline::new(&self.shaders, self.graphics.as_deref())
+                .ok_or_else(|| "Metal pipeline creation failed".to_owned())?;
+            // No command list can reference an offline state. Release its handles
+            // immediately and let Drop reclaim the remaining Rust allocations.
+            let device = crate::metal::metal().expect("pipeline has a device");
+            for handle in [&mut state.handle, &mut state.depth] {
+                if *handle != 0 {
+                    device.release(std::mem::take(handle));
+                }
+            }
+            return Ok(());
+        }
         let key = self.key();
         library::keep_early_list();
         // Without the run's log lines per shader and pipeline: tens of
@@ -1923,4 +1936,10 @@ mod format_tests {
         assert!(!super::reads_formats(&code(&[0xE030_2000, 0x8002_0400, end])));
         assert!(!super::reads_formats(&code(&[end])));
     }
+}
+
+/// Finish a native offline pass without creating a device on other backends.
+#[cfg(windows)]
+pub fn finish_metal_prebuild() -> Option<[u64; 4]> {
+    crate::metal::made().map(|device| device.flush_archive())
 }

@@ -29,9 +29,48 @@ use crate::translate::lock;
 
 /// Where a native program's container is: file, source, and its stage.
 type Found = (usize, usize, HwStage);
+type ProgramId = [u8; 24];
+
+#[derive(Default)]
+struct ProgramIndex {
+    first: HashMap<ProgramId, Found>,
+    stages: HashMap<(ProgramId, HwStage), Found>,
+    engine: HashMap<(ProgramId, u64, HwStage), Found>,
+    prefer_engine: bool,
+}
+
+fn remember_first<K: std::hash::Hash + Eq>(map: &mut HashMap<K, Found>, key: K, found: Found) {
+    let previous = map.entry(key).or_insert(found);
+    *previous = (*previous).min(found);
+}
+
+impl ProgramIndex {
+    fn insert(&mut self, id: ProgramId, found: Found, engine_hashes: &[u64]) {
+        if !self.prefer_engine {
+            self.first.entry(id).or_insert(found);
+            return;
+        }
+        let stage = found.2;
+        remember_first(&mut self.stages, (id, stage), found);
+        for &hash in engine_hashes {
+            remember_first(&mut self.engine, (id, hash, stage), found);
+        }
+    }
+
+    fn get(&self, id: ProgramId, hash: Option<u64>, stages: &[HwStage]) -> Option<Found> {
+        if !self.prefer_engine {
+            return self.first.get(&id).copied();
+        }
+        hash.and_then(|hash| stages.iter().filter_map(|&stage| self.engine.get(&(id, hash, stage))).min())
+            .or_else(|| stages.iter().filter_map(|&stage| self.stages.get(&(id, stage))).min())
+            .copied()
+    }
+}
+
+const FIRST_GRAPHICS_STAGES: &[HwStage] = &[HwStage::Vs, HwStage::Ms];
 
 /// One pipeline to make: a graphics or compute record of the pack.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Job {
     Graphics(usize),
     Compute(usize),
@@ -39,6 +78,7 @@ enum Job {
 
 pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
     let started = Instant::now();
+    let metal = std::env::var("WINMAC_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("metal"));
     pipeline::use_pipeline_cache(winmac_core::Config::load()?.cache_subdir("pipelines")?);
     // The files that hold shaders (or the pack itself).
     let files: Vec<(PathBuf, Vec<u8>)> = paths
@@ -67,9 +107,25 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
     // Every container by the hash instructions its native program starts
     // with, which the pack's programs start with too.
     let sources: Vec<Vec<Source>> = files.iter().map(|(_, d)| sources(d)).collect();
-    let programs: Mutex<HashMap<[u8; 24], Found>> = Mutex::new(HashMap::new());
+    let prefer_engine = metal;
+    let use_pack_compute = metal;
+    let mut databases = Vec::new();
+    let mut engine_hashes = Vec::with_capacity(files.len());
+    for (_, data) in &files {
+        let file_databases = sgd5::databases(data);
+        let mut hashes = HashMap::<usize, Vec<u64>>::new();
+        if prefer_engine {
+            for shader in file_databases.iter().flat_map(|db| db.shaders.iter().flatten()) {
+                hashes.entry(shader.record.offset).or_default().push(shader.hash);
+            }
+        }
+        databases.extend(file_databases);
+        engine_hashes.push(hashes);
+    }
+    let programs = Mutex::new(ProgramIndex { prefer_engine, ..ProgramIndex::default() });
     for (f, list) in sources.iter().enumerate() {
         let next = AtomicUsize::new(0);
+        let hashes = &engine_hashes[f];
         std::thread::scope(|s| {
             for _ in 0..threads.min(list.len()) {
                 s.spawn(|| {
@@ -79,8 +135,12 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
                         let Some(bytes) = source.bytes() else {
                             continue;
                         };
+                        let engine_hashes: &[u64] = match source {
+                            Source::Packed(record) => hashes.get(&record.offset).map_or(&[], Vec::as_slice),
+                            Source::Raw { .. } => &[],
+                        };
                         for (id, stage) in program_ids(&bytes) {
-                            lock(&programs).entry(id).or_insert((f, i, stage));
+                            lock(&programs).insert(id, (f, i, stage), engine_hashes);
                         }
                     }
                 });
@@ -88,8 +148,6 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
         });
     }
     let programs = programs.into_inner().unwrap_or_else(|e| e.into_inner());
-    let databases: Vec<sgd5::Database> =
-        files.iter().flat_map(|(_, d)| sgd5::databases(d)).collect();
     let named = Named::find(&pack, &databases);
     eprintln!(
         "{}: shader pack, {} graphics and {} compute pipelines; states named: {} depth-stencil, {} rasteriser, {} blend",
@@ -101,8 +159,8 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
         named.blend.len(),
     );
 
-    let container = |code: &[u8]| -> Option<(Vec<u8>, HwStage)> {
-        let &(f, i, stage) = programs.get(&shaderpack::program_id(code)?)?;
+    let container = |code: &[u8], hash, stages: &[HwStage]| -> Option<(Vec<u8>, HwStage)> {
+        let (f, i, stage) = programs.get(shaderpack::program_id(code)?, hash, stages)?;
         let bytes = sources[f][i].bytes()?;
         // As the title passes it: the container's own size.
         let size = u32::from_le_bytes(bytes.get(0x18..0x1c)?.try_into().ok()?) as usize;
@@ -113,20 +171,31 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
         let g = match job {
             Job::Graphics(i) => &graphics[i],
             Job::Compute(i) => {
-                let (cs, _) = container(compute[i].stage.program).ok_or("shader not found")?;
-                return Ok(Prebuild::compute(&cs));
+                let record = &compute[i];
+                if let Some((cs, _)) = container(record.stage.program, Some(record.shader_hash), &[HwStage::Cs]) {
+                    return Ok(Prebuild::compute(&cs));
+                }
+                if !use_pack_compute {
+                    return Err("shader not found".into());
+                }
+                return pack_compute(record);
             }
         };
         let [ps, vs, gs, ..] = g.stages;
         if g.stages[3..].iter().any(Option::is_some) {
-            return Err("stages other than vertex, mesh and pixel".into());
+            let stages = shaderpack::STAGES[3..]
+                .iter()
+                .zip(&g.stages[3..])
+                .filter_map(|(&name, stage)| stage.is_some().then_some(name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!("unsupported packed graphics stages: {stages}"));
         }
-        let (first, stage) = vs
-            .or(gs)
-            .and_then(|s| container(s.program))
-            .ok_or("shader not found")?;
+        let program = vs.or(gs).ok_or("vertex or mesh program is absent")?;
+        let (first, stage) = container(program.program, Some(g.shader_hash), FIRST_GRAPHICS_STAGES)
+            .ok_or("vertex or mesh shader container not found")?;
         let pixel = match ps {
-            Some(ps) => Some(container(ps.program).ok_or("shader not found")?.0),
+            Some(ps) => Some(container(ps.program, None, &[HwStage::Ps]).ok_or("pixel shader container not found")?.0),
             None => None,
         };
         let mesh = match stage {
@@ -134,15 +203,7 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
             HwStage::Vs => false,
             _ => return Err("first stage not a vertex or mesh shader".into()),
         };
-        let stream = pipelines::stream(g, &named, &first, mesh, pixel.as_deref()).map_err(|u| {
-            match u {
-                Unnamed::DepthStencil => "depth-stencil state not named",
-                Unnamed::Rasterizer => "rasteriser state not named",
-                Unnamed::Blend => "blend state not named",
-                Unnamed::Metadata => "metadata not read",
-            }
-            .to_owned()
-        })?;
+        let stream = pipelines::stream(g, &named, &first, mesh, pixel.as_deref()).map_err(unnamed_state)?;
         // SAFETY: the stream points at `first`, `pixel` and its own input
         // elements, all alive here.
         Ok(unsafe { Prebuild::graphics(stream.bytes()) })
@@ -150,25 +211,25 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
 
     // A job's shaders as a run names them (diagnostics).
     let shaders_of = |job: Job| {
-        let stages: Vec<(&str, &[u8])> = match job {
-            Job::Compute(i) => vec![("compute", compute[i].stage.program)],
+        let label = |stage_name, code, hash, stages: &[HwStage]| match container(code, hash, stages) {
+            Some((c, _)) => format!("{stage_name} {}", &blake3::hash(&c).to_hex()[..16]),
+            None => format!("{stage_name} ?"),
+        };
+        let names = match job {
+            Job::Compute(i) => vec![label("compute", compute[i].stage.program, Some(compute[i].shader_hash), &[HwStage::Cs])],
             Job::Graphics(i) => {
-                let [ps, vs, gs, ..] = graphics[i].stages;
+                let g = &graphics[i];
+                let [ps, vs, gs, ..] = g.stages;
                 let first = vs
                     .map(|s| ("vertex", s.program))
                     .or(gs.map(|s| ("mesh", s.program)));
                 first
                     .into_iter()
-                    .chain(ps.map(|s| ("pixel", s.program)))
+                    .map(|(name, code)| label(name, code, Some(g.shader_hash), FIRST_GRAPHICS_STAGES))
+                    .chain(ps.map(|s| label("pixel", s.program, None, &[HwStage::Ps])))
                     .collect()
             }
         };
-        let names: Vec<String> = (stages.iter())
-            .map(|(stage, code)| match container(code) {
-                Some((c, _)) => format!("{stage} {}", &blake3::hash(&c).to_hex()[..16]),
-                None => format!("{stage} ?"),
-            })
-            .collect();
         format!("[{}]", names.join(", "))
     };
     let mut jobs: Vec<Job> = (0..compute.len()).map(Job::Compute).collect();
@@ -206,7 +267,7 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
         Ok(p) if keys_only.is_some() => {
             lock(&lines).push(format!("{}\t{job:?}\t{}", p.key(), p.describe()))
         }
-        Ok(p) if pipeline::prebuilt(&p.key()) => drop(listed.fetch_add(1, Ordering::Relaxed)),
+        Ok(p) if !metal && pipeline::prebuilt(&p.key()) => drop(listed.fetch_add(1, Ordering::Relaxed)),
         Ok(p) => lock(&todo).push((!pipeline::wanted_early(&p.key()), job)),
         Err(why) => {
             if keys_only.is_some() {
@@ -218,12 +279,14 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
     let listed = listed.into_inner();
     if let Some(file) = keys_only {
         std::fs::write(file, lock(&lines).join("\n"))?;
+        return Ok(());
     }
     let mut todo = todo.into_inner().unwrap_or_else(|e| e.into_inner());
     todo.sort_by_key(|&(later, _)| later);
     let todo: Vec<Job> = todo.into_iter().map(|(_, job)| job).collect();
 
     let next = AtomicUsize::new(0);
+    let resolved = AtomicUsize::new(0);
     let (made0, loaded0) = pipeline::pipeline_counts();
     let counts = || {
         let (made, loaded) = pipeline::pipeline_counts();
@@ -236,6 +299,8 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
                     while let Some(&job) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
                         if let Err(why) = prepare(job).and_then(|p| p.make()) {
                             skip(why);
+                        } else if metal {
+                            resolved.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                 })
@@ -243,10 +308,24 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
             .collect();
         let (n, what) = (todo.len(), "pipelines to make");
         crate::translate::report(pack_path, n, what, &next, started, &workers, || {
+            if metal {
+                return format!("; {} Metal states resolved", resolved.load(Ordering::Relaxed));
+            }
             let (made, loaded) = counts();
             format!("; {made} made, {loaded} found in the library")
         });
     });
+    if metal {
+        let [hits, added, failed, saved] = pipeline::finish_metal_prebuild()
+            .ok_or_else(|| anyhow::anyhow!("Metal prebuild did not create a device"))?;
+        let done = resolved.into_inner();
+        println!("Metal pipelines: {done} of {} resolved, {} skipped, {hits} archive hits, {added} added, {failed} write failures, saved={saved}", jobs.len(), jobs.len() - done);
+        for (why, n) in lock(&skipped).iter() {
+            println!("  {n:>7}  skipped: {why}");
+        }
+        anyhow::ensure!(saved == 1 && hits + added > 0, "no usable Metal archive persisted");
+        return Ok(());
+    }
     pipeline::save_pipeline_cache();
     let (made, loaded) = counts();
     println!(
@@ -259,6 +338,15 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
         println!("  {n:>7}  skipped: {why}");
     }
     Ok(())
+}
+
+fn unnamed_state(error: Unnamed) -> String {
+    match error {
+        Unnamed::DepthStencil => "depth-stencil state not named",
+        Unnamed::Rasterizer => "rasteriser state not named",
+        Unnamed::Blend => "blend state not named",
+        Unnamed::Metadata => "metadata not read",
+    }.to_owned()
 }
 
 /// Runs `f` on every job, on `threads` threads.
@@ -275,8 +363,24 @@ fn each(jobs: &[Job], threads: usize, f: impl Fn(Job) + Sync) {
     });
 }
 
+/// Reconstructs a compute shader only when the pack contains the program and
+/// the complete FSPX bindings for it. A wave halt requires debugger support.
+fn pack_compute(record: &shaderpack::Compute<'_>) -> Result<Prebuild, String> {
+    let code = record.stage.program;
+    let id = shaderpack::program_id(code).ok_or("shader not found")?;
+    let cs = record.fspx_container().ok_or("shader not found")?;
+    if program_ids(&cs).as_slice() != [(id, HwStage::Cs)] {
+        return Err("pack compute metadata does not describe the program".into());
+    }
+    let instructions = winmac_shader::gfx10::decode(code).map_err(|_| "pack compute program does not decode")?;
+    if instructions.iter().any(|inst| inst.name() == Some("s_sethalt")) {
+        return Err("pack compute program uses a wave halt".into());
+    }
+    Ok(Prebuild::compute(&cs))
+}
+
 /// The hash instructions each native program of a container starts with.
-fn program_ids(bytes: &[u8]) -> Vec<([u8; 24], HwStage)> {
+fn program_ids(bytes: &[u8]) -> Vec<(ProgramId, HwStage)> {
     let Ok(c) = Container::parse(bytes) else {
         return Vec::new();
     };
@@ -290,4 +394,27 @@ fn program_ids(bytes: &[u8]) -> Vec<([u8; 24], HwStage)> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_hash_selects_a_stage_compatible_container_independent_of_scan_order() {
+        let program = [42; 24];
+        let earlier = (0, 2, HwStage::Vs);
+        let matching = (0, 3, HwStage::Vs);
+        let pixel = (0, 1, HwStage::Ps);
+        for order in [[(matching, 9), (pixel, 9), (earlier, 8)], [(earlier, 8), (pixel, 9), (matching, 9)]] {
+            let mut index = ProgramIndex { prefer_engine: true, ..ProgramIndex::default() };
+            for (found, hash) in order {
+                index.insert(program, found, &[hash]);
+            }
+            assert_eq!(index.get(program, Some(9), FIRST_GRAPHICS_STAGES), Some(matching));
+            assert_eq!(index.get(program, Some(99), FIRST_GRAPHICS_STAGES), Some(earlier));
+            assert_eq!(index.get(program, None, &[HwStage::Ps]), Some(pixel));
+            assert_eq!(index.get(program, Some(9), &[HwStage::Cs]), None);
+        }
+    }
 }

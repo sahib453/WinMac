@@ -72,6 +72,35 @@ Using an AI agent? Point it at [AGENTS.md](AGENTS.md): it has the setup, the run
 
 ---
 
+## Optional Metal prewarm
+
+Choose **Prepare Metal cache → Prepare only** in the launcher or run
+
+```sh
+WINMAC_PREWARM=only tools/macos/repro-native.sh "/path/to/game.exe"
+```
+
+This reads shaders.rpf beside the executable, translates shader containers, then builds
+compute and graphics pipeline states. The progress window shows the current stage.
+Closing the window leaves the job running. Set `WINMAC_PREWARM_WINDOW=0` to use
+terminal progress alone. The first pass can take many minutes and use several GB.
+`WINMAC_PREWARM_JOBS` selects the worker count (default 4).
+
+After preparation select **Off** or launch normally to reuse the cache without a scan.
+Choose **Before launch** (`WINMAC_PREWARM=1`) to scan before every game session.
+Use the same graphics switches for preparation and play. The default Metal archive
+folder is target/metal-cache. A new pass reopens completed batches and reports
+hits, additions, write failures and skipped records. Gameplay opens prepared
+archives read-only. Run preparation again to add entries. Unsupported records and runtime
+variants can still require work during play. The Pipelines counter includes creation
+of live pipeline objects even for archive hits.
+
+When updating an existing build, rebuild the bridge for ABI 29 before running.
+
+```sh
+sh tools/macos/metal-bridge.sh target/metal "$(brew --prefix)/bin/x86_64-w64-mingw32-gcc"
+```
+
 ## Tune before you play
 
 Everything below has a working default; change it only if your Mac or your taste differs. Full details: **[docs/tuning.md](docs/tuning.md)**.

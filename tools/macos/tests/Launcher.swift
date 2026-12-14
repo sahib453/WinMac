@@ -25,6 +25,10 @@ struct LauncherTests {
         let exe = temp.appendingPathComponent("Player's Game.exe")
         try Data().write(to: exe)
         var settings = Settings(exe: exe.path, folder: temp.path)
+        precondition(settings.environment["WINMAC_PREWARM"] == nil)
+        settings.values["WINMAC_PREWARM"] = "only"
+        precondition(settings.process(root: repo).environment?["WINMAC_PREWARM"] == "only")
+        settings.values["WINMAC_PREWARM"] = nil
         let aspect = "WINMAC_METAL_ASPECT_16_9"
         precondition(settings.environment[aspect] == nil)
         settings.extra[aspect] = "0"

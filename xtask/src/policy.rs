@@ -177,7 +177,8 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
         path,
         "Build Launcher.command" | "tools/macos/tests/Launcher.swift" | "tools/macos/launcher/Info.plist"
     ) || (path.starts_with("tools/macos/launcher/") && ext.as_deref() == Some("swift"));
-    let allowed = readme_art
+    let allowed = path == "tools/macos/prewarm-window.swift"
+        || readme_art
         || launcher_source
         || metal_source
         || path == "tools/macos/tests/FrameMotion.swift"
