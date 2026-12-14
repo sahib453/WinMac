@@ -77,11 +77,13 @@ pub const DIR: &str = "profiles";
 /// (likely a typo), not refused.
 pub const SECTIONS: &[&str] = &[
     "bvh",
+    "controls",
     "descriptor_sites",
     "map_budget",
     "mips",
     "pager",
     "probe_guard",
+    "prompts",
     "resolution",
     "shaders",
     "stream_budget",

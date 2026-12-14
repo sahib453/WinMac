@@ -285,7 +285,7 @@ pub unsafe fn install(
         // to, whose first bytes are checked against the entry, which holds
         // whole instructions with no relative operand; no title thread
         // runs, per the caller.
-        unsafe { winmac_loader::detour(at, offsets.class_lookup_entry, &[], lookup, &CLASS_LOOKUP) }
+        unsafe { winmac_loader::detour(at, &offsets.class_lookup_entry, &[], lookup, &CLASS_LOOKUP) }
             .map_err(|e| e.to_string())
     });
     if let Err(error) = placed {

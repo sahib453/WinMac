@@ -124,15 +124,20 @@ pub fn run(
     drop(prepared);
     winmac_hle::runtime::set_main_image(image.base());
     winmac_hle::runtime::set_image_path(image.base(), exe);
-    // Driving keys and direct mouse look (supported build only). No title thread runs yet.
+    // Driving keys and direct mouse look (from profile `[controls]`, else built-in). No title thread runs yet.
     let xbox = winmac_hle::modules::gameinput::xbox_layout();
     if !xbox {
-        // SAFETY: `image` is the mapped title.
-        unsafe { winmac_hle::modules::title_controls::install(&build, image.base()) };
+        match crate::tables::controls(None) {
+            Ok((table, origin)) => {
+                println!("controls       {origin}");
+                // SAFETY: `image` is the mapped title.
+                unsafe { winmac_hle::modules::title_controls::install_with_table(&build, image.base(), table) };
+            }
+            Err(why) => println!("controls       not installed: {why}"),
+        }
     }
-    // Only this build has known icon movie offsets. Controller styles also work with legacy keys.
+    // Icon movie offsets: from profile `[prompts]`, else built-in for KNOWN_BUILD. Controller styles also work with legacy keys.
     use winmac_game::prompts::{self, Style, hook};
-    const PROMPTS_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
     let style = match std::env::var("WINMAC_PROMPTS").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
         "xbox" => None,
         "ps5" | "ps4" | "playstation" => Some(Style::PlayStation),
@@ -145,18 +150,17 @@ pub fn run(
             Style::KeyCaps
         }),
     };
-    if !xbox && build.as_str() == PROMPTS_BUILD && let Some(style) = style {
-        let offsets = prompts::HookOffsets {
-            movie_address_builder: prompts::PointerOffset(0x62f_3388),
-            string_assign: prompts::CodeOffset(0xeb_ba60),
-            class_lookup: prompts::CodeOffset(0x58f_2b90),
-            // push rsi; push rdi; push rbx; sub rsp, 0x60
-            class_lookup_entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x60],
-        };
-        // SAFETY: the mapped, bound title image of that build; no title thread runs yet.
-        match unsafe { hook::install(&image, offsets, vec![style], Box::new(move || Some(style))) } {
-            Ok(()) => println!("prompts        {style:?}: hook placed"),
-            Err(refused) => println!("prompts        {style:?}: {refused}"),
+    if !xbox && let Some(style) = style {
+        match crate::tables::prompts(None, &build) {
+            Ok(Some((offsets, origin))) => {
+                // SAFETY: the mapped, bound title image of that build; no title thread runs yet.
+                match unsafe { hook::install(&image, offsets, vec![style], Box::new(move || Some(style))) } {
+                    Ok(()) => println!("prompts        {style:?}: hook placed ({origin})"),
+                    Err(refused) => println!("prompts        {style:?}: {refused}"),
+                }
+            }
+            Ok(None) => {}
+            Err(why) => println!("prompts        not placed: {why}"),
         }
     }
     // mac, diagnostics: every thread's stack while a frame is overdue

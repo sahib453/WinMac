@@ -63,15 +63,15 @@ impl Style {
 }
 
 /// An offset from an image's base to an 8-byte pointer.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PointerOffset(pub u32);
 
 /// An offset from an image's base to a function's first instruction.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodeOffset(pub u32);
 
 /// Where a build keeps what the hook needs.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookOffsets {
     /// The pointer through which the UI runtime calls the function that
     /// builds a movie's address from a request.
@@ -82,7 +82,25 @@ pub struct HookOffsets {
     /// which the title's movies look up each icon's class as they show it.
     pub class_lookup: CodeOffset,
     /// Its first instructions, whole, with no relative operand.
-    pub class_lookup_entry: &'static [u8],
+    pub class_lookup_entry: std::borrow::Cow<'static, [u8]>,
+}
+
+/// Supported build BLAKE3 for [`built_in_offsets`].
+pub const KNOWN_BUILD: &str =
+    "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+/// Built-in prompt hook offsets for [`KNOWN_BUILD`].
+#[must_use]
+pub fn built_in_offsets() -> HookOffsets {
+    HookOffsets {
+        movie_address_builder: PointerOffset(0x62f_3388),
+        string_assign: CodeOffset(0xeb_ba60),
+        class_lookup: CodeOffset(0x58f_2b90),
+        // push rsi; push rdi; push rbx; sub rsp, 0x60
+        class_lookup_entry: std::borrow::Cow::Borrowed(&[
+            0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x60,
+        ]),
+    }
 }
 
 /// The icon numbers and the gamepad controls each one pictures: the

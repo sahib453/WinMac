@@ -24,14 +24,29 @@ pub(crate) struct Title {
     pub playing: bool,
 }
 
-/// Turns the reads and the mouse look hook on, if the executable hash matches.
+/// Turns the reads and the mouse look hook on, using the given per-build
+/// offset table (`winmac_game::controls::TitleControlsTable`).
+///
+/// # Safety
+/// `base` is the mapped title image and no title thread runs yet.
+#[cfg(windows)]
+pub unsafe fn install_with_table(
+    blake3_hex: &str,
+    base: usize,
+    table: winmac_game::controls::TitleControlsTable,
+) {
+    // SAFETY: the caller's promise.
+    unsafe { image::install_with_table(blake3_hex, base, table) }
+}
+
+/// Turns the reads and the mouse look hook on using the built-in table, if the executable hash matches.
 ///
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 #[cfg(windows)]
 pub unsafe fn install(blake3_hex: &str, base: usize) {
     // SAFETY: the caller's promise.
-    unsafe { image::install(blake3_hex, base) }
+    unsafe { image::install_with_table(blake3_hex, base, winmac_game::controls::TitleControlsTable::built_in()) }
 }
 
 #[cfg(windows)]
@@ -49,33 +64,21 @@ pub(crate) fn look() -> Title {
 mod image {
     use std::cell::RefCell;
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-    use std::sync::{LazyLock, Mutex};
+    use std::sync::{LazyLock, Mutex, OnceLock};
     use std::time::Instant;
 
+    use winmac_game::controls::TitleControlsTable;
     use winmac_loader::callhook::{self, Regs};
 
     use super::Title;
 
-    /// The first 16 hex digits of the supported executable's BLAKE3 hash.
-    const CONTROLS_HASH_PREFIX: &str = "b99f876b74d4a77f";
+    static TABLE: OnceLock<TitleControlsTable> = OnceLock::new();
 
-    const UI_FRONTEND_ACTIVE: usize = 0x0984_8c01;
-    const USER_PAUSE: usize = 0x0abb_e2e0;
-    const MENU_PAUSE: usize = 0x0abb_e2e1;
-    const SYS_PAUSE: usize = 0x0744_6278;
-    const LOCAL_PLAYER: usize = 0x0ab5_6e38;
-    const UI_HUD_MGR: usize = 0x0999_abd8;
-    const HUD_STD_STATE_VFN: usize = 0x04df_8430;
-    const ENGINE_TIME_MS: usize = 0x0abb_ef40;
+    #[inline]
+    fn t() -> Option<&'static TitleControlsTable> {
+        TABLE.get()
+    }
 
-    const LOOK_PULL: usize = 0x00e4_e3d0;
-    const LOOK_PULL_PROLOGUE: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
-
-    /// The call that makes the main viewport from a camera frame (`rdx`), and its target; the frame's vertical
-    /// field of view in degrees. From LARP's `fov.rs`.
-    const VIEWPORT_CALL_SITE: usize = 0x04a2_4896;
-    const VIEWPORT_FROM_FRAME: usize = 0x0087_4e80;
-    const FRAME_FOV: usize = 0x50;
     /// The aim zoom asked for, `f32` bits.
     static ZOOM_BITS: AtomicU32 = AtomicU32::new(0);
 
@@ -85,13 +88,16 @@ mod image {
 
     /// Before the viewport is made: the copy's field of view narrowed by the zoom.
     unsafe extern "C" fn making_viewport(regs: *mut Regs) {
+        let Some(tbl) = t() else {
+            return;
+        };
         // SAFETY: `callhook`'s saved registers.
         let frame = unsafe { (*regs).rdx } as usize;
         let zoom = f32::from_bits(ZOOM_BITS.load(Ordering::Relaxed));
         if frame == 0 || zoom <= 1.0 {
             return;
         }
-        let at = (frame + FRAME_FOV) as *mut f32;
+        let at = (frame + tbl.frame_fov) as *mut f32;
         // SAFETY: the call's second argument, the title's own local copy of the camera frame.
         let fov = unsafe { at.read_unaligned() };
         if (1.0..130.0).contains(&fov) {
@@ -101,29 +107,6 @@ mod image {
         }
     }
 
-    const PED_COMP_STRIDE: usize = 0x0abb_eecc;
-    const PED_COMP_MAP: usize = 0x0abb_eed8;
-    const PED_COMP_POOLS: usize = 0x0abb_eee8;
-    const PED_COMP_VEH_ALT: usize = 0x46;
-    const PED_COMP_VEHICLE: usize = 0x47;
-    const PED_IN_VEHICLE_BIT: u32 = 0x20;
-    const PED_POOL: usize = 0x0abb_6918;
-    const ENTITY_POOL_PED: usize = 0x0abb_e7d8;
-    const GLOBAL_COMP_REGISTRY: usize = 0x0abb_f3b0;
-    const GLOBAL_COMP_REG_STRIDE: usize = 0x238;
-    const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
-    const ENTITY_TYPE_VEHICLE: u8 = 2;
-    const ENTITY_TYPE_PED: u8 = 3;
-    const INVALID_HANDLE_IDX: u32 = 0x0001_ffff;
-    const PED_COMP_WEAPON: usize = 0x4b;
-    const WEAPON_UNARMED_HASH: u32 = 0xa271_9263;
-
-    /// The follow camera's call to its auto-center update.
-    const AUTO_CENTER_CALL_SITE: usize = 0x007c_5ee1;
-    const AUTO_CENTER_UPDATE: usize = 0x00b6_9900;
-    /// The map's per-frame update; while it runs the map is open.
-    const MAP_UPDATE_ENTRY: usize = 0x0232_2ea0;
-    const MAP_UPDATE_PROLOGUE: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
     const MAP_LIVE_US: u64 = 250_000;
 
     /// Radians per mouse count at speed 1.
@@ -184,17 +167,27 @@ mod image {
 
     /// # Safety
     /// `base` is the mapped title image and no title thread runs yet.
-    pub(super) unsafe fn install(blake3_hex: &str, base: usize) {
-        if !blake3_hex.to_ascii_lowercase().starts_with(CONTROLS_HASH_PREFIX) {
+    pub(super) unsafe fn install_with_table(
+        blake3_hex: &str,
+        base: usize,
+        tbl: TitleControlsTable,
+    ) {
+        if let Some(prefix) = tbl.build_hash_prefix.as_deref()
+            && !blake3_hex.to_ascii_lowercase().starts_with(prefix)
+        {
             tracing::warn!("controls: unrecognized executable, skipping driving keys and direct mouse look");
             return;
         }
+        let _ = TABLE.set(tbl);
+        let Some(tbl) = t() else {
+            return;
+        };
         BASE.store(base, Ordering::Release);
         tracing::info!("controls: W / S are gas / brake at the wheel");
         // SAFETY: the caller's promise; each hook checks the bytes it replaces.
-        unsafe { install_vehicle_and_map(base) };
+        unsafe { install_vehicle_and_map(base, tbl) };
         // SAFETY: the caller's promise; the bytes are checked to be that call first.
-        match unsafe { callhook::redirect_call(base + VIEWPORT_CALL_SITE, base + VIEWPORT_FROM_FRAME, making_viewport) } {
+        match unsafe { callhook::redirect_call(base + tbl.viewport_call_site, base + tbl.viewport_from_frame, making_viewport) } {
             Ok(()) => tracing::info!("controls: scroll zoom hooked"),
             Err(e) => tracing::warn!(error = %e, "controls: scroll zoom not hooked"),
         }
@@ -203,13 +196,13 @@ mod image {
         {
             return;
         }
-        if LOOK_PULL + LOOK_PULL_PROLOGUE.len() > image_size(base) {
+        if tbl.look_pull + tbl.look_pull_prologue.len() > image_size(base) {
             return;
         }
         let hooked = callhook::after_stub(look_returned).and_then(|stub| {
             AFTER.store(stub, Ordering::Relaxed);
             // SAFETY: the caller's promise; `hook_entry` checks the prologue before it writes.
-            unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) }
+            unsafe { callhook::hook_entry(base + tbl.look_pull, &tbl.look_pull_prologue, look_entered) }
         });
         match hooked {
             Ok(()) => {
@@ -225,14 +218,14 @@ mod image {
     }
 
     /// # Safety
-    /// As [`install`], for the known build.
-    unsafe fn install_vehicle_and_map(base: usize) {
-        if MAP_UPDATE_ENTRY + MAP_UPDATE_PROLOGUE.len() > image_size(base) {
+    /// As [`install_with_table`], for the table's build.
+    unsafe fn install_vehicle_and_map(base: usize, tbl: &TitleControlsTable) {
+        if tbl.map_update_entry + tbl.map_update_prologue.len() > image_size(base) {
             return;
         }
         // SAFETY: the caller's promise; `hook_entry` checks the prologue before it writes.
         if let Err(e) = unsafe {
-            callhook::hook_entry(base + MAP_UPDATE_ENTRY, &MAP_UPDATE_PROLOGUE, map_updated)
+            callhook::hook_entry(base + tbl.map_update_entry, &tbl.map_update_prologue, map_updated)
         } {
             tracing::warn!(error = %e, "controls: the map is not hooked, the mouse is as in play on it");
         }
@@ -241,8 +234,8 @@ mod image {
             // SAFETY: the caller's promise; `redirect_call` checks the call's bytes before it writes.
             unsafe {
                 callhook::redirect_call(
-                    base + AUTO_CENTER_CALL_SITE,
-                    base + AUTO_CENTER_UPDATE,
+                    base + tbl.auto_center_call_site,
+                    base + tbl.auto_center_update,
                     center_entered,
                 )
             }
@@ -447,6 +440,9 @@ mod image {
             return;
         }
         let _ = std::panic::catch_unwind(|| {
+            let Some(tbl) = t() else {
+                return;
+            };
             let base = BASE.load(Ordering::Relaxed);
             let speed = f32::from_bits(SPEED_BITS.load(Ordering::Relaxed));
             let sens = CAMERA_SENS
@@ -454,7 +450,7 @@ mod image {
                 * crate::modules::gameinput::controls::mouse_speed(*ENV_SPEED) as f32;
             let invert = INVERT_Y.load(Ordering::Relaxed);
             // SAFETY: `block` is the live look input block whose callee just filled `+0x00..+0x38`;
-            // `base + ENGINE_TIME_MS` lies inside the mapped image.
+            // `base + tbl.engine_time_ms` lies inside the mapped image.
             unsafe {
                 let zoom = |at: usize| {
                     let z = (block as *const u8).add(at).cast::<f32>().read_unaligned();
@@ -473,7 +469,7 @@ mod image {
                 heading.write_unaligned(if h.is_finite() { h + dh } else { dh });
                 pitch.write_unaligned(if p.is_finite() { p + dp } else { dp });
                 // The block's "looked lately" fields, as for a stick that moved.
-                let now_ms = ((base + ENGINE_TIME_MS) as *const u32).read_unaligned();
+                let now_ms = ((base + tbl.engine_time_ms) as *const u32).read_unaligned();
                 (block as *mut u8)
                     .add(0x8c)
                     .cast::<f32>()
@@ -490,13 +486,16 @@ mod image {
     /// # Safety
     /// `base` is the verified image.
     unsafe fn in_play(base: usize) -> bool {
+        let Some(tbl) = t() else {
+            return false;
+        };
         // SAFETY: `.data` globals of the image.
         unsafe {
-            *((base + UI_FRONTEND_ACTIVE) as *const u8) == 0
-                && *((base + USER_PAUSE) as *const u8) == 0
-                && *((base + MENU_PAUSE) as *const u8) == 0
-                && *((base + SYS_PAUSE) as *const u8) == 0
-                && ((base + LOCAL_PLAYER) as *const u64).read_unaligned() != 0
+            *((base + tbl.ui_frontend_active) as *const u8) == 0
+                && *((base + tbl.user_pause) as *const u8) == 0
+                && *((base + tbl.menu_pause) as *const u8) == 0
+                && *((base + tbl.sys_pause) as *const u8) == 0
+                && ((base + tbl.local_player) as *const u64).read_unaligned() != 0
         }
     }
 
@@ -506,9 +505,12 @@ mod image {
     /// `base` is the verified image.
     unsafe fn wheel_shown(base: usize) -> bool {
         const HASH: u32 = joaat(b"hud_quick_select");
+        let Some(tbl) = t() else {
+            return false;
+        };
         // SAFETY: the HUD manager and its sorted table, each pointer checked before it is read through.
         unsafe {
-            let mgr = ((base + UI_HUD_MGR) as *const u64).read_unaligned();
+            let mgr = ((base + tbl.ui_hud_mgr) as *const u64).read_unaligned();
             if !ptr_ok(mgr) {
                 return false;
             }
@@ -532,7 +534,7 @@ mod image {
                         let vtbl = (comp as *const u64).read_unaligned();
                         if !ptr_ok(vtbl)
                             || ((vtbl + 0x28) as *const u64).read_unaligned()
-                                != (base + HUD_STD_STATE_VFN) as u64
+                                != (base + tbl.hud_std_state_vfn) as u64
                             || ((comp + 0x3a) as *const u8).read() != 2
                             || ((comp + 0x38) as *const u16).read_unaligned() != 0
                         {
@@ -558,6 +560,9 @@ mod image {
         if !*ON.get_or_init(|| std::env::var("WINMAC_HUD_LOG").is_ok_and(|v| v.trim() == "1")) {
             return;
         }
+        let Some(tbl) = t() else {
+            return;
+        };
         static SHOWN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
         const GUESSES: &[&[u8]] = &[
             b"hud_quick_select", b"phone", b"cellphone", b"hud_phone", b"phone_camera", b"cellphone_camera",
@@ -566,7 +571,7 @@ mod image {
         let mut now = Vec::new();
         // SAFETY: the HUD manager and its sorted table, each pointer checked before it is read through.
         unsafe {
-            let mgr = ((base + UI_HUD_MGR) as *const u64).read_unaligned();
+            let mgr = ((base + tbl.ui_hud_mgr) as *const u64).read_unaligned();
             if !ptr_ok(mgr) {
                 return;
             }
@@ -583,7 +588,7 @@ mod image {
                     continue;
                 }
                 let vtbl = (comp as *const u64).read_unaligned();
-                if !ptr_ok(vtbl) || ((vtbl + 0x28) as *const u64).read_unaligned() != (base + HUD_STD_STATE_VFN) as u64 {
+                if !ptr_ok(vtbl) || ((vtbl + 0x28) as *const u64).read_unaligned() != (base + tbl.hud_std_state_vfn) as u64 {
                     continue;
                 }
                 if ((comp + 0x3a) as *const u8).read() != 2 || ((comp + 0x38) as *const u16).read_unaligned() != 0 {
@@ -633,7 +638,8 @@ mod image {
         pools: u64,
         comp_id: usize,
     ) -> Option<u64> {
-        if ent_idx == INVALID_HANDLE_IDX as usize
+        let tbl = t()?;
+        if ent_idx == tbl.invalid_handle_idx as usize
             || !(1..=512).contains(&stride)
             || comp_id >= stride
             || !(map >= 0x1_0000 && (map >> 47) == 0 && (map & 1) == 0)
@@ -662,16 +668,17 @@ mod image {
     /// # Safety
     /// `base` is the verified image.
     unsafe fn ped_component(base: usize, handle: u32, comp_id: usize) -> Option<u64> {
+        let tbl = t()?;
         if (handle & 0x003e_0000) != 0x0006_0000 {
             return None;
         }
         // SAFETY: `.data` globals of the image.
         unsafe {
-            let stride = ((base + PED_COMP_STRIDE) as *const u32).read_unaligned() as usize;
-            let map = ((base + PED_COMP_MAP) as *const u64).read_unaligned();
-            let pools = ((base + PED_COMP_POOLS) as *const u64).read_unaligned();
+            let stride = ((base + tbl.ped_comp_stride) as *const u32).read_unaligned() as usize;
+            let map = ((base + tbl.ped_comp_map) as *const u64).read_unaligned();
+            let pools = ((base + tbl.ped_comp_pools) as *const u64).read_unaligned();
             component(
-                (handle & INVALID_HANDLE_IDX) as usize,
+                (handle & tbl.invalid_handle_idx) as usize,
                 stride,
                 map,
                 pools,
@@ -683,15 +690,16 @@ mod image {
     /// # Safety
     /// `base` is the verified image.
     unsafe fn ped_from_pool(base: usize, ped_ref: u32) -> Option<u64> {
-        let idx = ped_ref & INVALID_HANDLE_IDX;
-        if idx == INVALID_HANDLE_IDX {
+        let tbl = t()?;
+        let idx = ped_ref & tbl.invalid_handle_idx;
+        if idx == tbl.invalid_handle_idx {
             return None;
         }
         // SAFETY: the ped pool (a `.data` global), its fields pointer-checked.
         unsafe {
-            let mut pool = ((base + PED_POOL) as *const u64).read_unaligned();
+            let mut pool = ((base + tbl.ped_pool) as *const u64).read_unaligned();
             if !ptr_ok(pool) {
-                pool = ((base + ENTITY_POOL_PED) as *const u64).read_unaligned();
+                pool = ((base + tbl.entity_pool_ped) as *const u64).read_unaligned();
             }
             if !ptr_ok(pool) {
                 return None;
@@ -708,7 +716,7 @@ mod image {
                 return None;
             }
             let ped = storage.checked_add(u64::from(idx).checked_mul(size)?)?;
-            (ptr_ok(ped) && ((ped + 0x30) as *const u8).read() == ENTITY_TYPE_PED).then_some(ped)
+            (ptr_ok(ped) && ((ped + 0x30) as *const u8).read() == tbl.entity_type_ped).then_some(ped)
         }
     }
 
@@ -717,23 +725,24 @@ mod image {
     /// # Safety
     /// `base` is the verified image; `player` a checked pointer.
     unsafe fn vehicle_of(base: usize, player: u64) -> Option<u64> {
+        let tbl = t()?;
         // SAFETY: the player checked a ped, then its vehicle components.
         unsafe {
-            if ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
+            if ((player + 0x30) as *const u8).read() != tbl.entity_type_ped {
                 return None;
             }
             let handle = ((player + 0x9c) as *const u32).read_unaligned();
             let is_vehicle =
-                |veh: u64| ptr_ok(veh) && ((veh + 0x30) as *const u8).read() == ENTITY_TYPE_VEHICLE;
-            if let Some(comp) = ped_component(base, handle, PED_COMP_VEHICLE) {
+                |veh: u64| ptr_ok(veh) && ((veh + 0x30) as *const u8).read() == tbl.entity_type_vehicle;
+            if let Some(comp) = ped_component(base, handle, tbl.ped_comp_vehicle) {
                 let veh = ((comp + 0x898) as *const u64).read_unaligned();
-                if ((comp + 0x10) as *const u32).read_unaligned() & PED_IN_VEHICLE_BIT != 0
+                if ((comp + 0x10) as *const u32).read_unaligned() & tbl.ped_in_vehicle_bit != 0
                     && is_vehicle(veh)
                 {
                     return Some(veh);
                 }
             }
-            if let Some(comp) = ped_component(base, handle, PED_COMP_VEH_ALT)
+            if let Some(comp) = ped_component(base, handle, tbl.ped_comp_veh_alt)
                 && ((comp + 0xdb2) as *const u8).read() & 1 != 0
             {
                 let veh = ((comp + 0xda0) as *const u64).read_unaligned();
@@ -748,6 +757,9 @@ mod image {
     /// # Safety
     /// `base` is the verified image; `veh` a checked vehicle.
     unsafe fn is_driver(base: usize, veh: u64, player: u64) -> bool {
+        let Some(tbl) = t() else {
+            return false;
+        };
         // SAFETY: the vehicle's seat component from the registry, then its driver's ped.
         unsafe {
             let handle = ((veh + 0x9c) as *const u32).read_unaligned();
@@ -755,17 +767,17 @@ mod image {
                 return false;
             }
             let reg = base
-                + GLOBAL_COMP_REGISTRY
-                + ((handle >> 17) & 0x1f) as usize * GLOBAL_COMP_REG_STRIDE;
+                + tbl.global_comp_registry
+                + ((handle >> 17) & 0x1f) as usize * tbl.global_comp_reg_stride;
             let stride = ((reg + 0x14) as *const u32).read_unaligned() as usize;
-            let comp_slot = ((reg + VEH_SEAT_COMP_SLOT_OFF) as *const u8).read() as usize;
+            let comp_slot = ((reg + tbl.veh_seat_comp_slot_off) as *const u8).read() as usize;
             if comp_slot == 0xff {
                 return false;
             }
             let map = ((reg + 0x20) as *const u64).read_unaligned();
             let pools = ((reg + 0x30) as *const u64).read_unaligned();
             let Some(seats) = component(
-                (handle & INVALID_HANDLE_IDX) as usize,
+                (handle & tbl.invalid_handle_idx) as usize,
                 stride,
                 map,
                 pools,
@@ -804,9 +816,10 @@ mod image {
     /// # Safety
     /// `base` is the verified image.
     unsafe fn seat(base: usize) -> Option<bool> {
+        let tbl = t()?;
         // SAFETY: the local player, each pointer checked before it is read through.
         unsafe {
-            let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+            let player = ((base + tbl.local_player) as *const u64).read_unaligned();
             if !ptr_ok(player) {
                 return None;
             }
@@ -818,15 +831,18 @@ mod image {
     /// # Safety
     /// `base` is the verified image.
     unsafe fn unarmed(base: usize) -> bool {
+        let Some(tbl) = t() else {
+            return false;
+        };
         // SAFETY: the local player's weapon component, pointer-checked.
         unsafe {
-            let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
-            if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
+            let player = ((base + tbl.local_player) as *const u64).read_unaligned();
+            if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != tbl.entity_type_ped {
                 return false;
             }
             let handle = ((player + 0x9c) as *const u32).read_unaligned();
-            ped_component(base, handle, PED_COMP_WEAPON).is_some_and(|comp| {
-                ((comp + 0x1714) as *const u32).read_unaligned() == WEAPON_UNARMED_HASH
+            ped_component(base, handle, tbl.ped_comp_weapon).is_some_and(|comp| {
+                ((comp + 0x1714) as *const u32).read_unaligned() == tbl.weapon_unarmed_hash
             })
         }
     }

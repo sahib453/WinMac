@@ -620,6 +620,98 @@ pub fn startup_archive(profile: Option<&Profile>) -> (String, Origin) {
     }
 }
 
+/// Button-prompt hook offsets: from the profile's `[prompts]` section when
+/// present, else the built-in table for [`winmac_game::prompts::KNOWN_BUILD`].
+pub fn prompts(
+    profile: Option<&Profile>,
+    build_hash: &str,
+) -> Result<Option<(winmac_game::prompts::HookOffsets, Origin)>, String> {
+    use winmac_game::prompts::{CodeOffset, HookOffsets, PointerOffset};
+
+    let p = profile.or(profile::get());
+    if let Some(p) = p
+        && let Some(read) = p.section::<sec::Prompts>("prompts")
+    {
+        let s = read.map_err(|e| format!("the profile's [prompts]: {e}"))?;
+        let builder = global(p, &s.movie_address_builder)
+            .map_err(|e| format!("the profile's [prompts]: {e}"))?;
+        let assign = p
+            .function(&s.string_assign)
+            .ok_or_else(|| format!("the profile's [prompts]: no function {} in [functions]", s.string_assign))?;
+        let lookup = entry(p, &s.class_lookup)
+            .map_err(|e| format!("the profile's [prompts]: {e}"))?;
+        let offsets = HookOffsets {
+            movie_address_builder: PointerOffset(builder),
+            string_assign: CodeOffset(assign.rva),
+            class_lookup: CodeOffset(lookup.rva as u32),
+            class_lookup_entry: std::borrow::Cow::Owned(lookup.entry),
+        };
+        return Ok(Some((offsets, Origin::Profile)));
+    }
+    if build_hash.eq_ignore_ascii_case(winmac_game::prompts::KNOWN_BUILD) {
+        return Ok(Some((winmac_game::prompts::built_in_offsets(), Origin::BuiltIn)));
+    }
+    Ok(None)
+}
+
+/// Title-memory offsets for `winmac_hle::modules::title_controls`: from the
+/// profile's `[controls]` section when present, else the built-in table.
+pub fn controls(
+    profile: Option<&Profile>,
+) -> Result<(winmac_game::controls::TitleControlsTable, Origin), String> {
+    use winmac_game::controls::TitleControlsTable;
+
+    let found = from_profile(profile, "controls", |p| {
+        Some(p.section::<sec::Controls>("controls")?.and_then(|s| {
+            let g = |name: &str| global(p, name).map(|r| r as usize);
+            let fn_rva = |name: &str| {
+                p.function(name)
+                    .map(|f| f.rva as usize)
+                    .ok_or_else(|| format!("no function {name} in [functions]"))
+            };
+            let look_pull = entry(p, &s.look_pull)?;
+            let map_update = entry(p, &s.map_update)?;
+            Ok(TitleControlsTable {
+                build_hash_prefix: None,
+                ui_frontend_active: g(&s.ui_frontend_active)?,
+                user_pause: g(&s.user_pause)?,
+                menu_pause: g(&s.menu_pause)?,
+                sys_pause: g(&s.sys_pause)?,
+                local_player: g(&s.local_player)?,
+                ui_hud_mgr: g(&s.ui_hud_mgr)?,
+                hud_std_state_vfn: fn_rva(&s.hud_std_state_vfn)?,
+                engine_time_ms: g(&s.engine_time_ms)?,
+                look_pull: look_pull.rva,
+                look_pull_prologue: look_pull.entry,
+                viewport_call_site: s.viewport_call_site as usize,
+                viewport_from_frame: fn_rva(&s.viewport_from_frame)?,
+                frame_fov: s.frame_fov,
+                auto_center_call_site: s.auto_center_call_site as usize,
+                auto_center_update: fn_rva(&s.auto_center_update)?,
+                map_update_entry: map_update.rva,
+                map_update_prologue: map_update.entry,
+                ped_comp_stride: g(&s.ped_comp_stride)?,
+                ped_comp_map: g(&s.ped_comp_map)?,
+                ped_comp_pools: g(&s.ped_comp_pools)?,
+                ped_comp_veh_alt: s.ped_comp_veh_alt,
+                ped_comp_vehicle: s.ped_comp_vehicle,
+                ped_in_vehicle_bit: s.ped_in_vehicle_bit,
+                ped_pool: g(&s.ped_pool)?,
+                entity_pool_ped: g(&s.entity_pool_ped)?,
+                global_comp_registry: g(&s.global_comp_registry)?,
+                global_comp_reg_stride: s.global_comp_reg_stride,
+                veh_seat_comp_slot_off: s.veh_seat_comp_slot_off,
+                entity_type_vehicle: s.entity_type_vehicle,
+                entity_type_ped: s.entity_type_ped,
+                invalid_handle_idx: s.invalid_handle_idx,
+                ped_comp_weapon: s.ped_comp_weapon,
+                weapon_unarmed_hash: s.weapon_unarmed_hash,
+            })
+        }))
+    });
+    choose(found, TitleControlsTable::built_in)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -880,5 +972,84 @@ arena = "arena"
         )
         .unwrap();
         assert!(bvh(Some(&missing)).unwrap_err().contains("no function a"));
+    }
+
+    #[test]
+    fn prompts_and_controls_come_from_profile_else_built_in() {
+        let bare = Profile::parse("format = 1\n[image]\nunverified = true\n", Path::new("p.toml")).unwrap();
+        assert_eq!(
+            prompts(Some(&bare), winmac_game::prompts::KNOWN_BUILD).unwrap().unwrap().1,
+            Origin::BuiltIn
+        );
+        assert!(prompts(Some(&bare), "0000").unwrap().is_none());
+        assert_eq!(controls(Some(&bare)).unwrap(), (winmac_game::controls::TitleControlsTable::built_in(), Origin::BuiltIn));
+
+        let b = winmac_game::controls::TitleControlsTable::built_in();
+        let p_off = winmac_game::prompts::built_in_offsets();
+        let text = format!(
+            "format = 1\n[image]\nunverified = true\n\
+            [functions]\n\
+            string_assign = {{ rva = {} }}\n\
+            class_lookup = {{ rva = {}, entry = {:?} }}\n\
+            hud_std_state_vfn = {{ rva = {} }}\n\
+            look_pull = {{ rva = {}, entry = {:?} }}\n\
+            viewport_from_frame = {{ rva = {} }}\n\
+            auto_center_update = {{ rva = {} }}\n\
+            map_update = {{ rva = {}, entry = {:?} }}\n\
+            [globals]\n\
+            movie_address_builder = {}\n\
+            ui_frontend_active = {}\nuser_pause = {}\nmenu_pause = {}\nsys_pause = {}\n\
+            local_player = {}\nui_hud_mgr = {}\nengine_time_ms = {}\n\
+            ped_comp_stride = {}\nped_comp_map = {}\nped_comp_pools = {}\n\
+            ped_pool = {}\nentity_pool_ped = {}\nglobal_comp_registry = {}\n\
+            [prompts]\n\
+            movie_address_builder = \"movie_address_builder\"\n\
+            string_assign = \"string_assign\"\n\
+            class_lookup = \"class_lookup\"\n\
+            [controls]\n\
+            ui_frontend_active = \"ui_frontend_active\"\nuser_pause = \"user_pause\"\n\
+            menu_pause = \"menu_pause\"\nsys_pause = \"sys_pause\"\nlocal_player = \"local_player\"\n\
+            ui_hud_mgr = \"ui_hud_mgr\"\nengine_time_ms = \"engine_time_ms\"\n\
+            ped_comp_stride = \"ped_comp_stride\"\nped_comp_map = \"ped_comp_map\"\n\
+            ped_comp_pools = \"ped_comp_pools\"\nped_pool = \"ped_pool\"\n\
+            entity_pool_ped = \"entity_pool_ped\"\nglobal_comp_registry = \"global_comp_registry\"\n\
+            hud_std_state_vfn = \"hud_std_state_vfn\"\nlook_pull = \"look_pull\"\n\
+            viewport_from_frame = \"viewport_from_frame\"\nauto_center_update = \"auto_center_update\"\n\
+            map_update = \"map_update\"\nviewport_call_site = {}\nauto_center_call_site = {}\n",
+            p_off.string_assign.0,
+            p_off.class_lookup.0,
+            p_off.class_lookup_entry.as_ref(),
+            b.hud_std_state_vfn,
+            b.look_pull,
+            b.look_pull_prologue,
+            b.viewport_from_frame,
+            b.auto_center_update,
+            b.map_update_entry,
+            b.map_update_prologue,
+            p_off.movie_address_builder.0,
+            b.ui_frontend_active,
+            b.user_pause,
+            b.menu_pause,
+            b.sys_pause,
+            b.local_player,
+            b.ui_hud_mgr,
+            b.engine_time_ms,
+            b.ped_comp_stride,
+            b.ped_comp_map,
+            b.ped_comp_pools,
+            b.ped_pool,
+            b.entity_pool_ped,
+            b.global_comp_registry,
+            b.viewport_call_site,
+            b.auto_center_call_site,
+        );
+        let prof = Profile::parse(&text, Path::new("p.toml")).unwrap();
+        let (got_p, p_origin) = prompts(Some(&prof), "0000").unwrap().unwrap();
+        assert_eq!((got_p, p_origin), (p_off, Origin::Profile));
+        let (got_c, c_origin) = controls(Some(&prof)).unwrap();
+        assert_eq!(c_origin, Origin::Profile);
+        assert_eq!(got_c.build_hash_prefix, None);
+        assert_eq!(got_c.look_pull, b.look_pull);
+        assert_eq!(got_c.global_comp_registry, b.global_comp_registry);
     }
 }

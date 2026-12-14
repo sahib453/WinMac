@@ -415,3 +415,81 @@ pub struct Resolution {
     /// The sizes the title has a display mode for, `[width, height]`.
     pub modes: Vec<[u32; 2]>,
 }
+
+/// `[prompts]`: button-prompt icon movie substitution hook offsets
+/// (`winmac_game::prompts::HookOffsets`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Prompts {
+    /// Global pointer slot (in `[globals]`) holding `movie_address_builder`.
+    pub movie_address_builder: String,
+    /// Callee function (in `[functions]`) assigning C text to a UI string.
+    pub string_assign: String,
+    /// Detoured function (in `[functions]`, with `entry`) for `getDefinition`.
+    pub class_lookup: String,
+}
+
+/// `[controls]`: title-memory reads and hooks for PC controls & mouse look
+/// (`winmac_game::controls::TitleControlsTable`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Controls {
+    // Globals in `[globals]`.
+    pub ui_frontend_active: String,
+    pub user_pause: String,
+    pub menu_pause: String,
+    pub sys_pause: String,
+    pub local_player: String,
+    pub ui_hud_mgr: String,
+    pub engine_time_ms: String,
+    pub ped_comp_stride: String,
+    pub ped_comp_map: String,
+    pub ped_comp_pools: String,
+    pub ped_pool: String,
+    pub entity_pool_ped: String,
+    pub global_comp_registry: String,
+    // Functions in `[functions]`.
+    pub hud_std_state_vfn: String,
+    pub look_pull: String,
+    pub viewport_from_frame: String,
+    pub auto_center_update: String,
+    pub map_update: String,
+    // Call-site RVAs inside executable sections.
+    pub viewport_call_site: u32,
+    pub auto_center_call_site: u32,
+    // Optional struct/component constants (default to the supported build's).
+    #[serde(default = "default_frame_fov")]
+    pub frame_fov: usize,
+    #[serde(default = "default_ped_comp_veh_alt")]
+    pub ped_comp_veh_alt: usize,
+    #[serde(default = "default_ped_comp_vehicle")]
+    pub ped_comp_vehicle: usize,
+    #[serde(default = "default_ped_in_vehicle_bit")]
+    pub ped_in_vehicle_bit: u32,
+    #[serde(default = "default_global_comp_reg_stride")]
+    pub global_comp_reg_stride: usize,
+    #[serde(default = "default_veh_seat_comp_slot_off")]
+    pub veh_seat_comp_slot_off: usize,
+    #[serde(default = "default_entity_type_vehicle")]
+    pub entity_type_vehicle: u8,
+    #[serde(default = "default_entity_type_ped")]
+    pub entity_type_ped: u8,
+    #[serde(default = "default_invalid_handle_idx")]
+    pub invalid_handle_idx: u32,
+    #[serde(default = "default_ped_comp_weapon")]
+    pub ped_comp_weapon: usize,
+    #[serde(default = "default_weapon_unarmed_hash")]
+    pub weapon_unarmed_hash: u32,
+}
+
+fn default_frame_fov() -> usize { 0x50 }
+fn default_ped_comp_veh_alt() -> usize { 0x46 }
+fn default_ped_comp_vehicle() -> usize { 0x47 }
+fn default_ped_in_vehicle_bit() -> u32 { 0x20 }
+fn default_global_comp_reg_stride() -> usize { 0x238 }
+fn default_veh_seat_comp_slot_off() -> usize { 0x77 }
+fn default_entity_type_vehicle() -> u8 { 2 }
+fn default_entity_type_ped() -> u8 { 3 }
+fn default_invalid_handle_idx() -> u32 { 0x0001_ffff }
+fn default_ped_comp_weapon() -> usize { 0x4b }
+fn default_weapon_unarmed_hash() -> u32 { 0xa271_9263 }
