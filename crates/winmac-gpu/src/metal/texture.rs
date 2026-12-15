@@ -479,6 +479,25 @@ pub(super) fn targets_in(ranges: &[(usize, usize)]) -> (usize, usize, usize, usi
 /// heap slot's view or a list on its way still holds them.
 static STALE: Mutex<Vec<Arc<MetalTexture>>> = Mutex::new(Vec::new());
 
+static POOL_CHANGED: AtomicBool = AtomicBool::new(true);
+static LAST_PLACEMENT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn sweep_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = crate::switch::on("WINMAC_METAL_ADAPTIVE_SWEEP");
+        if enabled {
+            tracing::info!("Metal adaptive texture scan enabled");
+        }
+        enabled
+    })
+}
+
+fn scan_pool(placement: u64) -> bool {
+    let changed = POOL_CHANGED.swap(false, Ordering::AcqRel);
+    LAST_PLACEMENT.swap(placement, Ordering::AcqRel) != placement || changed
+}
+
 /// Takes the textures of an earlier placement of the alias pool out of the
 /// table (one asked for again is made at its place in the new layout by
 /// [`texture_of`]; one not asked for is of no use to any resource of the
@@ -488,8 +507,8 @@ fn evict_stale_pool() {
     if !super::poolheap::share() {
         return;
     }
-    let mut stale = STALE.lock().unwrap_or_else(|e| e.into_inner());
-    {
+    let mut removed = Vec::new();
+    if !sweep_enabled() || scan_pool(super::poolheap::placements()) {
         let old: Vec<(MemoryKey, u64)> = {
             let map = TEXTURES.read().unwrap_or_else(|e| e.into_inner());
             let Some(m) = map.as_ref() else { return };
@@ -503,12 +522,14 @@ fn evict_stale_pool() {
                         && let Some(t) = m.remove(&k)
                     {
                         t.evicted.store(true, Ordering::Release);
-                        stale.push(t);
+                        removed.push(t);
                     }
                 }
             }
         }
     }
+    let mut stale = STALE.lock().unwrap_or_else(|e| e.into_inner());
+    stale.append(&mut removed);
     let before = stale.len();
     // Under this lock nothing takes a new hold of one: it is in no table.
     stale.retain(|t| Arc::strong_count(t) > 1);
@@ -565,12 +586,16 @@ pub(crate) fn evict_unused(frame: u64) {
     const UNUSED_LOW: u64 = 64 << 20;
     const TOTAL_HIGH: u64 = 3 << 30;
     const MIN_AGE: u64 = 30;
-    let (live_b, unused_b, mut cands) = {
+    let report = frame.is_multiple_of(60) && std::env::var_os("WINMAC_METAL_MEMLOG").is_some();
+    let (live_b, unused_b, cold, mut cands) = {
         let map = TEXTURES.read().unwrap_or_else(|e| e.into_inner());
         let Some(m) = map.as_ref() else { return };
-        let (mut lb, mut ub) = (0u64, 0u64);
+        let (mut lb, mut ub, mut cold) = (0u64, 0u64, 0usize);
+        static PRESSURE: AtomicBool = AtomicBool::new(false);
+        let adaptive = sweep_enabled() && !super::governor::on();
+        let lazy = adaptive && !PRESSURE.load(Ordering::Relaxed);
         let mut cands: Vec<(u64, (MemoryKey, u64), usize, u64)> = Vec::new();
-        for (&k, t) in m {
+        for (key, t) in m {
             if t.target {
                 continue;
             }
@@ -578,16 +603,35 @@ pub(crate) fn evict_unused(frame: u64) {
                 lb += t.est_bytes;
             } else {
                 ub += t.est_bytes;
-                let lu = t.last_used.load(Ordering::Relaxed);
-                if frame.saturating_sub(lu) >= MIN_AGE {
-                    cands.push((lu, k, t.memory, t.est_bytes));
+                if !lazy || report {
+                    let lu = t.last_used.load(Ordering::Relaxed);
+                    if frame.saturating_sub(lu) >= MIN_AGE {
+                        cold += 1;
+                        if !lazy {
+                            cands.push((lu, *key, t.memory, t.est_bytes));
+                        }
+                    }
                 }
             }
         }
-        (lb, ub, cands)
+        let pressure = ub > UNUSED_HIGH || lb + ub > TOTAL_HIGH;
+        if adaptive {
+            PRESSURE.store(pressure, Ordering::Relaxed);
+        }
+        if lazy && pressure {
+            for (key, t) in m {
+                if !t.target && t.live_slots.load(Ordering::Acquire) == 0 {
+                    let lu = t.last_used.load(Ordering::Relaxed);
+                    if frame.saturating_sub(lu) >= MIN_AGE {
+                        cands.push((lu, *key, t.memory, t.est_bytes));
+                    }
+                }
+            }
+        }
+        (lb, ub, cold, cands)
     };
-    if std::env::var_os("WINMAC_METAL_MEMLOG").is_some() && frame.is_multiple_of(60) {
-        tracing::info!(frame, live_mb = live_b >> 20, unused_mb = unused_b >> 20, cold = cands.len(), "metal textures: live slots / unused (evict_unused)");
+    if report {
+        tracing::info!(frame, live_mb = live_b >> 20, unused_mb = unused_b >> 20, cold, "metal textures: live slots / unused (evict_unused)");
         if view_levels() {
             tracing::info!(
                 frame,
@@ -1852,6 +1896,9 @@ fn texture_of(memory: usize, desc: &ResourceDesc, want: Option<u32>) -> Option<A
         VIEW_SMALL.fetch_add(1, Ordering::Relaxed);
     }
     let inserted_new = map.insert(key, t.clone());
+    if t.pool.is_some() {
+        POOL_CHANGED.store(true, Ordering::Release);
+    }
     if let Some(old) = inserted_new {
         old.evicted.store(true, Ordering::Release);
         static LOG_REMAKE: AtomicU64 = AtomicU64::new(0);
@@ -2486,6 +2533,9 @@ fn resize(t: &Arc<MetalTexture>, key: (MemoryKey, u64), memory: usize, desc: &Re
                     && m.get(&key).is_some_and(|current| Arc::ptr_eq(current, t))
                 {
                     m.insert(key, n.clone());
+                    if n.pool.is_some() {
+                        POOL_CHANGED.store(true, Ordering::Release);
+                    }
                     t.evicted.store(true, Ordering::Release);
                     drop(map);
                     *next = None;

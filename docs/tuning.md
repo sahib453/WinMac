@@ -229,6 +229,7 @@ If memory is tight or textures turn to coloured noise:
 | `WINMAC_METAL_TEX_MIP_DROP=0..3` | Leaves out the finest levels of large textures (saves memory, less sharp). Default 0 |
 | `WINMAC_METAL_BUDGET_GB=<n>` | Above this the device gives empty heaps back at once |
 | `WINMAC_METAL_GOVERNOR=1` | Frees unused textures when the device nears its working set |
+| `WINMAC_METAL_ADAPTIVE_SWEEP=1` | Experimental, off by default. Defer building the eviction list until unused textures exceed 256 MiB or total texture use exceeds 3 GiB. The first crossing can require a second scan. The memory governor keeps eager candidate collection. Skip the alias pool scan when its placement and pool entries are unchanged. |
 | `WINMAC_TRIM_DEFER=1` | Experimental, off by default. With mip handles on the card, defer the submission-time cache check if the store is busy. After three consecutive deferrals the next check waits for the lock. Releasing a texture still enforces the cache limit. |
 
 ---
