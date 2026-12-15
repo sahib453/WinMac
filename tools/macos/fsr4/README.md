@@ -23,9 +23,10 @@ In WinMac.app the same is **System → FSR 4 upscaler → Install FSR 4**, offer
 once WinMac itself is set up. **Skip for now** puts it off; the panel keeps an
 **Install** button, and **Reinstall** once it is there.
 
-One command, safe to run again. It needs macOS 26 or newer, Xcode with the
-Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`), Python 3,
-Rosetta and a finished `./setup.sh`. It
+One command, safe to run again. It needs macOS 26 or newer, Python 3, Rosetta,
+a finished `./setup.sh` and, for the full models, Xcode with the Metal
+toolchain (`xcodebuild -downloadComponent MetalToolchain`; without it, see
+"Without Xcode" below). It
 
 1. downloads `fsr4-mac-v3.2-crossover.zip` from the port's
    [v3.2 release](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/tag/crossover-v3.2)
@@ -38,6 +39,22 @@ Rosetta and a finished `./setup.sh`. It
 4. builds the bridge with the adapter into `target/metal-fsr4`
    (`WINMAC_BUILD_FSR4=1 tools/macos/metal-bridge.sh`). The regular bridge in
    `target/metal` is not touched and needs none of this.
+
+### Without Xcode
+
+With only the Command Line Tools, `install.sh` builds `metal-shim.swift` into
+`target/metal-shim` and puts it in `PATH` as `metal` and `metallib` for the
+port's tools. The stand-ins compile with the Metal compiler macOS itself
+carries (the one `newLibraryWithSource` uses) and write each `.metallib` as a
+serialized binary archive, which loads with `newLibraryWithURL` and carries the
+kernels' AIR. They take only options that compiler honours exactly;
+`-ffp-contract=off` becomes `#pragma clang fp contract(off)`, which stops
+fusing the same way on the GPU. The full models' passes need `-O0`, which it
+has not, so only **Lite** and **Lite, pixelization fix** are made and checked;
+a full model chosen later falls back to MetalFX temporal. `install.sh` clears
+xcrun's tool cache before and after, so nothing else takes the stand-ins for
+Xcode's `metal`. Installed this way on a 16 GB base M6 (macOS 27.2), both Lite
+modes passed `smoke.sh`.
 
 The port's own app (FSR 4 for CrossOver) keeps its files in
 `~/Library/Application Support/fsr4-native-macos`, which is where this script

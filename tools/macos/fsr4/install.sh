@@ -8,7 +8,8 @@
 # The port's own app keeps its files in ~/Library/Application Support/fsr4-native-macos, where this script put the
 # release before: a v3.2 release there is still used, and any other version there is left alone.
 # Safe to run again: a folder that is there already is kept, and only what is missing is made.
-# Needs macOS 26 or newer, Xcode's Metal toolchain (xcodebuild -downloadComponent MetalToolchain), Python 3, Rosetta
+# Needs macOS 26 or newer, Python 3, Rosetta, Xcode's Metal toolchain for the full models (xcodebuild -downloadComponent
+# MetalToolchain; without it macOS's own Metal compiler makes the Lite ones, metal-shim.swift)
 # and the Windows compiler setup.sh installs. Nothing here is from the game. The model data is AMD's, as that
 # release distributes it: check its terms for your use.
 set -eu
@@ -29,7 +30,21 @@ url=https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/download/cross
 sha=fe224feb7a7a716ff54ff728292a48991d2c0f9edca345e0f89acd07468d44a3
 cc="${WINDOWS_CC:-$(brew --prefix 2>/dev/null)/bin/x86_64-w64-mingw32-gcc}"
 
-xcrun -f metal >/dev/null 2>&1 || { echo "fsr4: Xcode's Metal toolchain is missing: xcodebuild -downloadComponent MetalToolchain" >&2; exit 1; }
+models="lite lite-pixfix full full-exact full-lossy"
+# xcrun keeps where it last found a tool, the stand-ins below included: forget that before asking and on the way out,
+# so neither this check nor anything run later takes a stand-in for Xcode's metal.
+xcrun --kill-cache >/dev/null 2>&1 || true
+trap 'xcrun --kill-cache >/dev/null 2>&1 || true' EXIT
+if ! xcrun -f metal >/dev/null 2>&1; then
+    # Without Xcode's Metal toolchain, stand-ins on the Metal compiler macOS carries (metal-shim.swift) make the Lite
+    # graphs. The full models need compiler options only Xcode's metal has, so they are left out: MetalFX temporal
+    # upscales if one of them is chosen.
+    echo "fsr4: no Xcode Metal toolchain: macOS's own Metal compiler makes the Lite models (not the full ones)"
+    sh "$here/metal-shim.sh" "$repo/target/metal-shim"
+    PATH="$repo/target/metal-shim:$PATH"
+    export PATH
+    models="lite lite-pixfix"
+fi
 [ -x "$cc" ] || { echo "fsr4: no Windows compiler at $cc: run ./setup.sh first (or set WINDOWS_CC)" >&2; exit 1; }
 if pgrep -f 'winmac[.]exe run' >/dev/null; then echo "fsr4: quit the game first" >&2; exit 1; fi
 
@@ -47,7 +62,7 @@ if [ -d "$root/src" ]; then
     fi
 else
     tmp=$(mktemp -d)
-    trap 'rm -rf "$tmp"' EXIT
+    trap 'rm -rf "$tmp"; xcrun --kill-cache >/dev/null 2>&1 || true' EXIT
     echo "fsr4: downloading the port's v3.2 release (30 MB)"
     curl -fL --retry 3 -o "$tmp/fsr4.zip" "$url"
     [ "$(shasum -a 256 "$tmp/fsr4.zip" | cut -d' ' -f1)" = "$sha" ] || { echo "fsr4: the download does not match its checksum" >&2; exit 1; }
@@ -66,6 +81,7 @@ for ae in 0 1; do
             --depth-inverted 1 --low-res-mv 1 --jittered-mv 0 --colorspace 0 --auto-exposure "$ae" --optimize 1 \
             --ultra-performance 0 --external-post-cnb 1 --lossy 0 --pixelization-fix "$fix" >/dev/null
     done
+    case "$models" in *full*) ;; *) continue;; esac
     for profile in exact-fast exact lossy; do
         python3 -B tools/compile_fsr411.py --root "$root" --builddir "$root/build" --res 1080 \
             --depth-inverted 1 --low-res-mv 1 --jittered-mv 0 --colorspace 0 --auto-exposure "$ae" --optimize 1 \
@@ -82,7 +98,7 @@ python3 -I -B tools/gen_fsr411_native.py --tier 1080 --preset normal --profile l
 
 cd "$repo"
 passed=0
-for mode in lite lite-pixfix full full-exact full-lossy; do
+for mode in $models; do
     if WINMAC_FSR4_ROOT="$root" WINMAC_FSR4=1 WINMAC_FSR4_MODE="$mode" sh "$here/smoke.sh" >/dev/null 2>"$repo/target/fsr4-smoke.log"; then
         echo "fsr4: $mode runs on this GPU"
         passed=$((passed + 1))
