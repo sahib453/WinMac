@@ -338,3 +338,61 @@ A value the option does not take is reported in the log and ignored. Keys from o
 | A pad is not seen | [macos.md](macos.md), game controllers |
 
 More switches, and the problems they solve: [macos.md](macos.md).
+
+## Metal frame pacing diagnostics
+
+Set `WINMAC_PACE_32=1` before launch with a rebuilt Metal bridge. Save
+stderr and the application's timestamped log together for one session.
+Unset the variable and restart to disable the extra logging. Per-frame
+logging and callbacks add overhead, so use this mode for diagnosis.
+
+```sh
+python3 tools/macos/frame-pace.py session.log > report.json
+python3 tools/macos/frame-pace.py session.log --span 100:300 --span 300:500
+```
+
+Use actual `metal frame summary` frame numbers as endpoints. The first
+endpoint is excluded and the second included. Without `--span`, the tool
+uses the first and last summaries. At least two are required. Older logs
+without `pace32` ticks still provide summary statistics. Times use UTC.
+
+`interval_ms` measures consecutive bridge ticks. `display_ms` uses sorted
+positive presentation timestamps, including generated frames. Missing
+callbacks or zero timestamps alone do not prove dropped frames. `longest`
+lists up to ten tick intervals with available hitch information. Sample
+percentiles use the zero-based index `floor((n-1)*p)`.
+
+`fg_us` and `real_us` measure drawable acquisition. `cb_us`, `rc_us` and
+`free_us` accumulate CPU time for command buffer commits, residency commits
+and handle releases. Concurrent operations can overlap and counters may
+straddle a tick boundary. `pending` and `peak` track outstanding timed
+command buffers. Shader translation overlap is elapsed wall time, not a
+measurement of time blocked on compilation.
+
+### Submission queue and texture sweeps
+
+Set `WINMAC_QUEUE_TRACE=1` before launch to add `metal queue timing` and
+`texture sweep` records to the native Metal log. This works independently
+of `WINMAC_PACE_32`. Unset the variable and restart to disable. Logging
+every nonempty batch can change timings and generate large logs.
+
+Run `python3 tools/macos/frame-pace.py session.log` and inspect each span's
+`submission` and `texture_sweep` sections. Times below are in microseconds.
+
+- `enqueue_us` measures the first batch's wait to acquire the queue lock.
+  `queue_us` runs from that acquisition to the worker's merge decision,
+  after any wait for an upload's following batch.
+- `held_us` covers the interval from that decision through lock release.
+  `merged_held_us` selects submissions combining multiple jobs, including
+  upload prefixes. `prepare_us` includes this interval and payload assembly.
+- `bridge_us` measures the CPU call to submit the words. GPU completion
+  may occur later. `wide` counts payloads above 56,000 words.
+- `sweep_us` measures the texture cleanup pass. `candidates` counts the
+  eviction candidates collected. `empty` counts passes with none.
+
+The worker records the current frame at selection time. It may differ
+from the displayed frame. Timestamps must be monotonic within a batch.
+Out-of-order batches count toward `invalid` and are excluded from timing
+distributions. Older `flow936` records are accepted, including their
+detached-merge flag. The new records describe the standard locked merge.
+Do not add overlapping intervals or independently computed percentiles.
