@@ -257,7 +257,7 @@ impl Shader {
                     let _ = winmac_shader::emit::code_table_loads();
                     let _ = winmac_shader::emit::halves_order_sites();
                     let options = self.options.or_else(|| lighting_options(self.stage, &self.hash));
-                    let done = translate(self.stage, &container, options);
+                    let done = translate(self, &container, options);
                     note_code_table_loads(&self.hash, &done);
                     note_halves_order(&self.hash, &done);
                     // After the translation, not before: if it panics, the
@@ -481,15 +481,65 @@ fn ray_clean_options(stage: &str, container: &[u8]) -> Option<winmac_shader::emi
     Some(options)
 }
 
+#[cfg(any(windows, test))]
+fn strand_program(hash: &str) -> bool {
+    matches!(hash, "5b6eed17c131f881" | "8080af82aaac33df" | "b3e7781d53ff8326")
+}
+
+#[cfg(any(windows, test))]
+fn strand_enabled(setting: Option<&str>, global: Option<&str>) -> bool {
+    setting.map(str::trim) == Some("1") && global.map(str::trim) != Some("1")
+}
+
+#[cfg(any(windows, test))]
+fn strand_options(mut options: winmac_shader::emit::Options) -> winmac_shader::emit::Options {
+    use winmac_shader::emit::clean;
+    if options.shader_clean == 0 {
+        options.shader_clean = clean::REUSE | clean::LOADS;
+    }
+    options
+}
+
+#[cfg(windows)]
+pub(crate) fn strand_cleanup_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        strand_enabled(
+            std::env::var("WINMAC_METAL_STRAND_OPT").ok().as_deref(),
+            std::env::var("WINMAC_SHADER_CLEAN").ok().as_deref(),
+        ) && crate::metal::on()
+    })
+}
+
+#[cfg(windows)]
+pub fn warm_shader(
+    container: &[u8],
+    hash: &str,
+) -> (Result<winmac_shader::emit::HostShader, String>, bool) {
+    if strand_program(hash) && strand_cleanup_enabled() {
+        let options = strand_options(crate::shader_cache::runtime_options());
+        let result = crate::shader_cache::host_shader_with(container, options);
+        match &result.0 {
+            Ok(_) => {
+                tracing::info!(hash, cached = result.1, passes = options.shader_clean, "WINMAC_METAL_STRAND_OPT");
+                return result;
+            }
+            Err(error) => tracing::warn!(hash, %error, "strand cleanup failed, retrying original translation"),
+        }
+    }
+    crate::shader_cache::host_shader(container)
+}
+
 /// The translation, and whether it came from the cache.
 #[cfg(windows)]
 fn translate(
-    stage: &str,
+    shader: &Shader,
     container: &[u8],
     options: Option<winmac_shader::emit::Options>,
 ) -> (Result<Translated, String>, bool) {
-    let (host, cached) = match options.or_else(|| ray_clean_options(stage, container)) {
+    let (host, cached) = match options.or_else(|| ray_clean_options(shader.stage, container)) {
         Some(options) => crate::shader_cache::host_shader_with(container, options),
+        None if shader.stage == "compute" => warm_shader(container, &shader.hash),
         None => crate::shader_cache::host_shader(container),
     };
     (host.and_then(|host| with_resources(container, host)), cached)
@@ -1592,6 +1642,33 @@ pub fn wanted_early(key: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn strand_cleanup_only_selects_the_three_measured_programs() {
+        for hash in ["5b6eed17c131f881", "8080af82aaac33df", "b3e7781d53ff8326"] {
+            assert!(super::strand_program(hash));
+            assert!(!super::lighting_gather("compute", hash));
+            assert!(!super::reflection_resolve("compute", hash));
+        }
+        for hash in ["", "5b6eed17", "5b6eed17c131f880", "8080af82aaac33df0", "e6b1160ee45c1666"] {
+            assert!(!super::strand_program(hash));
+        }
+    }
+
+    #[test]
+    fn strand_cleanup_is_opt_in_and_respects_global_cleanup() {
+        for setting in [None, Some("0"), Some("true"), Some("2")] {
+            assert!(!super::strand_enabled(setting, None));
+        }
+        assert!(super::strand_enabled(Some(" 1 "), None));
+        assert!(super::strand_enabled(Some("1"), Some("0")));
+        assert!(!super::strand_enabled(Some("1"), Some(" 1 ")));
+        let base = winmac_shader::emit::Options { fast_flush: true, ..Default::default() };
+        let expected = winmac_shader::emit::Options { shader_clean: 20, ..base };
+        assert_eq!(super::strand_options(base), expected);
+        let custom = winmac_shader::emit::Options { shader_clean: 3, ..base };
+        assert_eq!(super::strand_options(custom), custom);
+    }
+
     #[test]
     fn lighting_gather_selects_only_the_profiled_compute_variants() {
         use super::lighting_gather;

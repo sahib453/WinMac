@@ -455,7 +455,7 @@ impl MetalPipeline {
             let mut options = ps.options.unwrap_or_else(crate::shader_cache::runtime_options);
             options.reflection_limit = Some(limit.to_bits());
             let bytes = ps.container.lock().unwrap_or_else(|error| error.into_inner()).clone();
-            let variant = super::translate("pixel", &bytes, Some(options)).0.ok()
+            let variant = super::translate(ps, &bytes, Some(options)).0.ok()
                 .filter(|changed| changed.host.dxil != host[1].0.dxil)
                 .and_then(|changed| container(&changed.host, Visibility::Pixel).ok());
             tracing::info!(limit, ready = variant.is_some(), "WINMAC_GLASS_LIMIT: static glass pixel shader");

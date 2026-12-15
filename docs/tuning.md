@@ -92,6 +92,8 @@ On native Metal, `WINMAC_METAL_LIGHTING_OPT=1` (default) enables compiler cleanu
 
 Set `WINMAC_METAL_REFLECTION_OPT=1` to test the same compiler cleanup on 16 reflection material shaders. Each selected shader compiles once into a separate cache entry. This switch is independent of `WINMAC_METAL_LIGHTING_OPT`. Set `WINMAC_METAL_REFLECTION_OPT=0` (default) to use the original translations.
 
+Set `WINMAC_METAL_STRAND_OPT=1` to try computation and load reuse (mask 20) on three native Metal hair interpolation shaders. The switch is off by default. Use the same setting for `translate --cache` and playback. The selected translations use separate cache entries. Unset the switch or set it to `0` before restarting to reuse the original entries. `WINMAC_SHADER_CLEAN=1` takes precedence, including an explicit zero pass mask. If translation with strand cleanup fails, WinMac retries the original translation.
+
 Hardware rays use `WINMAC_METAL_RT_OVERLAP=1` by default. Metal can run consecutive geometry preparation jobs together when they use the same pipeline and write disjoint ranges in the same private buffer. Set `WINMAC_METAL_RT_OVERLAP=0` to restore a barrier between jobs when comparing performance or troubleshooting rendering issues.
 
 To profile the ray passes, set `WINMAC_METAL_GPU_TIMES=2 WINMAC_METAL_GPU_TIMES_ROWS=600 WINMAC_PROGRAM_NAMES=1` for both logged launches. Use a warm cache and the same view. Pick a program that runs once per rendered frame from the output of `tools/macos/score-compute.py --details` and pass its exact name as the marker.

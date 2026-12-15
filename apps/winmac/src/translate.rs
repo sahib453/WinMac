@@ -511,7 +511,7 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
                                 }
                                 let one = std::time::Instant::now();
                                 let (done, cached) =
-                                    winmac_gpu::shader_cache::host_shader(container);
+                                    winmac_gpu::pipeline::warm_shader(container, &hash.to_hex()[..16]);
                                 let k = match (done.is_ok(), cached) {
                                     (false, _) => 2,
                                     (true, true) => 0,

@@ -202,7 +202,12 @@ pub mod shader_cache;
 /// Translation settings shared by a launch and its offline shader pass.
 #[cfg(windows)]
 pub fn shader_warmup_key() -> &'static [u8; 32] {
-    shader_cache::translation_build(shader_cache::runtime_options())
+    let base = shader_cache::translation_build(shader_cache::runtime_options());
+    if !pipeline::strand_cleanup_enabled() {
+        return base;
+    }
+    static STRANDS: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    STRANDS.get_or_init(|| blake3::derive_key("WinMac strand warmup v1", base))
 }
 
 /// mac: replacement shaders in place of a named program's
