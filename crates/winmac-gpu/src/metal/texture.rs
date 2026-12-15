@@ -557,6 +557,7 @@ fn evict_stale_pool() {
 /// hold the pass back: the longest unused go until what was let go covers
 /// the excess, whatever the sum of the unused.
 pub(crate) fn evict_unused(frame: u64) {
+    let started = super::queue::trace_clock();
     tidy_prepared(frame);
     evict_dead_targets(frame);
     evict_stale_pool();
@@ -609,6 +610,7 @@ pub(crate) fn evict_unused(frame: u64) {
         super::governor::scanned(cands.is_empty());
     }
     let fixed = unused_b > UNUSED_HIGH || live_b + unused_b > TOTAL_HIGH;
+    let candidates = cands.len();
     if (fixed || over > 0) && !cands.is_empty() {
         cands.sort_unstable_by_key(|&(lu, _, _, _)| lu);
         let mut rem_unused = unused_b;
@@ -660,6 +662,10 @@ pub(crate) fn evict_unused(frame: u64) {
             super::governor::add(super::governor::TEXTURE_BYTES, for_target[1]);
         }
         drop(evicted);
+    }
+    if started != 0 {
+        let sweep_us = super::queue::trace_clock() - started;
+        tracing::info!(frame, candidates, fixed, over, sweep_us, "texture sweep");
     }
 }
 /// Diagnostics (`WINMAC_METAL_MIP_CENSUS=1` with `WINMAC_METAL_MEMLOG`, after the line above): what the
