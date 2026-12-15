@@ -89,6 +89,7 @@ PROBE
 #include <mach/mach_vm.h>
 #include <os/lock.h>
 #include <pthread.h>
+#include <errno.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -390,6 +391,52 @@ static u64 now_ns(void)
     static mach_timebase_info_data_t base;
     if (!base.denom) mach_timebase_info(&base);
     return mach_absolute_time() * base.numer / base.denom;
+}
+
+static pthread_mutex_t completion_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t completion_changed = PTHREAD_COND_INITIALIZER;
+static _Atomic unsigned completion_waiters;
+
+static int completion_wake_enabled(void)
+{
+    static dispatch_once_t once;
+    static int enabled;
+    dispatch_once(&once, ^{
+        const char *flag = getenv("WINMAC_METAL_COMPLETION_WAKE");
+        const char *early = getenv("WINMAC_METAL_COMPLETION_EARLY");
+        enabled = flag && !strcmp(flag, "1") && early && !strcmp(early, "0") &&
+                  !getenv("WINMAC_METAL_COMPLETION_SPIN");
+    });
+    return enabled;
+}
+
+static void wake_completed(void)
+{
+    if (!atomic_load(&completion_waiters)) return;
+    pthread_mutex_lock(&completion_lock);
+    pthread_cond_broadcast(&completion_changed);
+    pthread_mutex_unlock(&completion_lock);
+}
+
+static u64 await_completed(u64 serial, u64 timeout_ms, u64 start)
+{
+    u64 done = atomic_load(completion_word);
+    if (done >= serial || !timeout_ms) return done;
+    u64 budget = timeout_ms > UINT64_MAX/1000000 ? UINT64_MAX : timeout_ms*1000000;
+    pthread_mutex_lock(&completion_lock);
+    atomic_fetch_add(&completion_waiters, 1);
+    while (atomic_load(completion_word) < serial) {
+        u64 elapsed = now_ns()-start;
+        if (elapsed >= budget) break;
+        u64 remaining = budget-elapsed;
+        if (remaining > 1000000000) remaining = 1000000000;
+        struct timespec interval = {remaining/1000000000, remaining%1000000000};
+        int status = pthread_cond_timedwait_relative_np(&completion_changed, &completion_lock, &interval);
+        if (status && status != ETIMEDOUT && status != EINTR) break;
+    }
+    atomic_fetch_sub(&completion_waiters, 1);
+    pthread_mutex_unlock(&completion_lock);
+    return atomic_load(completion_word);
 }
 
 #define SAY(field, ...) snprintf(field, sizeof(field), __VA_ARGS__)
@@ -7713,6 +7760,7 @@ static NTSTATUS submit(void *p)
             if (!completion_word) return;
             u64 seen = atomic_load(completion_word);
             while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}
+            if (completion_wake_enabled()) wake_completed();
         }];
         atomic_fetch_add(&cb_inflight, 1); atomic_store(&cb_last_commit_ns, now_ns());
         commit_timed(commands);
@@ -7731,6 +7779,10 @@ static NTSTATUS wait_serial(void *p)
     struct wait_args *a = p;
     @autoreleasepool {
         u64 t0 = now_ns();
+        if (completion_word && completion_wake_enabled()) {
+            a->done = await_completed(a->serial, a->timeout_ms, t0);
+            return 0;
+        }
         [event waitUntilSignaledValue:a->serial timeoutMS:a->timeout_ms];
         // The event is signalled when the GPU finishes the command buffer; the completion word the caller
         // checks is set by the buffer's completed handler, a little later. Returning before it is set made

@@ -268,6 +268,7 @@ If memory is tight or textures turn to coloured noise:
 | `WINMAC_PACKET_WINDOW` | on for native Metal | Set `0` to disable. `1` raises the Metal batch merge threshold from 56,000 to 88,000 words when at least two jobs remain queued and the next is a nonempty batch. Does not wait for more work. |
 | `WINMAC_BIND_REUSE` | on for native Metal | Set `0` to disable. `1` skips redundant bindings within a Metal encoder. Compares up to 1,024 bytes of compute arguments or 256 bytes per render stage, and reuses vertex and geometry bindings where possible. |
 | `WINMAC_METAL_HEAP_ASSIST` | off | `1` keeps Metal descriptor passes of up to 4,096 slots on the caller. Larger parallel passes use the existing heap workers with the caller (`WINMAC_HEAP_LOCKS=1`, `WINMAC_HEAP_SYNC_THREADS=4`), falling back to Rayon if unavailable. |
+| `WINMAC_METAL_COMPLETION_WAKE` | off | Experimental. `1` wakes serial waiters when Metal completion handlers publish progress. Requires `WINMAC_METAL_COMPLETION_EARLY=0` and `WINMAC_METAL_COMPLETION_SPIN` unset. |
 | `WINMAC_GLASS_LIMIT` | off | Experimental highlight control for one static glass mesh/pixel pair. Try `0.25`. RGB peaks above half the limit roll off toward it, with alpha unchanged. Values outside `0.0001` to `64` disable it. Other glass, including vehicle windows, is unaffected. |
 | `WINMAC_SHADOW_26` | off | Set to `1` to share samples between adjacent pixels of the supported density shadow blur (a 256×256 or 512×512 source into a 256×256 target). After three consecutive texture size or mip mismatches, that axis uses the original shader directly for 60 eligible dispatches before retrying. |
 | `WINMAC_EXCHANGE_28` | off | On macOS 26+, set to `1` with `WINMAC_EXCHANGE_DXIL` pointing to the [locally generated HairOnly variant](frame-replay.md#haironly-simd-exchange). The bridge verifies both shader digests and falls back to the original on incompatible inputs. |
@@ -338,3 +339,31 @@ A value the option does not take is reported in the log and ignored. Keys from o
 | A pad is not seen | [macos.md](macos.md), game controllers |
 
 More switches, and the problems they solve: [macos.md](macos.md).
+
+### Checking Metal completion waits
+
+With callback wakeups enabled, a wait reads the completion word directly.
+Already completed serials and zero timeouts return immediately. Other waits
+sleep on a condition variable and recheck the requested serial after each
+wakeup within the original timeout. The returned serial reflects callback
+progress, which can lag behind the GPU event. Unset the wake switch to
+restore event waits. Keep early completion disabled in both runs to isolate
+the cost of the waiting strategy.
+
+After rebuilding the bridge, run these checks separately from a game.
+
+```sh
+bash tools/macos/tests/completion-wake.sh
+MTL_DEBUG_LAYER=1 bash tools/macos/tests/completion-flight.sh 5
+bash tools/macos/tests/completion-flight.sh 500
+```
+
+The first check exercises timeouts and concurrent waiters. The second script
+runs the bridge at depths 1 through 4 in separate processes, with wake modes
+0, 1, 1, 0, 1, 0, 0, 1. Each process tests batches of 16 and 128 textures
+with 32 warmups per size and 1–9999 measured batches (default 10). It checks
+the first row of every texture before release. Each stdout row gives the
+wake flag, depth, texture count, batch index, serial, start time, wait
+duration and end time. Times are in ns. End minus start includes overlapping
+work on other batches, readback verification and release. Compare both wait
+and batch tails. These batches do not measure display latency.
