@@ -3,7 +3,8 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 cache=${1:?Expected the verified HairOnly VSH2}
 work=$(mktemp -d "${TMPDIR:-/tmp}/exchange-test.XXXXXX")
-trap 'rm -f "$work"/{check,original,output,uniform}; rmdir "$work"' EXIT
+trap 'rm -f "$work"/{check,original,output,uniform,lighting,damaged}; rmdir "$work"' EXIT
+unset WINMAC_LIGHTLIST_30 WINMAC_LIGHTLIST_DXIL
 export WINMAC_MSC_LIB="${WINMAC_MSC_LIB:-$root/target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib}"
 export WINMAC_EXCHANGE_28=1 WINMAC_METAL_NO_CACHE=1
 bridge="$root/target/metal/x86_64-unix/winmac_metal.so"
@@ -28,12 +29,13 @@ int main(int argc, char **argv) {
         if (getenv("TEST_EARLY_MISS")) {
             // Warm the original alone in memory. A cache-only lookup must
             // defer to first use, then the warm variant must work as well.
-            setenv("WINMAC_EXCHANGE_28","0",1);
+            const char *option = getenv("TEST_LIGHTLIST") ? "WINMAC_LIGHTLIST_30" : "WINMAC_EXCHANGE_28";
+            setenv(option,"0",1);
             struct pipeline_args warm=pipeline;
             if (calls[6](&warm) || warm.ok!=1 || !warm.handle) return 2;
             struct release_args release={.handle=warm.handle};
             calls[5](&release);
-            setenv("WINMAC_EXCHANGE_28","1",1);
+            setenv(option,"1",1);
             struct pipeline_args early=pipeline;
             early.kind=ONLY_CACHED;
             if (calls[6](&early) || early.ok!=2 || early.handle) return 3;
@@ -66,4 +68,37 @@ for candidate in "$optimized" "$work/original" "$work/absent"; do
 done
 TEST_EARLY_MISS=1 WINMAC_EXCHANGE_DXIL="$optimized" "$work/check" "$bridge" "$work/original" > "$work/output" 2>&1 || { cat "$work/output"; exit 1; }
 test "$(grep -c 'exchange28: uniform HairOnly active=1' "$work/output")" = 2
+(cd "$root" && cargo run --quiet --locked --offline -p winmac-shader --example matmul_dxil -- hair lighting) < "$cache" > "$work/lighting"
+test "$(shasum -a 256 < "$work/lighting" | cut -d' ' -f1)" = 02f8e193b4db074863d446cb5e7931022b7d2fe8461e06725a309a85e5f9e34c
+python3 - "$work" <<'PY'
+from pathlib import Path
+import sys
+folder = Path(sys.argv[1])
+data = bytearray((folder/"lighting").read_bytes())
+data[4096] ^= 1
+(folder/"damaged").write_bytes(data)
+PY
+export WINMAC_EXCHANGE_DXIL="$optimized"
+TEST_EARLY_MISS=1 TEST_LIGHTLIST=1 WINMAC_LIGHTLIST_DXIL="$work/lighting" \
+    "$work/check" "$bridge" "$work/original" > "$work/output" 2>&1 || { cat "$work/output"; exit 1; }
+test "$(grep -c 'light30: light-list HairOnly active=1' "$work/output")" = 2
+test "$(grep -c 'exchange28: uniform HairOnly active=1' "$work/output")" = 1
+for candidate in "$work/lighting" "$work/damaged" "$work/absent"; do
+    WINMAC_LIGHTLIST_30=1 WINMAC_LIGHTLIST_DXIL="$candidate" "$work/check" "$bridge" "$work/original" > "$work/output" 2>&1
+    if [[ "$candidate" == "$work/lighting" ]]; then
+        grep 'light30: light-list HairOnly active=1' "$work/output"
+        if grep -q 'exchange28:' "$work/output"; then exit 1; fi
+    else
+        grep 'light30: fallback' "$work/output"
+        grep 'exchange28: uniform HairOnly active=1' "$work/output"
+    fi
+done
+export WINMAC_EXCHANGE_28=0
+WINMAC_LIGHTLIST_30=1 WINMAC_LIGHTLIST_DXIL="$work/lighting" "$work/check" "$bridge" "$work/original" > "$work/output" 2>&1
+grep 'light30: light-list HairOnly active=1' "$work/output"
+WINMAC_LIGHTLIST_30=1 WINMAC_LIGHTLIST_DXIL="$work/damaged" "$work/check" "$bridge" "$work/original" > "$work/output" 2>&1
+grep 'light30: fallback' "$work/output"
+if grep -q 'exchange28:' "$work/output"; then exit 1; fi
+WINMAC_LIGHTLIST_30=0 WINMAC_LIGHTLIST_DXIL="$work/lighting" "$work/check" "$bridge" "$work/original" > "$work/output" 2>&1
+if grep -Eq 'light30:|exchange28:' "$work/output"; then exit 1; fi
 echo 'Exchange bridge checks passed'

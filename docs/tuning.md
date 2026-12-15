@@ -271,6 +271,7 @@ If memory is tight or textures turn to coloured noise:
 | `WINMAC_GLASS_LIMIT` | off | Experimental highlight control for one static glass mesh/pixel pair. Try `0.25`. RGB peaks above half the limit roll off toward it, with alpha unchanged. Values outside `0.0001` to `64` disable it. Other glass, including vehicle windows, is unaffected. |
 | `WINMAC_SHADOW_26` | off | Set to `1` to share samples between adjacent pixels of the supported density shadow blur (a 256×256 or 512×512 source into a 256×256 target). After three consecutive texture size or mip mismatches, that axis uses the original shader directly for 60 eligible dispatches before retrying. |
 | `WINMAC_EXCHANGE_28` | off | On macOS 26+, set to `1` with `WINMAC_EXCHANGE_DXIL` pointing to the [locally generated HairOnly variant](frame-replay.md#haironly-simd-exchange). The bridge verifies both shader digests and falls back to the original on incompatible inputs. |
+| `WINMAC_LIGHTLIST_30` | off | On macOS 26+, set to `1` with `WINMAC_LIGHTLIST_DXIL` pointing to the locally generated lighting variant. This takes priority over `WINMAC_EXCHANGE_28`. |
 | `WINMAC_MIP_BANDS` | off | `1` splits large streamed 2D mip levels across the storage thread and up to three helpers. |
 | `WINMAC_UPLOAD_ASSIST` | off | `1` lets the Metal submission thread share dirty texture preparation with three dedicated helpers. Try it for upload stalls during streaming. The extra threads may compete with other CPU work. Restart to change it. |
 | `WINMAC_MSC_SERIAL` | `1` | One shader conversion at a time: D3DMetal's converter gave damaged programs when several ran at once (pipelines refused, a black screen); `0` lets them overlap |
@@ -338,3 +339,20 @@ A value the option does not take is reported in the log and ignored. Keys from o
 | A pad is not seen | [macos.md](macos.md), game controllers |
 
 More switches, and the problems they solve: [macos.md](macos.md).
+
+## HairOnly light lists
+
+Use the same verified HairOnly cache file and rebuilt bridge as in the
+[SIMD exchange example](frame-replay.md#haironly-simd-exchange). Generate
+the lighting variant outside the checkout.
+
+```sh
+out=$(mktemp -d)
+cargo run --quiet --locked --offline -p winmac-shader --example matmul_dxil -- hair lighting < "$hair" > "$out/lighting.dxil" &&
+WINMAC_LIGHTLIST_30=1 WINMAC_LIGHTLIST_DXIL="$out/lighting.dxil" tools/macos/repro-native.sh "$exe"
+```
+
+Look for `light30: light-list HairOnly active=1`. An early cache miss
+defers compilation until first use, even if the uniform variant is cached.
+Missing or invalid files fall back to the uniform variant when enabled,
+then to the original pipeline. Unset both light-list variables to disable.
