@@ -338,3 +338,22 @@ A value the option does not take is reported in the log and ignored. Keys from o
 | A pad is not seen | [macos.md](macos.md), game controllers |
 
 More switches, and the problems they solve: [macos.md](macos.md).
+
+## Skip unchanged Metal residency checks
+
+Set `WINMAC_METAL_RESIDENCY_SKIP_CLEAN=1` to let submissions skip the
+residency lock when the last completed batch covers all changes. This
+requires `WINMAC_METAL_RESIDENCY_QUEUE=1` and `WINMAC_METAL_RESIDENCY_DETACH=1`.
+Check the log for `skip clean residency checks=1`. Unset the new variable
+or set it to `0` and restart to restore the default.
+
+The bridge snapshots the change counter when it takes a pending batch
+and publishes that snapshot after processing the batch. Changes queued
+during a commit remain pending for the next check. Direct MetalFX removals
+also advance the counter. Command buffers still commit on every path.
+
+This can reduce waiting when another thread holds the residency lock.
+Uncontended submissions may see little benefit. Run
+`bash tools/macos/tests/residency-skip-clean.sh` on a compatible Mac to
+check concurrent updates and compare timings with the switch off and on.
+The `held` case deliberately holds the lock for about one millisecond.

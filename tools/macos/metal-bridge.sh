@@ -583,6 +583,19 @@ static void commit_took(u64 began, const char *where)
                 drained_adds, drained_bytes / 1048576.0, drained_removes, (unsigned long)residency.allocationCount);
     drained_adds = drained_removes = 0; drained_bytes = 0;
 }
+static _Atomic u64 res_revision, res_applied;
+static u64 res_batch;
+static int schedule_residency(void)
+{
+    static dispatch_once_t once;
+    static int on;
+    dispatch_once(&once, ^{
+        const char *value = getenv("WINMAC_METAL_RESIDENCY_SKIP_CLEAN");
+        on = value && !strcmp(value, "1") && res_queue_on() && detach_on();
+        if (value) fprintf(stderr, "winmac_metal: skip clean residency checks=%d\n", on);
+    });
+    return on;
+}
 // Called with residency_lock held: applies the pending changes to the set.
 static void drain_pending_residency(void)
 {
@@ -591,6 +604,7 @@ static void drain_pending_residency(void)
     os_unfair_lock_lock(&pend_lock);
     adds = pend_add; removes = pend_remove;
     pend_add = nil; pend_remove = nil;
+    if (schedule_residency()) res_batch = atomic_load(&res_revision);
     os_unfair_lock_unlock(&pend_lock);
     for (id<MTLAllocation> a in removes) [residency removeAllocation:a];
     for (id<MTLAllocation> a in adds) [residency addAllocation:a];
@@ -600,6 +614,40 @@ static void drain_pending_residency(void)
         for (id<MTLAllocation> a in adds) drained_bytes += a.allocatedSize;
     }
 }
+static void remove_mfx_allocation(id<MTLAllocation> allocation)
+{
+    [residency removeAllocation:allocation];
+    if (schedule_residency()) {
+        residency_dirty = 1;
+        atomic_fetch_add(&res_revision, 1);
+    }
+}
+
+static void flush_residency(unsigned phase)
+{
+    int gate = schedule_residency();
+    if (gate) {
+        u64 applied = atomic_load(&res_applied);
+        if (applied == atomic_load(&res_revision)) return;
+    }
+    os_unfair_lock_lock(&residency_lock);
+    drain_pending_residency();
+    if (residency_dirty) {
+        u64 start = phase && ct_on() ? now_ns() : 0;
+        u64 began = phase ? commit_begin() : 0;
+        [residency commit];
+        if (keep_ms() || detach_on()) keep_resident();
+        residency_dirty = 0;
+        if (start) {
+            atomic_fetch_add(&rs_ns[phase], now_ns() - start);
+            atomic_fetch_add(&rs_n[phase], 1);
+        }
+        if (phase) commit_took(began, phase == 3 ? "background" : "submit");
+    }
+    if (gate) atomic_store(&res_applied, res_batch);
+    os_unfair_lock_unlock(&residency_lock);
+}
+
 // Takes `allocation` out of the residency set (or out of the pending adds).
 static void unresident(id<MTLAllocation> allocation)
 {
@@ -611,6 +659,7 @@ static void unresident(id<MTLAllocation> allocation)
             if (!pend_remove) pend_remove = [NSMutableArray new];
             [pend_remove addObject:allocation];
         }
+        if (schedule_residency()) atomic_fetch_add(&res_revision, 1);
         os_unfair_lock_unlock(&pend_lock);
         return;
     }
@@ -630,18 +679,7 @@ static void *res_worker(void *arg)
         usleep(2000);
         atomic_store(&res_pending, 0);
         @autoreleasepool {
-            os_unfair_lock_lock(&residency_lock);
-            drain_pending_residency();
-            if (residency_dirty) {
-                u64 rc0 = ct_on() ? now_ns() : 0;
-                u64 began = commit_begin();
-                [residency commit];
-                if (keep_ms() || detach_on()) keep_resident();
-                residency_dirty = 0;
-                if (rc0) { atomic_fetch_add(&rs_ns[3], now_ns() - rc0); atomic_fetch_add(&rs_n[3], 1); }
-                commit_took(began, "background");
-            }
-            os_unfair_lock_unlock(&residency_lock);
+            flush_residency(3);
         }
     }
     return NULL;
@@ -671,6 +709,7 @@ static void make_resident(id<MTLAllocation> allocation)
         u64 t1 = t0 ? now_ns() : 0;
         if (!pend_add) pend_add = [NSMutableSet new];
         [pend_add addObject:allocation];
+        if (schedule_residency()) atomic_fetch_add(&res_revision, 1);
         os_unfair_lock_unlock(&pend_lock);
         if (t0) {
             atomic_fetch_add(&rs_ns[0], t1 - t0); atomic_fetch_add(&rs_n[0], 1);
@@ -1946,7 +1985,7 @@ static id<MTLTexture> mfx_ensure_private_tex(
     if (*slot) {
         if (cb_retain) [cb_retain addObject:*slot];
         os_unfair_lock_lock(&residency_lock);
-        [residency removeAllocation:*slot];
+        remove_mfx_allocation(*slot);
         os_unfair_lock_unlock(&residency_lock);
         *slot = nil;
     }
@@ -2521,10 +2560,7 @@ static NTSTATUS present(void *p)
                                 &fg_interp_out, &fg_out_w, &fg_out_h, &fg_out_fmt, &fg_out_usage,
                                 out_w, out_h, src.pixelFormat, out_u, fg_retain);
                             if (cur_c && out_c) {
-                                os_unfair_lock_lock(&residency_lock);
-                                drain_pending_residency();
-                                if (residency_dirty) { [residency commit]; if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; }
-                                os_unfair_lock_unlock(&residency_lock);
+                                flush_residency(0);
 
                                 u64 now_fg = now_ns();
                                 double elapsed_s = (fg_prev_time_ns > 0 && now_fg > fg_prev_time_ns)
@@ -2721,10 +2757,7 @@ static NTSTATUS present(void *p)
         id<MTLCommandBuffer> commands = [queue commandBuffer];
         // The first frame of a history: the presented picture is kept as the frame before the next.
         if (__builtin_expect(fg_seeded_this_frame && fg_seed_dst != nil && present_src != nil, 0)) {
-            os_unfair_lock_lock(&residency_lock);
-            drain_pending_residency();
-            if (residency_dirty) { [residency commit]; if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; }
-            os_unfair_lock_unlock(&residency_lock);
+            flush_residency(0);
             id<MTLBlitCommandEncoder> sblit = [commands blitCommandEncoder];
             [sblit waitForFence:fence];
             [sblit copyFromTexture:present_src sourceSlice:0 sourceLevel:0
@@ -2947,6 +2980,7 @@ static NTSTATUS resident(void *p)
         }
         // Attached to the queue or not: what is in flight was prepared before this buffer was in the set.
         keep_resident();
+        if (schedule_residency()) atomic_store(&res_applied, res_batch);
         os_unfair_lock_unlock(&residency_lock);
     }
     return 0;
@@ -4448,7 +4482,7 @@ static id<MTLTexture> ensure_mfx_out(NSUInteger w, NSUInteger h, MTLTextureUsage
     if (mfx_out) {
         [cb_retain addObject:mfx_out];
         os_unfair_lock_lock(&residency_lock);
-        [residency removeAllocation:mfx_out];
+        remove_mfx_allocation(mfx_out);
         os_unfair_lock_unlock(&residency_lock);
         mfx_out = nil;
     }
@@ -5879,10 +5913,7 @@ static NTSTATUS submit(void *p)
         NSMutableArray *cb_retain = nil;
 #define FLUSH_PRE_MFX() do { \
             END_COMPUTE END_BLIT END_RENDER \
-            os_unfair_lock_lock(&residency_lock); \
-            drain_pending_residency(); \
-            if (residency_dirty) { [residency commit]; if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; } \
-            os_unfair_lock_unlock(&residency_lock); \
+            flush_residency(0); \
             id<MTLCommandBuffer> _pre_cb = commands; \
             /* The completion block captures the old dictionary. Never mutate it after commit. */ \
             NSDictionary *pre_notes = enc_notes; \
@@ -7650,18 +7681,7 @@ static NTSTATUS submit(void *p)
             pthread_mutex_unlock(&submit_lock);
             return 0;
         }
-        os_unfair_lock_lock(&residency_lock);
-        drain_pending_residency();
-        if (residency_dirty) {
-            u64 rc0 = ct_on() ? now_ns() : 0;
-            u64 began = commit_begin();
-            [residency commit];
-            if (keep_ms() || detach_on()) keep_resident();
-            residency_dirty = 0;
-            if (rc0) { atomic_fetch_add(&rs_ns[2], now_ns() - rc0); atomic_fetch_add(&rs_n[2], 1); }
-            commit_took(began, "submit");
-        }
-        os_unfair_lock_unlock(&residency_lock);
+        flush_residency(2);
         u64 serial = ++last_serial;
         if (scratch_slot >= 0) scratch_serial[scratch_slot] = serial;
         if (tlab_slot >= 0) tlab_serial[tlab_slot] = serial;
