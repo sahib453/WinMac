@@ -4117,23 +4117,53 @@ static const char *CLEAR_UAV_SOURCE =
 // The upscales the FidelityFX stand-in records
 // (`WINMAC_FIDELITYFX_METALFX`): a bilinear compute upscale, and Apple's MetalFX temporal and spatial scalers with a
 // pass that copies, sharpens and packs their output into the title's target.
+// Extract the shared exponent directly from the largest positive float.
+// 111 is the bias difference (127 - 16), 151 is 127 + 24 for 2^(24-e).
+// Negative and non-finite inputs map to zero. A 9-bit mantissa that rounds
+// to 512 needs another bit of range in all three channels.
+#define MFX_PACK_RGB9E5 \
+    "#if WINMAC_FAST_RGB9E5\n" \
+    "static inline uint pack_rgb9e5(float3 v) {\n" \
+    "    uint3 bits = as_type<uint3>(v);\n" \
+    "    float3 c = as_type<float3>(select(uint3(0), min(bits, uint3(as_type<uint>(65408.0f))), bits < 0x7f800000u));\n" \
+    "    float peak = max(c.r, max(c.g, c.b));\n" \
+    "    uint e = max(as_type<uint>(peak) >> 23, 111u) - 111u;\n" \
+    "    float scale = as_type<float>((151u - e) << 23);\n" \
+    "    if (peak * scale >= 511.5f) { ++e; scale *= 0.5f; }\n" \
+    "    uint3 m = uint3(c * scale + 0.5f);\n" \
+    "    return m.x | (m.y << 9) | (m.z << 18) | (e << 27);\n" \
+    "}\n" \
+    "#else\n" \
+    "static inline uint pack_rgb9e5(float3 v) {\n" \
+    "    float3 c = clamp(select(float3(0.0f), v, isfinite(v)), float3(0.0f), float3(65408.0f));\n" \
+    "    float max_c = max(c.r, max(c.g, c.b));\n" \
+    "    int exp_shared = max(-16, (max_c > 0.0f) ? int(floor(log2(max_c))) : -16) + 16;\n" \
+    "    float denom = exp2(float(exp_shared - 24));\n" \
+    "    int max_m = int(floor(max_c / denom + 0.5f));\n" \
+    "    if (max_m == 512) { denom *= 2.0f; exp_shared += 1; }\n" \
+    "    uint r = min(511u, uint(floor(c.r / denom + 0.5f)));\n" \
+    "    uint g = min(511u, uint(floor(c.g / denom + 0.5f)));\n" \
+    "    uint b = min(511u, uint(floor(c.b / denom + 0.5f)));\n" \
+    "    return r | (g << 9u) | (b << 18u) | (uint(clamp(exp_shared, 0, 31)) << 27u);\n" \
+    "}\n" \
+    "#endif\n"
+
+static MTLCompileOptions *mfx_pack_options(void)
+{
+    const char *fast = getenv("WINMAC_METAL_FAST_RGB9E5");
+    if (!fast || strcmp(fast, "1")) return nil;
+    MTLCompileOptions *options = [MTLCompileOptions new];
+    options.preprocessorMacros = @{@"WINMAC_FAST_RGB9E5": @1};
+    return options;
+}
+
 static id<MTLComputePipelineState> spatial_upscale_pipeline(int dst_rgb9e5)
 {
     static id<MTLComputePipelineState> pipelines[2];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\n"
-            "static inline uint pack_rgb9e5(float3 v) {"
-            "float3 c = clamp(select(float3(0.0f), v, isfinite(v)), float3(0.0f), float3(65408.0f));"
-            "float max_c = max(c.r, max(c.g, c.b));"
-            "int exp_shared = max(-16, (max_c > 0.0f) ? int(floor(log2(max_c))) : -16) + 16;"
-            "float denom = exp2(float(exp_shared - 24));"
-            "int max_m = int(floor(max_c / denom + 0.5f));"
-            "if (max_m == 512) { denom *= 2.0f; exp_shared += 1; }"
-            "uint r = min(511u, uint(floor(c.r / denom + 0.5f)));"
-            "uint g = min(511u, uint(floor(c.g / denom + 0.5f)));"
-            "uint b = min(511u, uint(floor(c.b / denom + 0.5f)));"
-            "return r | (g << 9u) | (b << 18u) | (uint(clamp(exp_shared, 0, 31)) << 27u); }\n"
+            MFX_PACK_RGB9E5
             "kernel void upscale(texture2d<float,access::sample> src [[texture(0)]],"
             "texture2d<float,access::write> dst [[texture(1)]],constant uint4 &size [[buffer(0)]],"
             "uint2 p [[thread_position_in_grid]]) {"
@@ -4149,7 +4179,7 @@ static id<MTLComputePipelineState> spatial_upscale_pipeline(int dst_rgb9e5)
             "float2 uv = clamp((float2(p)+0.5f)*float2(size.xy)/float2(size.zw), float2(0.5f), float2(size.xy)-0.5f);"
             "dst.write(uint4(pack_rgb9e5(src.sample(s, uv).rgb), 0u, 0u, 0u), p); }";
         NSError *error = nil;
-        id<MTLLibrary> lib = [device newLibraryWithSource:source options:nil error:&error];
+        id<MTLLibrary> lib = [device newLibraryWithSource:source options:mfx_pack_options() error:&error];
         NSString *names[2] = { @"upscale", @"upscale_rgb9e5" };
         for (int i = 0; i < 2; i++) {
             id<MTLFunction> f = [lib newFunctionWithName:names[i]];
@@ -4170,18 +4200,7 @@ static id<MTLComputePipelineState> mfx_finish_pipeline(int idx)
     dispatch_once(&once, ^{
         NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\n"
             "struct Args { uint w; uint h; float sharpness; float pad; };\n"
-            "static inline uint pack_rgb9e5(float3 v) {\n"
-            "    float3 c = clamp(select(float3(0.0f), v, isfinite(v)), float3(0.0f), float3(65408.0f));\n"
-            "    float max_c = max(c.r, max(c.g, c.b));\n"
-            "    int exp_shared = max(-16, (max_c > 0.0f) ? int(floor(log2(max_c))) : -16) + 16;\n"
-            "    float denom = exp2(float(exp_shared - 24));\n"
-            "    int max_m = int(floor(max_c / denom + 0.5f));\n"
-            "    if (max_m == 512) { denom *= 2.0f; exp_shared += 1; }\n"
-            "    uint r = min(511u, uint(floor(c.r / denom + 0.5f)));\n"
-            "    uint g = min(511u, uint(floor(c.g / denom + 0.5f)));\n"
-            "    uint b = min(511u, uint(floor(c.b / denom + 0.5f)));\n"
-            "    return r | (g << 9u) | (b << 18u) | (uint(clamp(exp_shared, 0, 31)) << 27u);\n"
-            "}\n"
+            MFX_PACK_RGB9E5
             "static inline float luma(float3 v) { return dot(max(v, 0.0f), float3(0.2126f, 0.7152f, 0.0722f)); }\n"
             "static inline float3 to_perceptual(float3 v) { float3 c = max(select(float3(0.0f), v, isfinite(v)), 0.0f); return c / (1.0f + luma(c)); }\n"
             "static inline float3 from_perceptual(float3 v) { return v / max(1.0f - luma(v), 1e-4f); }\n"
@@ -4223,7 +4242,7 @@ static id<MTLComputePipelineState> mfx_finish_pipeline(int idx)
             "    dst.write(half4(half(clamp(e, 1e-4f, 65504.0f)), 0.0h, 0.0h, 1.0h), uint2(0u, 0u));\n"
             "}\n";
         NSError *error = nil;
-        id<MTLLibrary> lib = [device newLibraryWithSource:source options:nil error:&error];
+        id<MTLLibrary> lib = [device newLibraryWithSource:source options:mfx_pack_options() error:&error];
         NSString *names[3] = { @"mfx_finish", @"mfx_finish_rgb9e5", @"mfx_copy_exposure" };
         for (int i = 0; i < 3; i++) {
             id<MTLFunction> f = [lib newFunctionWithName:names[i]];
