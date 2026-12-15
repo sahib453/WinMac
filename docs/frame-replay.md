@@ -97,6 +97,31 @@ and a guard reference. Replay does not rerun MetalFX interpolation.
 Unsupported textures and captures over the 256 MiB texture budget are
 skipped. The extra copies and reference draws affect frame timing.
 
+## Schedule a two-frame Metal trace
+
+Set these variables before launching with the rebuilt Metal bridge.
+Choose a frame number greater than 1 and an existing absolute directory
+outside the checkout.
+
+```sh
+export MTL_CAPTURE_ENABLED=1
+export WINMAC_METAL_CAPTURE="$(mktemp -d)"
+export WINMAC_TRACE_AT=120
+```
+
+After presenting frame 119 the bridge starts a device capture. It stops
+after frame 121 and writes `burst-120.gputrace` for Xcode. Wait for the
+capture-ended log before opening it. This does not require frame-level
+diagnostics. A scheduled trace takes priority over the automatic alternating
+brightness trigger. Unset `WINMAC_TRACE_AT` to restore that trigger.
+Invalid nonempty requests disable tracing for the session. Both modes
+reject existing output paths and locations inside a WinMac checkout.
+
+Traces may contain rendered assets and consume substantial disk space.
+Keep them local and avoid measuring performance during capture.
+Run `sh tools/macos/tests/trace-at.sh` to exercise the bridge with two
+synthetic GPU submissions on a Mac that supports Metal trace documents.
+
 Run `tools/macos/tests/frame-replay.sh` on a compatible Mac with Python 3
 to check fixture generation, replay, reference mismatches and invalid inputs.
 

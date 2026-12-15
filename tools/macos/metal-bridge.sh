@@ -2247,12 +2247,32 @@ static void fp_frame(u64 seq)
 // (<folder>/burst-<frame>.gputrace) for Xcode: one lit frame and one dark one, every pass of both.
 static _Atomic int cap_state; // 0 waiting, 1 wanted, 2 capturing, 3 done
 static u64 cap_from;
+static BOOL replay_outside_tree(NSString *path);
+static u64 requested_trace(void)
+{
+    static u64 requested;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *value = getenv("WINMAC_TRACE_AT");
+        if (!value || !*value) return;
+        const char *folder = getenv("WINMAC_METAL_CAPTURE");
+        if (folder && folder[0] == '/' && !value[strspn(value, "0123456789")]) {
+            u64 frame = strtoull(value, NULL, 10);
+            if (frame > 1 && frame < UINT64_MAX) requested = frame;
+        }
+        if (!requested) {
+            fprintf(stderr, "winmac_metal: expected WINMAC_TRACE_AT > 1 and an absolute WINMAC_METAL_CAPTURE directory\n");
+            atomic_store(&cap_state, 3);
+        }
+    });
+    return requested;
+}
 static unsigned cap_w[8];
 static void cap_note(u64 seq, unsigned white)
 {
     static const char *dir = (const char *)1;
     if (dir == (const char *)1) dir = getenv("WINMAC_METAL_CAPTURE");
-    if (!dir || dir[0] != '/' || atomic_load(&cap_state) != 0) return;
+    if (!dir || dir[0] != '/' || requested_trace() || atomic_load(&cap_state) != 0) return;
     cap_w[seq % 8] = white;
     if (seq < 8) return;
     unsigned lo[2] = {~0u, ~0u}, hi[2] = {0, 0};
@@ -2280,11 +2300,16 @@ static void cap_present(u64 seq)
         d.captureObject = device;
         d.destination = MTLCaptureDestinationGPUTraceDocument;
         d.outputURL = [NSURL fileURLWithPath:[NSString stringWithFormat:@"%s/burst-%llu.gputrace", dir, (unsigned long long)seq + 1]];
+        if (!replay_outside_tree(d.outputURL.path) || [NSFileManager.defaultManager fileExistsAtPath:d.outputURL.path]) {
+            fprintf(stderr, "winmac_metal: choose a new trace path outside the WinMac source tree\n");
+            atomic_store(&cap_state, 3);
+            return;
+        }
         NSError *e = nil;
         if ([m startCaptureWithDescriptor:d error:&e]) {
             cap_from = seq;
             atomic_store(&cap_state, 2);
-            fprintf(stderr, "winmac_metal: WINMAC_METAL_CAPTURE: the lamps alternate; frames %llu and %llu are captured to %s\n",
+            fprintf(stderr, "winmac_metal: WINMAC_METAL_CAPTURE: frames %llu and %llu are captured to %s\n",
                     (unsigned long long)seq + 1, (unsigned long long)seq + 2, d.outputURL.path.UTF8String);
         } else {
             fprintf(stderr, "winmac_metal: WINMAC_METAL_CAPTURE: the capture did not start: %s\n", e.localizedDescription.UTF8String ?: "?");
@@ -2295,6 +2320,20 @@ static void cap_present(u64 seq)
         atomic_store(&cap_state, 3);
         fprintf(stderr, "winmac_metal: WINMAC_METAL_CAPTURE: the capture ended after frame %llu\n", (unsigned long long)seq);
     }
+}
+
+static void trace_after_present(u64 frame, BOOL levels)
+{
+    u64 trace = requested_trace();
+    if (!trace) {
+        if (levels) cap_present(lv_next - 1);
+        return;
+    }
+    if (frame == trace - 1) {
+        int waiting = 0;
+        atomic_compare_exchange_strong(&cap_state, &waiting, 1);
+    }
+    if (atomic_load(&cap_state) != 3) cap_present(frame);
 }
 
 static void frame_levels(id<MTLCommandBuffer> commands, id<MTLTexture> plane)
@@ -2811,7 +2850,7 @@ static NTSTATUS present(void *p)
         if (fg_paced_real) [commands presentDrawable:drawable afterMinimumDuration:fg_pace_dt];
         else [commands presentDrawable:drawable];
         commit_timed(commands);
-        if (lv_frame) cap_present(lv_next - 1);
+        trace_after_present(a->frame, lv_frame);
         pthread_mutex_unlock(&submit_lock);
         a->width = target.width;
         a->height = target.height;
