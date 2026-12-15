@@ -236,7 +236,9 @@ If memory is tight or textures turn to coloured noise:
 | `WINMAC_METAL_RETINA` | `1` | Draws at the display's own pixels. `0` if you get a black window |
 | `WINMAC_METAL_PRESENT_FILTER` | `nearest` | `linear` or `metalfx` scaling to the window |
 | `WINMAC_METAL_ASPECT_16_9` | `1` | **Graphics → Aspect ratio** applies on the next launch. **Fit 16:9** keeps the picture centered in windowed and fullscreen modes with black bars where needed. **Stretch to fill** (`0`) uses the entire window, which can distort the picture. |
-| `WINMAC_METAL_FPS_OVERLAY` | on | `0` hides the counter; `WINMAC_METAL_HUD_SCALE=1..6` sizes it |
+| `WINMAC_METAL_FPS_OVERLAY` | on | `0` starts with the counter hidden. In play the key left of 1 (`` ` `` / `§`) shows or hides it, and fn+F7 cycles every row, smaller, the frame rate alone, smaller again, off. The text is set in the system font over a soft black gradient from its corner. `WINMAC_METAL_HUD_SCALE=1..6` sizes it (2 is the default) |
+| `WINMAC_FPS_HUD_CORNER` | `tl` | The counter's corner: `tl`, `tr`, `bl` or `br` |
+| `WINMAC_FPS_HUD_KEYS` | on | `0` leaves `` ` `` / `§` and fn+F7 to the title |
 | `WINMAC_METAL_NO_APP_NAP` | `1` | Keeps macOS App Nap away from the game's process only |
 | `WINMAC_METAL_CPU_TIMES` | unset | Set to `1` for five-second bridge reports. GPU intervals include MetalFX and presentation. “Before commit” is the part of idle time before the CPU submitted the next buffer. Pacing and loading can contribute. Scratch savings count cumulative requests, not resident memory. Unset to disable. |
 | `WINMAC_METAL_BUFFER_CACHE` | `1` | Keeps buffer view entries per recording thread while nothing moves; `0` off |

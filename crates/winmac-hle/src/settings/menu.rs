@@ -102,6 +102,8 @@ const KEY_LINES: &[(&str, &str)] = &[
     ("Map: left drag", "move the map; a click picks"),
     ("Map: right click", "set the waypoint"),
     ("Map: scroll", "zoom in and out"),
+    ("` or §", "show or hide the frame-rate counter"),
+    ("fn+F7", "the counter: smaller, frame rate alone, off"),
     ("F10", "this menu"),
 ];
 const XBOX_KEYS: &[(&str, &str)] = &[
@@ -119,6 +121,8 @@ const XBOX_KEYS: &[(&str, &str)] = &[
     ("V / Esc or P", "View / Menu"),
     ("F8 / Option+Esc", "release mouse"),
     ("F10", "this menu"),
+    ("` or §", "show or hide the frame-rate counter"),
+    ("fn+F7", "the counter: smaller, frame rate alone, off"),
 ];
 
 fn key_lines() -> &'static [(&'static str, &'static str)] {

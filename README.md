@@ -121,6 +121,7 @@ Everything below has a working default; change it only if your Mac or your taste
 | **Frame generation** | F10 > Frame generation (MetalFX, macOS 26 or newer), or `WINMAC_METALFX_FG=0` | on |
 | **Mouse look** | Click the window to capture the mouse; **F6** or **Option+Esc** releases it. F10 > Mouse look speed | on |
 | **Frame-rate counter** | F10 > Frame-rate counter, or `WINMAC_METAL_FPS_OVERLAY=0` | on |
+| **Counter keys** | In play, the key left of 1 (`` ` `` / `§`) shows or hides the counter and fn+F7 cycles its detail (every row, smaller, the frame rate alone). `WINMAC_FPS_HUD_CORNER` picks its corner | on |
 | **16 GB Macs** | `WINMAC_SET=16gb` before the launcher | Macs with 32 GB or less get a Metal budget of 45 % of memory automatically |
 
 Examples:

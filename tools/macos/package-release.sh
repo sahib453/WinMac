@@ -33,6 +33,8 @@ ditto -x -k "$zip" unpacked
     test ! -e bench-logs
     test ! -e .git
     tools/macos/tests/picture-viewport.sh
+    tools/macos/tests/fps-hud-corner.sh
+    tools/macos/tests/menu-panel.sh
     tools/macos/tests/ambient-defaults.sh
     swiftc -module-cache-path "$work/build/launcher-cache" tools/macos/launcher/Launch.swift \
         tools/macos/tests/Launcher.swift -o "$work/test-launcher"

@@ -93,6 +93,7 @@ After LARP's "Classic PC" profile, for the title's **Default** controller scheme
 | Arrows or T / U / O / Y | D-pad (up / down / left / right), including while driving |
 | Backspace | B in play, including phone and menu prompts |
 | `[` / `]` | Mouse look slower / faster (the F10 Controls page's speed; aim speed, zoom and more are there too) |
+| `` ` `` / `§` (left of 1), fn+F7 | Show or hide the frame-rate counter; cycle its detail (every row, smaller, the frame rate alone) |
 
 With no weapon out, the left button also presses X to fight (F10's "Left click fights").
 

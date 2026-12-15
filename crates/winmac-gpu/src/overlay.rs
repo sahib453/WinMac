@@ -408,6 +408,50 @@ fn raster(panel: &Panel, look: Look) -> Picture {
     }
 }
 
+/// `panel` as rows of text, for a backend that sets the text itself in
+/// the system's font (the Metal bridge's menu, entry 18 op 3, in
+/// tools/macos/metal-bridge.sh, which says how it is read). Each span keeps
+/// its column and its tone's colour; a heading's is set heavier. The title
+/// row's spans after the first are its tabs: a bracketed one, the page
+/// shown, loses its brackets and is drawn on a chip. `None` if the panel
+/// has a row of another kind (bars, a head row or a meter) or more than
+/// such a description holds.
+pub(crate) fn describe(panel: &Panel) -> Option<Vec<u8>> {
+    let rows = u16::try_from(panel.rows.len()).ok().filter(|&n| n <= 64)?;
+    let mut out = vec![b'P', 1];
+    out.extend_from_slice(&panel.columns.to_le_bytes());
+    out.extend_from_slice(&rows.to_le_bytes());
+    for row in &panel.rows {
+        let band = match row.band {
+            Band::Plain => 0u8,
+            Band::Title => 1,
+            Band::Selected => 2,
+            Band::Rule => 3,
+            Band::Bars(_) | Band::Head | Band::Meter { .. } => return None,
+        };
+        let spans = u8::try_from(row.spans.len()).ok().filter(|&n| n <= 16)?;
+        out.extend_from_slice(&[band, spans]);
+        for (n, span) in row.spans.iter().enumerate() {
+            let mut text = span.text.as_str();
+            let mut flags = u8::from(span.tone == Tone::Heading);
+            if row.band == Band::Title && n > 0 {
+                text = text.trim();
+                if let Some(inner) = text.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
+                    text = inner;
+                    flags |= 2;
+                }
+            }
+            let len = u16::try_from(text.len()).ok()?;
+            out.extend_from_slice(&span.column.to_le_bytes());
+            out.extend_from_slice(&tone(span.tone));
+            out.push(flags);
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(text.as_bytes());
+        }
+    }
+    Some(out)
+}
+
 /// How a back buffer's texel is laid out.
 #[allow(dead_code)] // the Metal bridge takes BGRA8; the others are the D3D12 back buffers' formats
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -486,21 +530,12 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
     }
 }
 
-/// The panel to draw at `place`: its number, its picture and the look it
-/// was drawn with (`look_of` gives it, or none if the panel does not fit),
-/// unless it is the one numbered `drawn`. Drawn outside the place's lock,
-/// which [`show`] takes.
-fn picture(place: Place, drawn: u64, look_of: impl FnOnce(&Panel) -> Option<Look>) -> Option<(u64, Picture, Look)> {
-    let (number, panel) = {
-        let panel = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
-        let (number, panel) = panel.as_ref()?;
-        if *number == drawn {
-            return None;
-        }
-        (*number, panel.clone())
-    };
-    let look = look_of(&panel)?;
-    Some((number, raster(&panel, look), look))
+/// Place `place`'s panel and its number, unless it is the one numbered
+/// `drawn`; a copy, taken under the place's lock, which [`show`] takes.
+fn fresh(place: Place, drawn: u64) -> Option<(u64, Panel)> {
+    let panel = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
+    let (number, panel) = panel.as_ref()?;
+    (*number != drawn).then(|| (*number, panel.clone()))
 }
 
 /// mac: the drawn panels for the native Metal backend, whose bridge draws
@@ -513,7 +548,7 @@ pub(crate) mod mac {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, scale, size};
+    use super::{Look, PLACES, Panel, Place, SLOTS, Texel, describe, encode, fresh, raster, scale, size};
 
     /// A place's panel as the bridge has it: the drawable it was drawn
     /// for, the number of the panel, and whether the bridge shows one.
@@ -527,6 +562,10 @@ pub(crate) mod mac {
     /// Whether the bridge shows a panel at any place: with none shown here
     /// either, a present reads two flags and nothing else is done.
     static SENT: AtomicBool = AtomicBool::new(false);
+    /// Whether the bridge sets the menu's text itself ([`describe`]); off
+    /// once it refused a description ([`text_refused`]), and the menu is
+    /// drawn here from then on.
+    static TEXT: AtomicBool = AtomicBool::new(true);
 
     /// Between the corner's panel and the drawable's edges, before scaling.
     const CORNER_INSET: u32 = 16;
@@ -544,9 +583,24 @@ pub(crate) mod mac {
     pub(crate) struct Change {
         pub(crate) place: u64,
         /// The picture to show there (width, height, rows of BGRA8 with no
-        /// space between them) and how far in from the edges; `None`:
-        /// nothing shows there any more.
+        /// space between them) and how far in from the edges; `None` with
+        /// no `text` either: nothing shows there any more.
         pub(crate) picture: Option<(u32, u32, Vec<u8>, u32)>,
+        /// The menu's panel described ([`describe`]), for the bridge to set
+        /// in place of a picture, for the drawable [`changes`] was given.
+        pub(crate) text: Option<Vec<u8>>,
+    }
+
+    /// The bridge could not set a described panel: the menu is drawn here
+    /// from now on, the next [`changes`] on.
+    pub(crate) fn text_refused() {
+        if TEXT.swap(false, Ordering::AcqRel) {
+            for drawn in &DRAWN {
+                if let Some(d) = drawn.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                    d.number = 0;
+                }
+            }
+        }
     }
 
     /// Whether a present has anything to ask [`changes`] for.
@@ -575,7 +629,7 @@ pub(crate) mod mac {
                 if d.sent {
                     d.sent = false;
                     d.number = 0;
-                    out.push(Change { place: place as u64, picture: None });
+                    out.push(Change { place: place as u64, picture: None, text: None });
                 }
                 continue;
             }
@@ -590,19 +644,81 @@ pub(crate) mod mac {
                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(look)
                 }
             };
-            if let Some((number, picture, look)) = picture(place, d.number, look_of) {
-                let pitch = picture.width as usize * Texel::Bgra8.bytes();
-                let mut pixels = vec![0u8; pitch * picture.height as usize];
-                // SAFETY: the buffer is `pitch` bytes a row for the picture's rows.
-                unsafe { encode(&picture, Texel::Bgra8, pixels.as_mut_ptr(), pitch) };
-                let inset = if place == Place::Middle { 0 } else { look.px(CORNER_INSET) };
-                d.number = number;
-                d.sent = true;
-                out.push(Change { place: place as u64, picture: Some((picture.width, picture.height, pixels, inset)) });
+            if let Some((number, panel)) = fresh(place, d.number) {
+                let text = (place == Place::Middle && TEXT.load(Ordering::Acquire)).then(|| describe(&panel)).flatten();
+                if let Some(text) = text {
+                    d.number = number;
+                    d.sent = true;
+                    out.push(Change { place: place as u64, picture: None, text: Some(text) });
+                } else if let Some(look) = look_of(&panel) {
+                    let picture = raster(&panel, look);
+                    let pitch = picture.width as usize * Texel::Bgra8.bytes();
+                    let mut pixels = vec![0u8; pitch * picture.height as usize];
+                    // SAFETY: the buffer is `pitch` bytes a row for the picture's rows.
+                    unsafe { encode(&picture, Texel::Bgra8, pixels.as_mut_ptr(), pitch) };
+                    let inset = if place == Place::Middle { 0 } else { look.px(CORNER_INSET) };
+                    d.number = number;
+                    d.sent = true;
+                    out.push(Change {
+                        place: place as u64,
+                        picture: Some((picture.width, picture.height, pixels, inset)),
+                        text: None,
+                    });
+                }
             }
             any |= d.sent;
         }
         SENT.store(any, Ordering::Release);
         out
+    }
+}
+
+#[cfg(test)]
+mod describe_tests {
+    use super::*;
+
+    fn span(column: u16, text: &str, tone: Tone) -> Span {
+        Span { column, text: text.into(), tone }
+    }
+
+    #[test]
+    fn the_menu_is_described_row_by_row() {
+        let panel = Panel {
+            columns: 76,
+            rows: vec![
+                Row {
+                    band: Band::Title,
+                    spans: vec![span(1, "Settings", Tone::Heading), span(50, "[Picture]", Tone::Value), span(60, " Keys ", Tone::Dim)],
+                },
+                Row { band: Band::Rule, spans: Vec::new() },
+                Row { band: Band::Selected, spans: vec![span(2, "Filter", Tone::Heading)] },
+            ],
+        };
+        let d = describe(&panel).expect("plain rows");
+        let put = |want: &mut Vec<u8>, column: u16, tone_of: Tone, flags: u8, text: &str| {
+            want.extend_from_slice(&column.to_le_bytes());
+            want.extend_from_slice(&tone(tone_of));
+            want.push(flags);
+            want.extend_from_slice(&(text.len() as u16).to_le_bytes());
+            want.extend_from_slice(text.as_bytes());
+        };
+        let mut want = vec![b'P', 1, 76, 0, 3, 0];
+        // The title: the heading set heavier; the page shown loses its brackets for a chip, the other tab its spaces.
+        want.extend_from_slice(&[1, 3]);
+        put(&mut want, 1, Tone::Heading, 1, "Settings");
+        put(&mut want, 50, Tone::Value, 2, "Picture");
+        put(&mut want, 60, Tone::Dim, 0, "Keys");
+        // A rule, then the cursor's row.
+        want.extend_from_slice(&[3, 0, 2, 1]);
+        put(&mut want, 2, Tone::Heading, 1, "Filter");
+        assert_eq!(d, want);
+    }
+
+    #[test]
+    fn a_panel_with_bars_or_too_many_rows_is_not_described() {
+        let bars = Panel { columns: 10, rows: vec![Row { band: Band::Bars(vec![(10, Tone::Text)]), spans: Vec::new() }] };
+        assert_eq!(describe(&bars), None);
+        let long = Panel { columns: 10, rows: vec![Row { band: Band::Plain, spans: Vec::new() }; 65] };
+        assert_eq!(describe(&long), None);
     }
 }

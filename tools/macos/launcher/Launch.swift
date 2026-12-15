@@ -55,6 +55,8 @@ let display = [
            "Prepare shaders before play when needed. Metal builds pipelines during gameplay."),
     Option("METAL_FPS_OVERLAY", "Frame rate and pipeline progress"),
     Option("METAL_HUD_SCALE", "Counter size", "1|2|3|4|5|6"),
+    Option("FPS_HUD_CORNER", "Counter corner", "tl:Top left|tr:Top right|bl:Bottom left|br:Bottom right",
+           "In play, ` (or §) shows or hides the counter and fn+F7 changes how much it shows."),
     Option("SETTINGS_MENU", "In-game settings (F10)")
 ]
 func percentages(_ low: Int) -> String {

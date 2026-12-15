@@ -677,6 +677,26 @@ impl Metal {
             crate::live::answered(slot, args.value, args.ok != 0);
         }
         for change in crate::overlay::mac::changes(size.0 as u32, size.1 as u32) {
+            if let Some(text) = &change.text {
+                // The menu, set by the bridge for this drawable (op 3).
+                let mut args = PanelArgs {
+                    op: 3,
+                    slot: change.place,
+                    width: size.0,
+                    height: size.1,
+                    pitch: text.len() as u64,
+                    pixels: text.as_ptr() as u64,
+                    place: change.place,
+                    ..Default::default()
+                };
+                // SAFETY: the entry's struct; the description lives until
+                // the call returns, and the bridge reads it only then.
+                unsafe { self.bridge.call(Call::Panel, &mut args) };
+                if args.ok == 0 {
+                    crate::overlay::mac::text_refused();
+                }
+                continue;
+            }
             let mut args = match &change.picture {
                 Some((width, height, pixels, inset)) => PanelArgs {
                     op: 0,
