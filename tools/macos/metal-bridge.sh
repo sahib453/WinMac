@@ -2954,6 +2954,7 @@ static NTSTATUS resident(void *p)
 
 // 5: releases a handle (any object this library handed out); a buffer or
 // texture also leaves the residency set.
+static _Atomic u64 heap_releases;
 static void prune_empty_tex_heaps(void);
 static void keep_heaps(NSUInteger out[3]);
 struct release_args { u64 handle; };
@@ -2986,7 +2987,6 @@ static NTSTATUS release_handle(void *p)
         }
         object = nil;
         if (from_heap) {
-            static _Atomic u64 heap_releases = 0;
             static _Atomic u64 last_prune_ns = 0;
             u64 now = now_ns(), last = atomic_load(&last_prune_ns);
             if ((atomic_fetch_add(&heap_releases, 1) & 255) == 255 || now - last > 1000000000ull) {
@@ -7837,11 +7837,36 @@ static void prune_empty_tex_heaps(void)
     os_unfair_lock_unlock(&buf_heap_lock);
 }
 
+typedef struct {
+    MTLSizeAndAlign layout;
+    u64 releases;
+    NSUInteger count, index;
+} HeapSearch;
+
+static int heap_search_enabled(void)
+{
+    static dispatch_once_t once;
+    static int enabled;
+    dispatch_once(&once, ^{
+        const char *value = getenv("WINMAC_METAL_TEX_HEAP_SEARCH");
+        enabled = value && !strcmp(value, "1");
+    });
+    return enabled;
+}
+
+static NSUInteger heap_search_start(HeapSearch hint, MTLSizeAndAlign layout, NSUInteger count, u64 releases)
+{
+    if (hint.releases != releases || hint.count != count || hint.index >= count ||
+        hint.layout.size != layout.size || hint.layout.align != layout.align) return 0;
+    return hint.index;
+}
+
 static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
 {
     MTLSizeAndAlign sa = [device heapTextureSizeAndAlignWithDescriptor:d];
     if (sa.size == 0 || sa.size > TEX_HEAP_MAX_ALLOC) return nil;
     int is_rt = (d.usage & MTLTextureUsageRenderTarget) != 0;
+    int search = !is_rt && heap_search_enabled();
     os_unfair_lock_lock(&tex_heap_lock);
     if (!tex_heaps) tex_heaps = [NSMutableArray new];
     if (!rt_heaps) rt_heaps = [NSMutableArray new];
@@ -7849,14 +7874,16 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
     NSUInteger heap_bytes = is_rt ? RT_HEAP_BYTES : tex_heap_bytes();
     id<MTLTexture> t = nil;
     NSUInteger count = pool.count;
-    // First-fit from oldest heap so long-lived textures pack into early heaps
-    // and newer heaps empty out cleanly after loading bursts.
-    for (NSUInteger k = 0; k < count; k++) {
-        id<MTLHeap> h = pool[k];
+    static HeapSearch hint;
+    u64 releases = search ? atomic_load_explicit(&heap_releases, memory_order_relaxed) : 0;
+    NSUInteger index = search ? heap_search_start(hint, sa, count, releases) : 0;
+    for (NSUInteger probes = 0; probes < count; probes++) {
+        id<MTLHeap> h = pool[index];
         if ([h maxAvailableSizeWithAlignment:sa.align] >= sa.size) {
             t = [h newTextureWithDescriptor:d];
             if (t) break;
         }
+        if (++index == count) index = 0;
     }
     if (!t) {
         { NSUInteger kp[3]; keep_heaps(kp); prune_heap_pool_locked(pool, is_rt ? kp[1] : kp[0]); }
@@ -7869,10 +7896,12 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
         id<MTLHeap> h = [device newHeapWithDescriptor:hd];
         if (h) {
             make_resident(h);
+            index = pool.count;
             [pool addObject:h];
             t = [h newTextureWithDescriptor:d];
         }
     }
+    if (search) hint = (HeapSearch){sa, releases, pool.count, t ? index : 0};
     os_unfair_lock_unlock(&tex_heap_lock);
     return t;
 }

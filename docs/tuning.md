@@ -228,8 +228,37 @@ If memory is tight or textures turn to coloured noise:
 |---|---|
 | `WINMAC_METAL_TEX_MIP_DROP=0..3` | Leaves out the finest levels of large textures (saves memory, less sharp). Default 0 |
 | `WINMAC_METAL_BUDGET_GB=<n>` | Above this the device gives empty heaps back at once |
+| `WINMAC_METAL_TEX_HEAP_SEARCH=1` | Experimental, off by default. Start a streaming texture allocation at the last successful heap when size, alignment, pool count and the heap release counter still match. |
 | `WINMAC_METAL_GOVERNOR=1` | Frees unused textures when the device nears its working set |
 | `WINMAC_TRIM_DEFER=1` | Experimental, off by default. With mip handles on the card, defer the submission-time cache check if the store is busy. After three consecutive deferrals the next check waits for the lock. Releasing a texture still enforces the cache limit. |
+
+### Streaming texture heap search
+
+The default search starts with the oldest heap. The optional hint can skip
+repeated checks of full heaps during bursts of similar allocations. It stores
+an index under the texture heap lock. The search wraps around to check all
+remaining heaps before growing the pool. A release of a heap-backed resource
+or a change in pool count resets the starting position on the next search.
+Render targets still use the oldest heap first. The bridge queries Metal for
+size and alignment on every allocation in both modes.
+
+After rebuilding the bridge, run the validation and timing tests separately.
+
+```sh
+MTL_DEBUG_LAYER=1 bash tools/macos/tests/heap-search.sh 3
+bash tools/macos/tests/heap-search.sh 300
+```
+
+The script runs eight x86_64 processes in order 0, 1, 1, 0, 1, 0, 0, 1.
+Each holds 16 large textures and runs six warmups followed by the requested
+number of batches (1–1000, default 10). A batch allocates 768 private
+128×128 textures, uploads and checks their first rows, and releases them
+after completion. Each stdout row gives the flag, batch index, elapsed
+allocation time, allocating thread CPU time, elapsed batch time (all in ns)
+and pool capacity in bytes after release. CPU time includes clock sampling
+overhead and has microsecond resolution. Each process then checks partial
+release and refill as well as concurrent mixed-size allocations. These
+synthetic workloads do not measure game frame rate.
 
 ---
 
