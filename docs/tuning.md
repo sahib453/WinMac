@@ -338,3 +338,155 @@ A value the option does not take is reported in the log and ignored. Keys from o
 | A pad is not seen | [macos.md](macos.md), game controllers |
 
 More switches, and the problems they solve: [macos.md](macos.md).
+
+## Metal frame pacing diagnostics
+
+Set `WINMAC_PACE_32=1` before launch with a rebuilt Metal bridge. Save
+stderr and the application's timestamped log together for one session.
+Unset the variable and restart to disable the extra logging. Per-frame
+logging and callbacks add overhead, so use this mode for diagnosis.
+
+```sh
+python3 tools/macos/frame-pace.py session.log > report.json
+python3 tools/macos/frame-pace.py session.log --span 100:300 --span 300:500
+```
+
+Use actual `metal frame summary` frame numbers as endpoints. The first
+endpoint is excluded and the second included. Without `--span`, the tool
+uses the first and last summaries. At least two are required. Older logs
+without `pace32` ticks still provide summary statistics. Times use UTC.
+
+`interval_ms` measures consecutive bridge ticks. `display_ms` uses sorted
+positive presentation timestamps, including generated frames. Missing
+callbacks or zero timestamps alone do not prove dropped frames. `longest`
+lists up to ten tick intervals with available hitch information. Sample
+percentiles use the zero-based index `floor((n-1)*p)`.
+
+`fg_us` and `real_us` measure drawable acquisition. `cb_us`, `rc_us` and
+`free_us` accumulate CPU time for command buffer commits, residency commits
+and handle releases. Concurrent operations can overlap and counters may
+straddle a tick boundary. `pending` and `peak` track outstanding timed
+command buffers. Shader translation overlap is elapsed wall time, not a
+measurement of time blocked on compilation.
+
+### Submission queue and texture sweeps
+
+Set `WINMAC_QUEUE_TRACE=1` before launch to add `metal queue timing` and
+`texture sweep` records to the native Metal log. This works independently
+of `WINMAC_PACE_32`. Unset the variable and restart to disable. Logging
+every nonempty batch can change timings and generate large logs.
+
+Run `python3 tools/macos/frame-pace.py session.log` and inspect each span's
+`submission` and `texture_sweep` sections. Times below are in microseconds.
+
+- `enqueue_us` measures the first batch's wait to acquire the queue lock.
+  `queue_us` runs from that acquisition to the worker's merge decision,
+  after any wait for an upload's following batch.
+- `held_us` covers the interval from that decision through lock release.
+  `merged_held_us` selects submissions combining multiple jobs, including
+  upload prefixes. `prepare_us` includes this interval and payload assembly.
+- `bridge_us` measures the CPU call to submit the words. GPU completion
+  may occur later. `wide` counts payloads above 56,000 words.
+- `sweep_us` measures the texture cleanup pass. `candidates` counts the
+  eviction candidates collected. `empty` counts passes with none.
+
+The worker records the current frame at selection time. It may differ
+from the displayed frame. Timestamps must be monotonic within a batch.
+Out-of-order batches count toward `invalid` and are excluded from timing
+distributions. Older `flow936` records are accepted, including their
+detached-merge flag. The new records describe the standard locked merge.
+Do not add overlapping intervals or independently computed percentiles.
+
+### Metal command buffer timing
+
+Set `WINMAC_PACE_32=1`, `WINMAC_METAL_HITCH_MS=1` and
+`WINMAC_METAL_COMMIT_LOG=1` for a diagnostic launch. Save stderr and the
+timestamped frame summaries together. Detailed logging adds overhead.
+Unset these variables afterwards.
+
+`python3 tools/macos/frame-pace.py session.log` adds `command_buffers`
+when the log contains command buffer records and both span endpoints
+have pacing ticks. The submission timestamp selects the span, excluding
+the first tick and including the last. Times are in microseconds. The
+bridge logs timestamps in 0.01 ms steps, so short stages can round to zero.
+
+- `to_gpu_us` runs from the bridge's pre-commit timestamp to GPU start.
+- `gpu_us` covers GPU execution. `callback_us` runs from GPU end to the
+  completion handler. `total_us` spans all three stages.
+- `kernel_us` reports the separate Metal kernel timestamp interval when
+  available. It may overlap the other stages.
+- `invalid` counts records with missing or reversed GPU times. The tool
+  excludes them from the distributions and ignores truncated lines.
+
+To check a local bridge without launching a game, run from the repository root:
+
+```sh
+sh tools/macos/metal-bridge.sh target/metal tools/macos/gnullvm-cc.sh
+bash tools/macos/tests/bridge-latency.sh
+```
+
+The x86_64 harness verifies synthetic compute results with one and three
+submissions allowed in flight. `cpu_submit_us` times the entire bridge
+call and overlaps the submission timeline. These limits describe queue
+depth, and the test does not measure display latency.
+
+### Sustained command buffer timing
+
+Set `WINMAC_METAL_TIMING_WINDOWS=1` before launch to log one summary per
+256 completions of command buffers submitted through `commit_timed`.
+This works independently of `WINMAC_PACE_32`. Leave `WINMAC_METAL_COMMIT_LOG`
+unset to avoid per-submission logs. Unset the new switch and restart to
+disable collection. The final partial window is omitted.
+
+Run `python3 tools/macos/frame-pace.py session.log`. A log containing only
+`sustain40 window` lines is sufficient. `sustain40_entire_log` always covers
+the whole file, even when `--span` selects a frame range for other metrics.
+Frame spans require at least two frame summaries.
+
+Each window reports the peak number of outstanding submissions observed
+at commit, P99 time to GPU start, GPU duration and callback delay, plus
+median, P99 and maximum time from pre-commit to callback. Durations are in
+microseconds. `first_ns` and `last_ns` bound the callback timestamps.
+`invalid` counts missing or out-of-order timing samples. Windows with no
+valid samples are excluded from timing distributions.
+
+`worst` selects the window with the highest total P99. `per_window`
+summarizes window statistics, so its percentiles cannot be read as pooled
+percentiles of individual submissions. Queue depth here counts command
+buffers, not frames on screen. Collection adds callback and sorting work.
+
+After building the bridge as above, run
+`bash tools/macos/tests/bridge-latency.sh --windows` to check one, two
+and three submissions in flight, partial windows and disabled collection.
+
+### Slow residency flushes
+
+Set `WINMAC_METAL_RESIDENCY_TRACE=1` before starting the rebuilt bridge.
+This records a `residency41 slow` line on stderr when a residency flush
+takes at least 1 ms. Unset the variable and restart to disable it.
+The switch works independently of command buffer and frame pacing logs.
+
+Run `python3 tools/macos/frame-pace.py session.log`. A log with just slow
+flushes is sufficient. The `residency41_slow_entire_log` section groups
+events by phase across the whole file, even when using `--span`.
+
+| Phase | Call site |
+|---|---|
+| 0 | Presentation and pre-MetalFX flushes |
+| 2 | Submission |
+| 3 | Background residency worker |
+
+`lock_us` measures the wait for the residency lock. `drain_us` covers
+collecting and applying pending changes. `commit_us` covers the set commit
+and its timing setup. `request_us` covers the subsequent residency request
+when required. `adds` and `removes` count queued allocations only.
+The separate immediate residency entry is excluded.
+
+Each phase reports the slow event count, the event with the largest
+`total_us` and distributions for the recorded events. Stage times are
+truncated to whole microseconds, so their sum can be up to 3 µs below
+the total. The percentiles describe only slow flushes. They cannot tell
+how often a flush is slow or whether it delayed a displayed frame.
+
+Run `sh tools/macos/tests/residency-trace.sh` for the threshold and
+accounting checks with a real Metal residency set and a controlled clock.
