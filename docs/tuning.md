@@ -228,8 +228,33 @@ If memory is tight or textures turn to coloured noise:
 |---|---|
 | `WINMAC_METAL_TEX_MIP_DROP=0..3` | Leaves out the finest levels of large textures (saves memory, less sharp). Default 0 |
 | `WINMAC_METAL_BUDGET_GB=<n>` | Above this the device gives empty heaps back at once |
+| `WINMAC_METAL_REUSE_TEX_HEAPS=1` | Experimental, off by default. Count empty standard-size streaming texture heaps separately from occupied heaps. Requires `WINMAC_METAL_COMPLETION_EARLY=0` with `WINMAC_METAL_COMPLETION_SPIN` unset. |
 | `WINMAC_METAL_GOVERNOR=1` | Frees unused textures when the device nears its working set |
 | `WINMAC_TRIM_DEFER=1` | Experimental, off by default. With mip handles on the card, defer the submission-time cache check if the store is busy. After three consecutive deferrals the next check waits for the lock. Releasing a texture still enforces the cache limit. |
+
+### Streaming texture heap reuse
+
+Normally pruning stops at a total pool count, so occupied heaps can displace
+all spare heaps. With reuse enabled the first value of `WINMAC_METAL_KEEP_HEAPS`
+limits the number of empty standard-size heaps retained for future allocations.
+The defaults allow two 16 MiB spares (32 MiB total). Larger empty heaps are
+discarded. The budget and governor can still reduce the limit to zero.
+Render-target and buffer pools keep their existing policy. Each texture is
+still created individually.
+
+After rebuilding the bridge, run `bash tools/macos/tests/heap-stream.sh 100`
+for timing or `MTL_DEBUG_LAYER=1 bash tools/macos/tests/heap-stream.sh 2`
+for validation. Both paths wait for the completion word before release.
+The test alternates separate processes in order 0, 1, 1, 0, 1, 0, 0, 1.
+Each holds four large textures, warms up for two rounds, then runs the
+requested rounds (default 10) of 256, 512 and 768 temporary textures.
+It checks the first row of each texture, forces reclamation, checks the
+long-lived textures again and verifies the pool empties after release.
+
+Each stdout row gives the reuse flag, batch index, texture count, allocation,
+transfer and release times in ns, extra pool bytes after release and bytes
+pruned during that batch. Summed pruning measures repeated reclamation.
+It does not measure physical memory savings or frame rate.
 
 ---
 

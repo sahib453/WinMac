@@ -7772,12 +7772,30 @@ static const NSUInteger TEX_HEAP_MAX_ALLOC = 64ull << 20;
 
 // Bytes of empty heaps given back since the start (the governor's line, entry 20).
 static _Atomic u64 pruned_bytes;
-static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger keep)
+static int reuse_texture_heaps(void)
 {
-    if (!pool || pool.count <= keep) return;
+    static dispatch_once_t once;
+    static int enabled;
+    dispatch_once(&once, ^{
+        const char *value = getenv("WINMAC_METAL_REUSE_TEX_HEAPS");
+        const char *early = getenv("WINMAC_METAL_COMPLETION_EARLY");
+        enabled = value && !strcmp(value, "1") && early && !strcmp(early, "0") && !getenv("WINMAC_METAL_COMPLETION_SPIN");
+    });
+    return enabled;
+}
+
+static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger keep, int streamed)
+{
+    if (!pool.count) return;
+    NSUInteger spare = streamed && keep && reuse_texture_heaps() ? keep : 0;
+    if (spare) keep = 0;
     for (NSInteger k = (NSInteger)pool.count - 1; k >= 0 && pool.count > keep; k--) {
         id<MTLHeap> eh = pool[(NSUInteger)k];
         if (eh.usedSize == 0) {
+            if (spare && eh.size == tex_heap_bytes()) {
+                spare--;
+                continue;
+            }
             atomic_fetch_add(&pruned_bytes, (u64)eh.size);
             unresident(eh);
             [pool removeObjectAtIndex:(NSUInteger)k];
@@ -7829,11 +7847,11 @@ static void prune_empty_tex_heaps(void)
     NSUInteger keep[3];
     keep_heaps(keep);
     os_unfair_lock_lock(&tex_heap_lock);
-    prune_heap_pool_locked(tex_heaps, keep[0]);
-    prune_heap_pool_locked(rt_heaps, keep[1]);
+    prune_heap_pool_locked(tex_heaps, keep[0], 1);
+    prune_heap_pool_locked(rt_heaps, keep[1], 0);
     os_unfair_lock_unlock(&tex_heap_lock);
     os_unfair_lock_lock(&buf_heap_lock);
-    prune_heap_pool_locked(buf_heaps, keep[2]);
+    prune_heap_pool_locked(buf_heaps, keep[2], 0);
     os_unfair_lock_unlock(&buf_heap_lock);
 }
 
@@ -7859,7 +7877,7 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
         }
     }
     if (!t) {
-        { NSUInteger kp[3]; keep_heaps(kp); prune_heap_pool_locked(pool, is_rt ? kp[1] : kp[0]); }
+        { NSUInteger kp[3]; keep_heaps(kp); prune_heap_pool_locked(pool, is_rt ? kp[1] : kp[0], !is_rt); }
         MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
         hd.type = MTLHeapTypeAutomatic;
         hd.storageMode = MTLStorageModePrivate;
@@ -8156,7 +8174,7 @@ static NTSTATUS make_buffer(void *p)
                     }
                 }
                 if (!b) {
-                    { NSUInteger kp[3]; keep_heaps(kp); prune_heap_pool_locked(buf_heaps, kp[2]); }
+                    { NSUInteger kp[3]; keep_heaps(kp); prune_heap_pool_locked(buf_heaps, kp[2], 0); }
                     MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
                     hd.type = MTLHeapTypeAutomatic;
                     hd.storageMode = MTLStorageModeShared;
