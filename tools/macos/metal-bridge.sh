@@ -2955,6 +2955,7 @@ static NTSTATUS resident(void *p)
 // 5: releases a handle (any object this library handed out); a buffer or
 // texture also leaves the residency set.
 static void prune_empty_tex_heaps(void);
+#include "shadow-mask.h"
 static void keep_heaps(NSUInteger out[3]);
 struct release_args { u64 handle; };
 #include "shadow-blur.h"
@@ -2962,6 +2963,7 @@ static void conc_drop(u64 handle);
 static NTSTATUS release_handle(void *p)
 {
     struct release_args *a = p;
+    maskRelease(a->handle);
     conc_drop(a->handle);
     shadowRelease(a->handle);
     @autoreleasepool {
@@ -3572,13 +3574,24 @@ static NTSTATUS make_pipeline(void *p)
         }
         a->handle = hand_out(pipeline);
         const char *conc_list = getenv("WINMAC_METAL_CONCURRENT_PIPES");
+        BOOL hair = a->len == 281460 && a->threads_x == 8;
+        BOOL checker = a->len == 195984 && a->threads_x == 4;
+        BOOL masks = NO;
+        if (@available(macOS 26.0, *)) {
+            if ((hair || checker) && a->threads_y == 8 && a->threads_z == 1) {
+                const char *option = getenv("WINMAC_MASK_27");
+                masks = option && !strcmp(option, "1");
+            }
+        }
         const char *shadow = a->len == 3860 && a->threads_x == 8 && a->threads_y == 8 &&
                              a->threads_z == 1 ? getenv("WINMAC_SHADOW_26") : NULL;
         BOOL blur = shadow && !strcmp(shadow, "1");
-        if (blur || conc_list || getenv("WINMAC_METAL_GPU_TIMES")) {
+        if (blur || masks || conc_list || getenv("WINMAC_METAL_GPU_TIMES")) {
             u64 h = 1469598103934665603ull;
             for (u64 i = 0; i < a->len; i++) h = (h ^ ((const unsigned char *)(uintptr_t)a->dxil)[i]) * 1099511628211ull;
             if (blur) shadowPrepare(device, a->handle, h);
+            if (masks && h == (hair ? 0x62263841688637baull : 0x79cff452a9d03aefull))
+                maskPrepare(device, a->handle, h);
             if (getenv("WINMAC_METAL_GPU_TIMES"))
                 fprintf(stderr, "winmac_metal: compute pipeline %#llx dxil %llu bytes fnv %016llx\n", a->handle, a->len, h);
             char hex[17];
@@ -6266,6 +6279,8 @@ static NTSTATUS submit(void *p)
                                   tlab_cap, &tlab_used, &cur_ctlab, reuse_args ? &compute_args : NULL);
                 compute_dirty = 1;
                 compute_wrote_since_enc = 1;
+                if (o[5] == 104 && o[6] == 58 &&
+                    maskDispatch(commands, compute, OBJ(o[0]), OBJ(o[1]), o)) break;
                 if (o[0] && o[1] && o[8] == 8 && o[9] == 8 && o[5] == 32 && o[6] == 32) {
                     BOOL vertical = o[0] == atomic_load(&shadowHandles[1]);
                     if ((vertical || o[0] == atomic_load(&shadowHandles[0])) &&
