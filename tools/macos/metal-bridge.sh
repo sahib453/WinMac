@@ -2954,6 +2954,7 @@ static NTSTATUS resident(void *p)
 
 // 5: releases a handle (any object this library handed out); a buffer or
 // texture also leaves the residency set.
+static _Atomic u64 heap_releases;
 static void prune_empty_tex_heaps(void);
 static void keep_heaps(NSUInteger out[3]);
 struct release_args { u64 handle; };
@@ -2986,7 +2987,6 @@ static NTSTATUS release_handle(void *p)
         }
         object = nil;
         if (from_heap) {
-            static _Atomic u64 heap_releases = 0;
             static _Atomic u64 last_prune_ns = 0;
             u64 now = now_ns(), last = atomic_load(&last_prune_ns);
             if ((atomic_fetch_add(&heap_releases, 1) & 255) == 255 || now - last > 1000000000ull) {
@@ -5703,14 +5703,52 @@ static inline void bind_compute_args(id<MTLComputeCommandEncoder> encoder, const
     }
 }
 
+static int transfer_trace_enabled(void)
+{
+    static dispatch_once_t once;
+    static int enabled;
+    dispatch_once(&once, ^{
+        const char *value = getenv("WINMAC_METAL_TRANSFER_TRACE");
+        enabled = value && !strcmp(value, "1");
+    });
+    return enabled;
+}
+
+typedef struct {
+    u64 start, locked, encoding, encoded, resident, commit;
+    u64 uploads, downloads, copies, other;
+} TransferTiming;
+
+static void transfer_cpu(TransferTiming timing, u64 serial, u64 end)
+{
+    fprintf(stderr, "winmac_metal: transfer cpu serial=%llu uploads=%llu downloads=%llu copies=%llu other=%llu"
+            " lock_ns=%llu setup_ns=%llu encode_ns=%llu residency_ns=%llu finish_ns=%llu commit_ns=%llu total_ns=%llu\n",
+            serial, timing.uploads, timing.downloads, timing.copies, timing.other,
+            timing.locked - timing.start, timing.encoding - timing.locked, timing.encoded - timing.encoding,
+            timing.resident - timing.encoded, timing.commit - timing.resident, end - timing.commit, end - timing.start);
+}
+
+static void transfer_gpu(u64 serial, u64 submitted, id<MTLCommandBuffer> done)
+{
+    u64 callback = now_ns();
+    u64 begin = (u64)(done.GPUStartTime * 1e9), end = (u64)(done.GPUEndTime * 1e9);
+    int valid = done.status == MTLCommandBufferStatusCompleted && submitted <= begin && begin <= end && end <= callback;
+    fprintf(stderr, "winmac_metal: transfer gpu serial=%llu valid=%d submitted_ns=%llu begin_ns=%llu end_ns=%llu callback_ns=%llu\n",
+            serial, valid, submitted, begin, end, callback);
+}
+
 static NTSTATUS submit(void *p)
 {
     struct submit_args *a = p;
     @autoreleasepool {
         const u64 *w = (const u64 *)(uintptr_t)a->stream;
+        int trace_transfer = transfer_trace_enabled();
+        TransferTiming timing = {0};
+        if (trace_transfer) timing.start = now_ns();
         // Encoded and committed under the submit lock, in one piece: fence
         // waits are ordered as encoded (see `present`).
         pthread_mutex_lock(&submit_lock);
+        if (trace_transfer) timing.locked = now_ns();
         id<MTLCommandBuffer> commands = nil;
         // WINMAC_METAL_ERROR_ENCODERS: the encoders' states kept for an error, and what is noted for a labelled one.
         NSMutableDictionary<NSString *, NSMutableString *> *enc_notes = nil;
@@ -5908,6 +5946,12 @@ static NTSTATUS submit(void *p)
         for (u64 i = 0; i < a->words;) {
             u64 h = w[i], k = h & 0xffff, l = (h >> 16) & 0xffff;
             if (!l || l > a->words - i) break;
+            if (trace_transfer) {
+                if (k == K_UPLOAD) timing.uploads++;
+                else if (k == K_DOWNLOAD) timing.downloads++;
+                else if (k == K_COPY_TEXTURE) timing.copies++;
+                else timing.other++;
+            }
             if (k == K_DISPATCH && l == 12) {
                 tlab_bytes += (w[i + 5] + 15) & ~15ull;
             } else if (k == K_ARGS && l == 6) {
@@ -6026,6 +6070,8 @@ static NTSTATUS submit(void *p)
         const u64 *cur_begin = NULL, *prev_begin = NULL;
         const u64 *depth_gather = NULL;
         int adj = 0, adj_bar = 0;
+        trace_transfer = timing.uploads || timing.downloads || timing.copies;
+        if (trace_transfer) timing.encoding = now_ns();
         while (at < a->words) {
             u64 header = w[at];
             u64 kind = header & 0xffff, len = (header >> 16) & 0xffff;
@@ -7650,6 +7696,7 @@ static NTSTATUS submit(void *p)
             pthread_mutex_unlock(&submit_lock);
             return 0;
         }
+        if (trace_transfer) timing.encoded = now_ns();
         os_unfair_lock_lock(&residency_lock);
         drain_pending_residency();
         if (residency_dirty) {
@@ -7662,6 +7709,7 @@ static NTSTATUS submit(void *p)
             commit_took(began, "submit");
         }
         os_unfair_lock_unlock(&residency_lock);
+        if (trace_transfer) timing.resident = now_ns();
         u64 serial = ++last_serial;
         if (scratch_slot >= 0) scratch_serial[scratch_slot] = serial;
         if (tlab_slot >= 0) tlab_serial[tlab_slot] = serial;
@@ -7679,7 +7727,9 @@ static NTSTATUS submit(void *p)
         static int cb_log = -1;
         if (cb_log < 0) cb_log = commit_lines_on() && getenv("WINMAC_METAL_COMMIT_LOG") != NULL;
         double cb_log_at = cb_log ? tl_now() : 0;
+        u64 transfer_start = trace_transfer ? now_ns() : 0;
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            if (transfer_start) transfer_gpu(serial, transfer_start, done);
             atomic_fetch_sub(&cb_inflight, 1); atomic_store(&cb_last_done_ns, now_ns());
             // WINMAC_METAL_COMMIT_LOG=1: each submission's times (handed over, kernel start and end, GPU start and end,
             // this handler), in ms of the clock the commits' lines end with.
@@ -7715,8 +7765,11 @@ static NTSTATUS submit(void *p)
             while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}
         }];
         atomic_fetch_add(&cb_inflight, 1); atomic_store(&cb_last_commit_ns, now_ns());
+        if (trace_transfer) timing.commit = now_ns();
         commit_timed(commands);
+        u64 transfer_end = trace_transfer ? now_ns() : 0;
         pthread_mutex_unlock(&submit_lock);
+        if (trace_transfer) transfer_cpu(timing, serial, transfer_end);
         a->serial = serial;
         a->ok = 1;
     }
@@ -7837,29 +7890,107 @@ static void prune_empty_tex_heaps(void)
     os_unfair_lock_unlock(&buf_heap_lock);
 }
 
-static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
+typedef struct {
+    MTLSizeAndAlign layout;
+    u64 releases;
+    NSUInteger count, index;
+} HeapSearch;
+
+static int heap_search_enabled(void)
 {
-    MTLSizeAndAlign sa = [device heapTextureSizeAndAlignWithDescriptor:d];
+    static dispatch_once_t once;
+    static int enabled;
+    dispatch_once(&once, ^{
+        const char *value = getenv("WINMAC_METAL_TEX_HEAP_SEARCH");
+        enabled = value && !strcmp(value, "1");
+    });
+    return enabled;
+}
+
+static NSUInteger heap_search_start(HeapSearch hint, MTLSizeAndAlign layout, NSUInteger count, u64 releases)
+{
+    if (hint.releases != releases || hint.count != count || hint.index >= count ||
+        hint.layout.size != layout.size || hint.layout.align != layout.align) return 0;
+    return hint.index;
+}
+
+static int heap_trace_enabled(void)
+{
+    static dispatch_once_t once;
+    static int enabled;
+    dispatch_once(&once, ^{
+        const char *value = getenv("WINMAC_METAL_TEX_HEAP_TRACE");
+        enabled = value && !strcmp(value, "1");
+    });
+    return enabled;
+}
+
+typedef struct heap_timing {
+    u64 probes, layout, lock, search, texture, prune, heap, resident, total;
+} HeapTiming;
+
+static void heap_trace_line(const char *kind, u64 sequence, HeapTiming sample)
+{
+    fprintf(stderr, "winmac_metal: tex_heap %s thread=%u call=%llu probes=%llu layout_ns=%llu lock_ns=%llu"
+            " search_ns=%llu texture_ns=%llu prune_ns=%llu heap_ns=%llu resident_ns=%llu total_ns=%llu\n",
+            kind, pthread_mach_thread_np(pthread_self()), sequence, sample.probes, sample.layout,
+            sample.lock, sample.search, sample.texture, sample.prune, sample.heap, sample.resident, sample.total);
+}
+
+static void heap_trace_record(HeapTiming sample)
+{
+    static _Thread_local HeapTiming window;
+    static _Thread_local u64 sequence;
+    sample.search = sample.total - sample.layout - sample.lock - sample.texture - sample.prune - sample.heap - sample.resident;
+    window.probes += sample.probes;
+    window.layout += sample.layout;
+    window.lock += sample.lock;
+    window.search += sample.search;
+    window.texture += sample.texture;
+    window.prune += sample.prune;
+    window.heap += sample.heap;
+    window.resident += sample.resident;
+    window.total += sample.total;
+    if (++sequence % 4096 == 0) {
+        heap_trace_line("window", sequence, window);
+        window = (HeapTiming){0};
+    }
+    if (sample.total >= 1000000) heap_trace_line("slow", sequence, sample);
+}
+
+static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d, MTLSizeAndAlign sa, u64 start, u64 layout_end)
+{
     if (sa.size == 0 || sa.size > TEX_HEAP_MAX_ALLOC) return nil;
     int is_rt = (d.usage & MTLTextureUsageRenderTarget) != 0;
+    int search = !is_rt && heap_search_enabled();
+    HeapTiming timing = {0};
+    u64 asked = start ? now_ns() : 0;
     os_unfair_lock_lock(&tex_heap_lock);
+    if (start) timing.lock = now_ns() - asked;
     if (!tex_heaps) tex_heaps = [NSMutableArray new];
     if (!rt_heaps) rt_heaps = [NSMutableArray new];
     NSMutableArray<id<MTLHeap>> *pool = is_rt ? rt_heaps : tex_heaps;
     NSUInteger heap_bytes = is_rt ? RT_HEAP_BYTES : tex_heap_bytes();
     id<MTLTexture> t = nil;
     NSUInteger count = pool.count;
-    // First-fit from oldest heap so long-lived textures pack into early heaps
-    // and newer heaps empty out cleanly after loading bursts.
-    for (NSUInteger k = 0; k < count; k++) {
-        id<MTLHeap> h = pool[k];
+    static HeapSearch hint;
+    u64 releases = search ? atomic_load_explicit(&heap_releases, memory_order_relaxed) : 0;
+    NSUInteger index = search ? heap_search_start(hint, sa, count, releases) : 0;
+    while (timing.probes < count) {
+        timing.probes++;
+        id<MTLHeap> h = pool[index];
         if ([h maxAvailableSizeWithAlignment:sa.align] >= sa.size) {
+            u64 began = start ? now_ns() : 0;
             t = [h newTextureWithDescriptor:d];
+            if (start) timing.texture += now_ns() - began;
             if (t) break;
         }
+        if (++index == count) index = 0;
     }
     if (!t) {
+        u64 began = start ? now_ns() : 0;
         { NSUInteger kp[3]; keep_heaps(kp); prune_heap_pool_locked(pool, is_rt ? kp[1] : kp[0]); }
+        u64 pruned = start ? now_ns() : 0;
         MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
         hd.type = MTLHeapTypeAutomatic;
         hd.storageMode = MTLStorageModePrivate;
@@ -7867,13 +7998,26 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
         hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
         hd.size = sa.size > heap_bytes ? sa.size : heap_bytes;
         id<MTLHeap> h = [device newHeapWithDescriptor:hd];
+        u64 created = start ? now_ns() : 0;
+        timing.prune = pruned - began;
+        timing.heap = created - pruned;
         if (h) {
             make_resident(h);
+            index = pool.count;
             [pool addObject:h];
+            u64 added = start ? now_ns() : 0;
+            timing.resident = added - created;
             t = [h newTextureWithDescriptor:d];
+            if (start) timing.texture += now_ns() - added;
         }
     }
+    if (search) hint = (HeapSearch){sa, releases, pool.count, t ? index : 0};
     os_unfair_lock_unlock(&tex_heap_lock);
+    if (start) {
+        timing.total = now_ns() - start;
+        timing.layout = layout_end - start;
+        heap_trace_record(timing);
+    }
     return t;
 }
 
@@ -7978,6 +8122,25 @@ static NTSTATUS placed(void *p)
 // MTLStorageMode values; `resource_id` is its gpuResourceID for heap entries.
 struct texture_args { u64 type, format, width, height, depth, layers, levels, samples, usage, storage, ok, handle, resource_id; };
 
+static MTLSizeAndAlign heap_texture_layout(MTLTextureDescriptor *descriptor, const struct texture_args *args)
+{
+    static dispatch_once_t once;
+    static int enabled;
+    dispatch_once(&once, ^{
+        const char *value = getenv("WINMAC_METAL_TEX_LAYOUT_CACHE");
+        enabled = value && !strcmp(value, "1");
+    });
+    if (!enabled || (args->usage & MTLTextureUsageRenderTarget))
+        return [device heapTextureSizeAndAlignWithDescriptor:descriptor];
+    enum { key_bytes = __builtin_offsetof(struct texture_args, ok) };
+    static _Thread_local unsigned char key[key_bytes];
+    static _Thread_local MTLSizeAndAlign layout;
+    if (layout.size && layout.align && !memcmp(key, args, key_bytes)) return layout;
+    layout = [device heapTextureSizeAndAlignWithDescriptor:descriptor];
+    memcpy(key, args, key_bytes);
+    return layout;
+}
+
 static NTSTATUS make_texture(void *p)
 {
     struct texture_args *a = p;
@@ -7998,7 +8161,9 @@ static NTSTATUS make_texture(void *p)
         id<MTLTexture> t = nil;
         int pooled = 0;
         if (a->storage == MTLStorageModePrivate) {
-            t = alloc_private_texture(d);
+            u64 start = heap_trace_enabled() && !(a->usage & MTLTextureUsageRenderTarget) ? now_ns() : 0;
+            MTLSizeAndAlign layout = heap_texture_layout(d, a);
+            t = alloc_private_texture(d, layout, start, start ? now_ns() : 0);
             pooled = (t != nil);
         }
         if (!t) t = [device newTextureWithDescriptor:d];
