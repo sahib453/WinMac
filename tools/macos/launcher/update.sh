@@ -63,7 +63,8 @@ if [[ -d target/metal ]]; then
         [[ ! -L target/metal/$arch ]] || fail "Update the linked Metal bridge manually."
         mkdir -p "$backup/target/metal/$arch" "target/metal/$arch"
     done
-    paths+=(target/metal/x86_64-unix/winmac_metal.so target/metal/x86_64-windows/winmac_metal.dll)
+    paths+=(target/metal/x86_64-unix/winmac_metal.so target/metal/x86_64-unix/winmac_metal.toolchain
+            target/metal/x86_64-windows/winmac_metal.dll)
 fi
 # The optional FSR 4 bridge, where it is installed: built again from the new sources against the same runtime
 # folder. If it cannot be built the update goes on, and the launcher offers to install FSR 4 again.
