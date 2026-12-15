@@ -29,6 +29,8 @@ use packets::Packet;
 #[derive(Default)]
 struct Owed {
     serial: u64,
+    requested_at: u64,
+    queued_at: u64,
     writes: Vec<(u64, Written, usize)>,
     signals: Vec<(usize, u64)>,
     /// IDs in [`PENDING`] cleared once `pay` has written `writes` and `signals`.
@@ -322,9 +324,21 @@ fn read(address: u64, bytes: u8) -> Option<u64> {
     crate::host::read_into(address as *const u8, &mut b[..usize::from(bytes)]).then(|| u64::from_le_bytes(b))
 }
 
+pub(super) fn trace_clock() -> u64 {
+    static START: OnceLock<Option<std::time::Instant>> = OnceLock::new();
+    START
+        .get_or_init(|| crate::switch::on("WINMAC_QUEUE_TRACE").then(std::time::Instant::now))
+        .map_or(0, |start| start.elapsed().as_micros() as u64 + 1)
+}
+
 fn enqueue_submit(mut job: SubmitJob) {
     workers();
+    let requested = trace_clock();
     let mut q = SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
+    if requested != 0 && let SubmitJob::Batch { owed, .. } = &mut job {
+        owed.requested_at = requested;
+        owed.queued_at = trace_clock();
+    }
     match &mut job {
         SubmitJob::Batch { seq, .. } | SubmitJob::Uploads { seq, .. } => {
             *seq = ENQUEUED_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
@@ -732,6 +746,7 @@ fn workers() {
             let Some(m) = super::metal() else { return };
             let mut scratch = Vec::new();
             loop {
+                let (picked, frame, combined);
                 let job = {
                     let mut q = SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
                     while q.is_empty() {
@@ -743,6 +758,9 @@ fn workers() {
                     if matches!(first, SubmitJob::Uploads { .. }) && q.is_empty() && crate::descriptor::metal::late_entries() {
                         q = SUBMIT_CV.wait_timeout(q, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner()).0;
                     }
+                    picked = trace_clock();
+                    frame = if picked != 0 { crate::frame::current() } else { 0 };
+                    let followers = q.len();
                     let limit = merge_window(&q, wider);
                     // Coalesce an Uploads job with an immediately-following non-empty Batch,
                     // and coalesce back-to-back queued non-empty Batches within the window so
@@ -784,8 +802,10 @@ fn workers() {
                             owed.staging.extend(next_owed.staging);
                         }
                     }
+                    combined = 1 + (followers - q.len());
                     job
                 };
+                let released = trace_clock();
                 match job {
                     SubmitJob::Batch { seq, words, keep_bytes, owed } => {
                         if words.is_empty() {
@@ -809,7 +829,24 @@ fn workers() {
                             }
                             continue;
                         }
-                        let res = m.submit_words(words.payload(&mut scratch));
+                        let payload = words.payload(&mut scratch);
+                        let entered = trace_clock();
+                        let res = m.submit_words(payload);
+                        if entered != 0 {
+                            let returned = trace_clock();
+                            tracing::info!(
+                                frame,
+                                combined,
+                                words = words.len(),
+                                requested = owed.requested_at,
+                                queued = owed.queued_at,
+                                picked,
+                                released,
+                                entered,
+                                returned,
+                                "metal queue timing"
+                            );
+                        }
                         if scratch.capacity() > 128 * 1024 {
                             scratch = Vec::new();
                         }

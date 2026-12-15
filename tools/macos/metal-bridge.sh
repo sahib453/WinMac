@@ -440,36 +440,7 @@ static int ct_on(void)
     return on;
 }
 
-// Include MetalFX, pre-upscale work, explicit drains and presentation in the
-// same queue timeline as the last buffer of each submission. Only the part
-// before the next commit is a candidate for earlier CPU submission.
-static void commit_timed(id<MTLCommandBuffer> cb)
-{
-    if (ct_on()) {
-        double commit = tl_now();
-        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-            if (done.status != MTLCommandBufferStatusCompleted) return;
-            double start = done.GPUStartTime, end = done.GPUEndTime;
-            if (!(start > 0 && end > start)) return;
-            os_unfair_lock_lock(&gap_lock);
-            double prev = gap_last_end;
-            if (end > prev) gap_last_end = end;
-            os_unfair_lock_unlock(&gap_lock);
-            double gap = start - prev;
-            if (end > prev) atomic_fetch_add(&gap_busy_ns, (u64)((end - fmax(start, prev)) * 1e9));
-            atomic_fetch_add(&gap_cbs, 1);
-            if (prev > 0 && gap > 0 && gap < 1.0) {
-                atomic_fetch_add(&gap_idle_ns, (u64)(gap * 1e9));
-                if (commit > prev) atomic_fetch_add(&gap_late_ns, (u64)((fmin(commit, start) - prev) * 1e9));
-                if (gap > 0.001) {
-                    atomic_fetch_add(&gap_big_ns, (u64)(gap * 1e9));
-                    atomic_fetch_add(&gap_big_n, 1);
-                }
-            }
-        }];
-    }
-    [cb commit];
-}
+#include "frame-pace.h"
 // WINMAC_METAL_ASYNC_RESIDENCY=1: new allocations are committed to the residency set by a background thread about 2 ms after
 // they were added (several adds share one commit), so submit usually finds the set committed. A commit costs per added
 // allocation (about 0.35 ms for wrapped memory in the 160-185 s scene change of the boat run) and ran on the submit
@@ -583,8 +554,19 @@ static void commit_took(u64 began, const char *where)
                 drained_adds, drained_bytes / 1048576.0, drained_removes, (unsigned long)residency.allocationCount);
     drained_adds = drained_removes = 0; drained_bytes = 0;
 }
+static int residency_trace_enabled(void)
+{
+    static dispatch_once_t once;
+    static int enabled;
+    dispatch_once(&once, ^{
+        const char *value = getenv("WINMAC_METAL_RESIDENCY_TRACE");
+        enabled = value && !strcmp(value, "1");
+    });
+    return enabled;
+}
+
 // Called with residency_lock held: applies the pending changes to the set.
-static void drain_pending_residency(void)
+static void drain_pending_residency(NSUInteger *changes)
 {
     if (!res_queue_on()) return;
     NSMutableSet *adds; NSMutableArray *removes;
@@ -592,6 +574,10 @@ static void drain_pending_residency(void)
     adds = pend_add; removes = pend_remove;
     pend_add = nil; pend_remove = nil;
     os_unfair_lock_unlock(&pend_lock);
+    if (changes) {
+        changes[0] = adds.count;
+        changes[1] = removes.count;
+    }
     for (id<MTLAllocation> a in removes) [residency removeAllocation:a];
     for (id<MTLAllocation> a in adds) [residency addAllocation:a];
     if (adds.count || removes.count) residency_dirty = 1;
@@ -600,6 +586,43 @@ static void drain_pending_residency(void)
         for (id<MTLAllocation> a in adds) drained_bytes += a.allocatedSize;
     }
 }
+
+static void flush_residency(unsigned phase)
+{
+    int trace = residency_trace_enabled();
+    NSUInteger changes[2] = {0};
+    u64 asked = trace ? now_ns() : 0;
+    os_unfair_lock_lock(&residency_lock);
+    u64 acquired = trace ? now_ns() : 0;
+    drain_pending_residency(trace ? changes : NULL);
+    u64 drained = trace ? now_ns() : 0, committed = drained, kept = drained;
+    if (residency_dirty) {
+        u64 start = phase && ct_on() ? now_ns() : 0;
+        u64 began = phase ? commit_begin() : 0;
+        pace_residency(residency);
+        if (trace) committed = now_ns();
+        if (keep_ms() || detach_on()) {
+            keep_resident();
+            if (trace) kept = now_ns();
+        } else {
+            kept = committed;
+        }
+        residency_dirty = 0;
+        if (start) {
+            atomic_fetch_add(&rs_ns[phase], now_ns()-start);
+            atomic_fetch_add(&rs_n[phase],1);
+        }
+        if (phase) commit_took(began, phase == 3 ? "background" : "submit");
+    }
+    os_unfair_lock_unlock(&residency_lock);
+    if (trace && kept-asked >= 1000000) {
+        fprintf(stderr,"residency41 slow ns=%llu phase=%u adds=%lu removes=%lu lock_us=%llu drain_us=%llu commit_us=%llu request_us=%llu total_us=%llu\n",
+                asked, phase, (unsigned long)changes[0], (unsigned long)changes[1],
+                (acquired-asked)/1000, (drained-acquired)/1000, (committed-drained)/1000,
+                (kept-committed)/1000, (kept-asked)/1000);
+    }
+}
+
 // Takes `allocation` out of the residency set (or out of the pending adds).
 static void unresident(id<MTLAllocation> allocation)
 {
@@ -630,18 +653,7 @@ static void *res_worker(void *arg)
         usleep(2000);
         atomic_store(&res_pending, 0);
         @autoreleasepool {
-            os_unfair_lock_lock(&residency_lock);
-            drain_pending_residency();
-            if (residency_dirty) {
-                u64 rc0 = ct_on() ? now_ns() : 0;
-                u64 began = commit_begin();
-                [residency commit];
-                if (keep_ms() || detach_on()) keep_resident();
-                residency_dirty = 0;
-                if (rc0) { atomic_fetch_add(&rs_ns[3], now_ns() - rc0); atomic_fetch_add(&rs_n[3], 1); }
-                commit_took(began, "background");
-            }
-            os_unfair_lock_unlock(&residency_lock);
+            flush_residency(3);
         }
     }
     return NULL;
@@ -2434,10 +2446,14 @@ static NTSTATUS present(void *p)
         int want_fg = (mfx_fg_enabled && mfx_fg_ok && a->texture
                        && atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
                        && atomic_load_explicit(&fg_prev_ready, memory_order_acquire));
+        u64 before_fg = pace_on() ? now_ns() : 0;
         id<CAMetalDrawable> drawable_interp = want_fg ? [layer nextDrawable] : nil;
+        u64 before_real = before_fg && want_fg ? now_ns() : before_fg;
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         a->waited_ns = now_ns() - asked;
+        u64 real_ns = asked + a->waited_ns - before_real;
         if (!drawable) {
+            if (before_fg) pace_frame(a->frame, a->pipes_left, before_real-before_fg, real_ns, 0);
             drawable_interp = nil;
             a->cpu_ns = now_ns() - start;
             return 0;
@@ -2521,10 +2537,7 @@ static NTSTATUS present(void *p)
                                 &fg_interp_out, &fg_out_w, &fg_out_h, &fg_out_fmt, &fg_out_usage,
                                 out_w, out_h, src.pixelFormat, out_u, fg_retain);
                             if (cur_c && out_c) {
-                                os_unfair_lock_lock(&residency_lock);
-                                drain_pending_residency();
-                                if (residency_dirty) { [residency commit]; if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; }
-                                os_unfair_lock_unlock(&residency_lock);
+                                flush_residency(0);
 
                                 u64 now_fg = now_ns();
                                 double elapsed_s = (fg_prev_time_ns > 0 && now_fg > fg_prev_time_ns)
@@ -2672,6 +2685,7 @@ static NTSTATUS present(void *p)
                                         atomic_fetch_add(gpu_word, cb_ns);
                                     }
                                 }];
+                                if (before_fg) pace_display(drawable_interp, a->frame, 1);
                                 [cb_interp presentDrawable:drawable_interp];
                                 commit_timed(cb_interp);
                                 fg_note_shown();
@@ -2721,10 +2735,7 @@ static NTSTATUS present(void *p)
         id<MTLCommandBuffer> commands = [queue commandBuffer];
         // The first frame of a history: the presented picture is kept as the frame before the next.
         if (__builtin_expect(fg_seeded_this_frame && fg_seed_dst != nil && present_src != nil, 0)) {
-            os_unfair_lock_lock(&residency_lock);
-            drain_pending_residency();
-            if (residency_dirty) { [residency commit]; if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; }
-            os_unfair_lock_unlock(&residency_lock);
+            flush_residency(0);
             id<MTLBlitCommandEncoder> sblit = [commands blitCommandEncoder];
             [sblit waitForFence:fence];
             [sblit copyFromTexture:present_src sourceSlice:0 sourceLevel:0
@@ -2808,6 +2819,7 @@ static NTSTATUS present(void *p)
             }
         }];
         // With a frame made in between, the real one follows it by half a frame's time.
+        if (before_fg) pace_display(drawable, a->frame, 0);
         if (fg_paced_real) [commands presentDrawable:drawable afterMinimumDuration:fg_pace_dt];
         else [commands presentDrawable:drawable];
         commit_timed(commands);
@@ -2817,6 +2829,7 @@ static NTSTATUS present(void *p)
         a->height = target.height;
         a->cpu_ns = now_ns() - start;
         a->ok = 1;
+        if (before_fg) pace_frame(a->frame, a->pipes_left, before_real-before_fg, real_ns, 1);
     }
     return 0;
 }
@@ -2938,10 +2951,10 @@ static NTSTATUS resident(void *p)
         if (!a->handle) return 0;
         make_resident((id<MTLAllocation>)OBJ(a->handle));
         os_unfair_lock_lock(&residency_lock);
-        drain_pending_residency();
+        drain_pending_residency(NULL);
         if (residency_dirty) {
             u64 began = commit_begin();
-            [residency commit];
+            pace_residency(residency);
             residency_dirty = 0;
             commit_took(began, "resident");
         }
@@ -5879,10 +5892,7 @@ static NTSTATUS submit(void *p)
         NSMutableArray *cb_retain = nil;
 #define FLUSH_PRE_MFX() do { \
             END_COMPUTE END_BLIT END_RENDER \
-            os_unfair_lock_lock(&residency_lock); \
-            drain_pending_residency(); \
-            if (residency_dirty) { [residency commit]; if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; } \
-            os_unfair_lock_unlock(&residency_lock); \
+            flush_residency(0); \
             id<MTLCommandBuffer> _pre_cb = commands; \
             /* The completion block captures the old dictionary. Never mutate it after commit. */ \
             NSDictionary *pre_notes = enc_notes; \
@@ -7650,18 +7660,7 @@ static NTSTATUS submit(void *p)
             pthread_mutex_unlock(&submit_lock);
             return 0;
         }
-        os_unfair_lock_lock(&residency_lock);
-        drain_pending_residency();
-        if (residency_dirty) {
-            u64 rc0 = ct_on() ? now_ns() : 0;
-            u64 began = commit_begin();
-            [residency commit];
-            if (keep_ms() || detach_on()) keep_resident();
-            residency_dirty = 0;
-            if (rc0) { atomic_fetch_add(&rs_ns[2], now_ns() - rc0); atomic_fetch_add(&rs_n[2], 1); }
-            commit_took(began, "submit");
-        }
-        os_unfair_lock_unlock(&residency_lock);
+        flush_residency(2);
         u64 serial = ++last_serial;
         if (scratch_slot >= 0) scratch_serial[scratch_slot] = serial;
         if (tlab_slot >= 0) tlab_serial[tlab_slot] = serial;
@@ -8245,8 +8244,8 @@ static int call_log_on(void)
     if (on < 0) on = commit_lines_on() && getenv("WINMAC_METAL_COMMIT_LOG") != NULL;
     return on;
 }
-#define CT(i, fn) static NTSTATUS fn##_ct(void *p) { int lg = call_log_on(); if (!ct_on() && !lg) return fn(p); u64 t = now_ns(); NTSTATUS r = fn(p); \
-    u64 d = now_ns() - t; if (ct_on()) ct_note(i, d); \
+#define CT(i, fn) static NTSTATUS fn##_ct(void *p) { int lg = call_log_on(); if (!ct_on() && !lg && !(i == 5 && pace_on())) return fn(p); u64 t = now_ns(); NTSTATUS r = fn(p); \
+    u64 d = now_ns() - t; if (ct_on()) ct_note(i, d); if (i == 5 && pace_on()) pace_note(&pace_release, d); \
     if (lg && i != 8 && d >= 5000000ull) fprintf(stderr, "winmac_metal: call %d %.2f %.2f %u\n", i, d / 1e6, tl_now() * 1e3, pthread_mach_thread_np(pthread_self())); \
     return r; }
 CT(0, init) CT(1, nop) CT(2, make_layer) CT(3, present) CT(4, wrap) CT(5, release_handle) CT(6, make_pipeline) CT(7, submit) CT(8, wait_serial)
