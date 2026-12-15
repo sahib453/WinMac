@@ -19,7 +19,11 @@ static BOOL mm25Enabled(void)
     static dispatch_once_t once;
     static BOOL enabled;
     dispatch_once(&once,^{
+#ifdef WINMAC_METAL_BRIDGE
+        const char *value=getenv("WINMAC_MATMUL_25");
+#else
         const char *value=getenv("WINMAC_REPLAY_MIXED");
+#endif
         enabled=value && !strcmp(value,"1");
         if (enabled) mm25Views=[NSMapTable strongToWeakObjectsMapTable];
     });

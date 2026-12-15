@@ -1,5 +1,20 @@
 # Offline Metal replay
 
+## Optional runtime comparison
+
+On macOS 26 or later, rebuild the Metal bridge and set `WINMAC_MATMUL_25=1`
+before launch to try the mixed kernel used by `compare-mixed`. Unset it
+and restart to restore the default DXIL path. The replay CLI selects its
+own mode independently.
+
+Only the matching 16×16 shader and 1×1 or 1×2 dispatch grids are eligible.
+Other grids use the original pipeline. The bridge checks buffer views and
+the GPU rechecks the arguments before choosing native work or an indirect
+DXIL dispatch. Check `matmul25:` diagnostics for actual use. A successful
+pipeline build alone does not establish a hit or a frame rate improvement.
+
+## Replay tool
+
 Use `tools/macos/frame-replay.sh` to generate a synthetic input, replay a
 small set of Metal passes and compare the final output with the reference
 stored in the file. The tool runs on macOS with the command line developer

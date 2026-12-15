@@ -5,7 +5,7 @@ bridge="$root/tools/macos/metal-bridge.sh"
 source_dir="$root/tools/metal/frame-replay"
 binary="$root/target/frame-replay"
 rebuild=0
-for input in "$bridge" "$0" "$source_dir/../bridge/shadow-blur.h" "$source_dir/../bridge/shadow-mask.h" "$source_dir"/*.h "$source_dir/main.m" "$source_dir"/*.metal; do
+for input in "$bridge" "$0" "$root/tools/macos/matmul-source.sh" "$source_dir/../bridge/shadow-blur.h" "$source_dir/../bridge/shadow-mask.h" "$source_dir"/*.h "$source_dir/main.m" "$source_dir"/*.metal; do
     if [ ! -x "$binary" ] || [ "$input" -nt "$binary" ]; then
         rebuild=1
         break
@@ -27,10 +27,8 @@ if [ "$rebuild" = 1 ]; then
         embed_shader "$source_dir/lighting.metal"
         printf ';\nstatic NSString *const layoutSource = @""\n'
         embed_shader "$source_dir/matmul-layout.metal"
-        printf ';\nstatic NSString *const mm25Source = @""\n'
-        sed '/^kernel void layout_reference/,$d' "$source_dir/matmul-layout.metal" | embed_shader
-        embed_shader "$source_dir/matmul-guard.metal"
         printf ';\n'
+        sh "$root/tools/macos/matmul-source.sh"
     } > "$work/bridge-source.h"
     /usr/bin/clang -O2 -fobjc-arc -Wall -framework AppKit -framework Metal -I"$work" "$source_dir/main.m" -o "$work/tool"
     mv "$work/tool" "$binary"

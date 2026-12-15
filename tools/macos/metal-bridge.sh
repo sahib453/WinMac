@@ -20,6 +20,9 @@ cc="$2"
 mkdir -p "$out/x86_64-unix" "$out/x86_64-windows"
 so="$out/x86_64-unix/winmac_metal.so"
 dll="$out/x86_64-windows/winmac_metal.dll"
+matrix=$(mktemp -d "${TMPDIR:-/tmp}/winmac-matrix.XXXXXX")
+trap 'rm -f "$matrix/matrix.h"; rmdir "$matrix"' EXIT
+sh "$(dirname "$0")/matmul-source.sh" > "$matrix/matrix.h"
 
 # The optional native FSR 4 adapter (WINMAC_BUILD_FSR4=1, tools/macos/fsr4) targets macOS 26. The standard build
 # does not require that SDK, a model or the C++ runtime.
@@ -33,7 +36,7 @@ if [ "${WINMAC_BUILD_FSR4:-0}" = 1 ]; then
 fi
 
 /usr/bin/clang -arch x86_64 "$@" -O2 -g -fobjc-arc -fvisibility=hidden \
-    -iquote "$(dirname "$0")/../metal/frame-replay" \
+    -iquote "$matrix" -iquote "$(dirname "$0")/../metal/frame-replay" \
     -iquote "$(dirname "$0")/../metal/bridge" \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/winmac_metal.so -o "$so" \
     -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit <<'OBJC'
@@ -2937,12 +2940,20 @@ static void prune_empty_tex_heaps(void);
 static void keep_heaps(NSUInteger out[3]);
 struct release_args { u64 handle; };
 #include "shadow-blur.h"
+#define WINMAC_METAL_BRIDGE 1
+#include "matrix.h"
+#include "matmul-dispatch.h"
+#include "matmul-native.h"
 static void conc_drop(u64 handle);
 static NTSTATUS release_handle(void *p)
 {
     struct release_args *a = p;
     conc_drop(a->handle);
     shadowRelease(a->handle);
+    if (a->handle && atomic_load(&mm25Handle) == a->handle) {
+        uint64_t expected = a->handle;
+        atomic_compare_exchange_strong(&mm25Handle, &expected, 0);
+    }
     @autoreleasepool {
         id object = (__bridge_transfer id)(void *)(uintptr_t)a->handle;
         // Heap-backed resources stay resident via their owning MTLHeap and are
@@ -3551,13 +3562,19 @@ static NTSTATUS make_pipeline(void *p)
         }
         a->handle = hand_out(pipeline);
         const char *conc_list = getenv("WINMAC_METAL_CONCURRENT_PIPES");
+        BOOL mixed = a->len == 66612 && a->threads_x == 16 && a->threads_y == 16 &&
+                     a->threads_z == 1 && mm25Enabled();
         const char *shadow = a->len == 3860 && a->threads_x == 8 && a->threads_y == 8 &&
                              a->threads_z == 1 ? getenv("WINMAC_SHADOW_26") : NULL;
         BOOL blur = shadow && !strcmp(shadow, "1");
-        if (blur || conc_list || getenv("WINMAC_METAL_GPU_TIMES")) {
+        if (blur || mixed || conc_list || getenv("WINMAC_METAL_GPU_TIMES")) {
             u64 h = 1469598103934665603ull;
             for (u64 i = 0; i < a->len; i++) h = (h ^ ((const unsigned char *)(uintptr_t)a->dxil)[i]) * 1099511628211ull;
             if (blur) shadowPrepare(device, a->handle, h);
+            if (@available(macOS 26.0, *)) {
+                if (mixed && h == 0xe78e489732c0cf68ull)
+                    mm25Prepare(device, mm25Source, a->handle);
+            }
             if (getenv("WINMAC_METAL_GPU_TIMES"))
                 fprintf(stderr, "winmac_metal: compute pipeline %#llx dxil %llu bytes fnv %016llx\n", a->handle, a->len, h);
             char hex[17];
@@ -5688,6 +5705,7 @@ static NTSTATUS submit(void *p)
         // waits are ordered as encoded (see `present`).
         pthread_mutex_lock(&submit_lock);
         id<MTLCommandBuffer> commands = nil;
+        MM25Batch matrixBatch = {};
         // WINMAC_METAL_ERROR_ENCODERS: the encoders' states kept for an error, and what is noted for a labelled one.
         NSMutableDictionary<NSString *, NSMutableString *> *enc_notes = nil;
         NSMutableString *enc_note = nil;
@@ -6230,6 +6248,9 @@ static NTSTATUS submit(void *p)
                                   tlab_cap, &tlab_used, &cur_ctlab, reuse_args ? &compute_args : NULL);
                 compute_dirty = 1;
                 compute_wrote_since_enc = 1;
+                if (o[0] && o[0] == atomic_load(&mm25Handle) && o[1] && mmShape(o) &&
+                    mm25Encode(&matrixBatch, commands, compute, OBJ(o[0]), OBJ(o[1]),
+                               (const void *)(uintptr_t)o[3], MTLSizeMake(o[5], o[6], o[7]))) break;
                 if (o[0] && o[1] && o[8] == 8 && o[9] == 8 && o[5] == 32 && o[6] == 32) {
                     BOOL vertical = o[0] == atomic_load(&shadowHandles[1]);
                     if ((vertical || o[0] == atomic_load(&shadowHandles[0])) &&
@@ -8071,6 +8092,7 @@ static NTSTATUS make_buffer_view(void *p)
                                                                                          usage:MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite];
         id<MTLTexture> t = [b newTextureWithDescriptor:d offset:a->offset bytesPerRow:a->width * a->bytes_per_texel];
         if (!t) return 0;
+        mm25Remember(t);
         a->resource_id = t.gpuResourceID._impl;
         a->handle = hand_out(t);
         a->ok = 1;
