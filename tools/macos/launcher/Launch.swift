@@ -48,6 +48,7 @@ let display = [
     upscaler,
     Option("METALFX_FG", "Frame generation", "1:On|0:Off", "Requires macOS 26 and MetalFX temporal."),
     Option("METALFX_FG_CLEAN", "Motion clean-up"),
+    Option("FULLSCREEN", "Fullscreen", "1:On|0:Off", "Borderless over the whole display WinMac is on. Use this instead of the green window button."),
     Option("METAL_ASPECT_16_9", "Aspect ratio", "0:Stretch to fill", "Fit keeps the picture in proportion with black bars where needed. Stretch fills the window or fullscreen display."),
     Option("METAL_PRESENT_FILTER", "Scaling filter", "nearest:Nearest|linear:Linear|metalfx:MetalFX"),
     Option("METAL_RETINA", "Retina resolution", "1:On|0:Off", "Try Off if the window stays black."),
@@ -183,9 +184,17 @@ struct Settings: Codable {
         return options
     }
 
+    /// The centre of the display the launcher's window is on, as a Wine desktop point "x,y" (the main display's top
+    /// left at 0,0, y down, in points). Set by the app; nil in the launcher test.
+    static var launcherDisplayPoint: () -> String? = { nil }
+
     var environment: [String: String] {
         let keys = Set(active.map(\.id))
         var result = values.filter { keys.contains($0.key) }
+        // Fullscreen covers the display WinMac.app is on, not the main one.
+        if result["WINMAC_FULLSCREEN"] == "1", let point = Self.launcherDisplayPoint() {
+            result["WINMAC_FULLSCREEN_AT"] = point
+        }
         if !profile.isEmpty { result["WINMAC_TITLE_PROFILE"] = profile }
         if !folder.isEmpty { result["WINMAC_GAME_DIR"] = "Z:" + folder.replacingOccurrences(of: "/", with: "\\") }
         if keepLog { result["WINMAC_METAL_HITCH_MS"] = "100" }

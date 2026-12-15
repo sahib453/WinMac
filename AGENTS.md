@@ -99,7 +99,7 @@ To quit: the game's own menu, or close the window. If it hangs:
 | Lighting | The stand-in lighting: the game's translated shaders with an even fill light. `RAYS=compute` gives the game's own ray-traced lighting with eight bundled compute helpers. Use `RAYS=1` for hardware ray tracing with the bundled tracing pack. |
 | Quality levels | The game's own for every setting |
 | Frame-rate counter | On |
-| Controls | PC keyboard and mouse; click the window to capture the mouse, F6 or Option+Esc releases it; left / right click are the triggers; game pads work |
+| Controls | PC keyboard and mouse; click the window to capture the mouse, Command, F6 or Option+Esc releases it; left / right click are the triggers; game pads work |
 | Memory | On Macs with 32 GB or less, Metal may hold 45 % of memory; use `WINMAC_SET=16gb` on a 16 GB Mac |
 
 ## Tuning

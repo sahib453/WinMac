@@ -9,7 +9,7 @@ struct Controls: View {
             if settings.xboxLayout {
                 Text("Xbox controls").font(.headline)
                 Text("Shift or Enter → A    •    R or Backspace → B    •    Space → X    •    F → Y")
-                Text("WASD moves, arrows use the D-pad and the mouse controls the right stick. F8 or Option + Esc releases the mouse. F10 shows all keys.")
+                Text("WASD moves, arrows use the D-pad and the mouse controls the right stick. Command, F8 or Option + Esc releases the mouse. F10 shows all keys.")
                 Text("Your custom mappings are saved and will apply again when you switch back to PC.")
                     .foregroundStyle(.secondary)
             } else {
@@ -22,7 +22,7 @@ struct Controls: View {
                 if settings.values["WINMAC_KEYMAP"] != "legacy" {
                     Text("WASD drives. Use the arrows to navigate the phone and Backspace to go back.")
                 }
-                Text("Click the game window to capture the mouse. F6 or Option + Esc releases it. Open settings with F10 or View + Menu.")
+                Text("Click the game window to capture the mouse. Command, F6 or Option + Esc releases it. Open settings with F10 or View + Menu.")
                     .foregroundStyle(.secondary)
             }
         }

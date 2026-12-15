@@ -4,6 +4,17 @@ import SwiftUI
 struct WinMacApp: App {
     @StateObject private var session = Session()
     @StateObject private var updater = Updater()
+    init() {
+        // Wine puts the main display's top left at 0,0 with y down, in points
+        // (no Retina mode), so a Cocoa point flips about the main display's height.
+        Settings.launcherDisplayPoint = {
+            guard let main = NSScreen.screens.first,
+                  let screen = NSApp.windows.first(where: { $0.title == "WinMac" })?.screen ?? NSScreen.main
+            else { return nil }
+            let x = Int(screen.frame.midX.rounded()), y = Int((main.frame.maxY - screen.frame.midY).rounded())
+            return "\(x),\(y)"
+        }
+    }
     var body: some Scene {
         Window("WinMac", id: "main") {
             Launcher(s: session, updater: updater)

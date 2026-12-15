@@ -183,6 +183,7 @@ The run checks that each place holds those instructions and compares every byte 
 | `WINMAC_KEYMAP` | `pc` | `legacy` brings back the older keyboard table |
 | `WINMAC_MOUSE_PAD` | on | `0` turns mouse look off |
 | `WINMAC_MOUSE_SENS`, `WINMAC_MOUSE_DEADZONE` | | Mouse look speed and dead zone |
+| `WINMAC_MOUSE_CMD_RELEASE` | on | Pressing Command alone releases the captured mouse (so Cmd+Tab works as usual); `0` leaves only F6 / F8 and Option+Esc |
 | `WINMAC_STEER_RAMP` | on | A / D steering ramps to full lock in about 110 ms; `0` is instant |
 | `WINMAC_STICK_DEADZONE` | `0.15` | A pad's stick dead zone |
 | `WINMAC_PAD_RUMBLE` | `0` | `1` turns pad rumble on |

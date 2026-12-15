@@ -915,6 +915,18 @@ static void press_down(NSEvent *event, uint32_t bit, int pressure)
             (unsigned long long)n, bit, (unsigned long long)event.associatedEventsMask, capable);
 }
 
+// WINMAC_MOUSE_CMD_RELEASE (on; 0 turns it off): pressing Command releases the captured mouse, one key on any Mac
+// keyboard, and Cmd+Tab and the other Command shortcuts then work as usual. No binding uses Command.
+static int mouse_cmd_release_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("WINMAC_MOUSE_CMD_RELEASE");
+        on = !e || strcmp(e, "0") != 0;
+    }
+    return on;
+}
+
 static void install_mouse_monitor_main(void)
 {
     if (mouse_monitor_installed || !mouse_pad_enabled()) return;
@@ -950,7 +962,8 @@ static void install_mouse_monitor_main(void)
         | NSEventMaskOtherMouseDown
         | NSEventMaskOtherMouseUp
         | NSEventMaskScrollWheel
-        | NSEventMaskKeyDown;
+        | NSEventMaskKeyDown
+        | NSEventMaskFlagsChanged;
     if (pressure) mask |= NSEventMaskPressure;
     fprintf(stderr, "winmac_metal: mouse look monitor on (window %s, pressure %d)\n", win ? "found" : "not yet", pressure);
     [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *event) {
@@ -978,6 +991,11 @@ static void install_mouse_monitor_main(void)
             os_unfair_lock_unlock(&mouse_lock);
             if (n <= 3 || (first && mouse_captured)) fprintf(stderr, "winmac_metal: pressure event %llu: pressure %.3f stage %d captured %d held %u\n",
                 (unsigned long long)n, pr, stage, mouse_captured, mouse_held);
+            return event;
+        }
+        if (type == NSEventTypeFlagsChanged) {
+            if (mouse_captured && (event.modifierFlags & NSEventModifierFlagCommand) && mouse_cmd_release_enabled())
+                set_mouse_captured_main(0);
             return event;
         }
         if (type == NSEventTypeKeyDown) {

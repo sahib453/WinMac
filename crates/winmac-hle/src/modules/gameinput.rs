@@ -1759,7 +1759,7 @@ mod host {
                         sens = Self::sensitivity(),
                         deadzone = Self::deadzone(),
                         keymap = ?layout(),
-                        "mouse-to-gamepad look enabled (WINMAC_MOUSE_PAD): click game window to capture cursor, Option+Esc releases"
+                        "mouse-to-gamepad look enabled (WINMAC_MOUSE_PAD): click game window to capture cursor, Command or Option+Esc releases"
                     );
                 }
                 on
