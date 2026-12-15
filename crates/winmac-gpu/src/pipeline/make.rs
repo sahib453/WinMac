@@ -22,13 +22,13 @@
 //! guess; a pass the title runs only once and whose pipeline takes longer
 //! is lost.
 
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
+use super::schedule::Jobs;
 use super::screen;
 
 /// What a host pipeline is made from, and the host pipeline once made.
@@ -493,11 +493,7 @@ fn wait_long(p: &Pending) -> bool {
 
 /// Pipelines for the workers: those draws wait for, then those started
 /// early. The second pair is the screen passes' (see [`screen`]).
-type Queues = (Mutex<[VecDeque<Arc<Pending>>; 2]>, Condvar);
-static QUEUES: [Queues; 2] = [
-    (Mutex::new([VecDeque::new(), VecDeque::new()]), Condvar::new()),
-    (Mutex::new([VecDeque::new(), VecDeque::new()]), Condvar::new()),
-];
+static QUEUES: [Jobs<Arc<Pending>>; 2] = [Jobs::new(), Jobs::new()];
 
 /// Hands `p` to the workers (half the logical processors, 2 to 8, and
 /// [`screen::WORKERS`] for screen passes), started on first use.
@@ -517,17 +513,26 @@ fn queue(p: Arc<Pending>, now: bool) {
             std::thread::available_parallelism().map_or(2, |n| (n.get() * 2 / 3).clamp(2, max_workers))
         };
         let name = if p.screen { "winmac-pipelines-screen" } else { "winmac-pipelines" };
-        (0..n)
-            .filter(|i| {
-                let spawned = std::thread::Builder::new()
-                    .name(format!("{name}-{i}"))
-                    .spawn(move || work(kind));
-                if let Err(e) = &spawned {
-                    tracing::warn!(error = %e, "no pipeline worker");
+        let reserve = kind == 0 && crate::metal::on() && crate::switch::on("WINMAC_METAL_RESERVE_WORKER");
+        let mut started = 0;
+        let mut dedicated = false;
+        for index in 0..n {
+            let reserved = reserve && index + 1 == n && started >= 2;
+            let spawned = std::thread::Builder::new()
+                .name(format!("{name}-{index}"))
+                .spawn(move || work(kind, reserved));
+            match spawned {
+                Ok(_) => {
+                    started += 1;
+                    dedicated |= reserved;
                 }
-                spawned.is_ok()
-            })
-            .count()
+                Err(error) => tracing::warn!(%error, "no pipeline worker"),
+            }
+        }
+        if reserve {
+            tracing::info!(started, dedicated, "Metal pipeline workers");
+        }
+        started
     });
     if workers == 0 {
         // No worker: made here instead.
@@ -541,15 +546,13 @@ fn queue(p: Arc<Pending>, now: bool) {
         }
         return;
     }
-    let (lock, work) = &QUEUES[kind];
-    lock.lock().unwrap_or_else(|e| e.into_inner())[usize::from(!now)].push_back(p);
-    work.notify_one();
+    QUEUES[kind].push(p, now);
 }
 
 /// A worker: makes queued pipelines (the screen passes if `kind` is 1, else
 /// the others), those draws wait for first, and saves the cache when idle
 /// (first uses of pipelines made before).
-fn work(kind: usize) {
+fn work(kind: usize, reserved: bool) {
     // Keep non-screen background workers below the title's threads, but leave
     // screen-pass workers (kind == 1) at normal priority on Metal to prevent
     // priority inversion while the render thread waits for a pipeline.
@@ -560,14 +563,17 @@ fn work(kind: usize) {
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         }
     }
-    let (lock, work) = &QUEUES[kind];
+    let jobs = &QUEUES[kind];
+    let lock = &jobs.items;
     loop {
         let p = {
             let mut queues = lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                if let Some(p) = queues.iter_mut().find_map(VecDeque::pop_front) {
-                    break p;
-                }
+                let frame = if reserved { crate::frame::current() } else { 0 };
+                let work = match jobs.next(&mut queues, reserved, frame) {
+                    Ok(item) => break item,
+                    Err(signal) => signal,
+                };
                 let (held, waited) = work
                     .wait_timeout(queues, Duration::from_secs(20))
                     .unwrap_or_else(|e| e.into_inner());

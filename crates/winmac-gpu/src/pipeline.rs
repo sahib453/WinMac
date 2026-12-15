@@ -1440,6 +1440,8 @@ pub(crate) mod metal;
 mod library;
 #[cfg(windows)]
 mod make;
+#[cfg(any(windows, test))]
+mod schedule;
 
 /// Uses skipped since the last call because their pipeline was still being made when the frame's wait budget
 /// ran out (`WINMAC_LIVE_BUDGET`; for the Metal frame summary).
