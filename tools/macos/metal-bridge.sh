@@ -1742,6 +1742,40 @@ static int fg_snap_depth_rev = 1;
 static int fg_snap_reset = 0;
 static u64 fg_prev_time_ns;
 static double fg_ema_dt = 1.0 / 30.0;
+typedef struct {
+    unsigned pressure;
+    double discount;
+} FGCadence;
+
+static FGCadence fg_cadence;
+
+static BOOL cadence_enabled(void)
+{
+    static dispatch_once_t once;
+    static BOOL enabled;
+    dispatch_once(&once, ^{
+        const char *value = getenv("WINMAC_METALFX_FG_ADAPTIVE");
+        enabled = value && !strcmp(value, "1");
+    });
+    return enabled;
+}
+
+static double cadence_interval(FGCadence *state, double base, u64 wait_ns, BOOL reset)
+{
+    if (reset) {
+        *state = (FGCadence){0};
+        return base;
+    }
+    if (wait_ns >= 6000000) {
+        if (state->pressure < 2) state->pressure++;
+        if (state->pressure >= 2) state->discount = fmin(0.003, state->discount + 0.001);
+    } else {
+        state->pressure = 0;
+        state->discount = fmax(0.0, state->discount - (wait_ns <= 2000000 ? 0.0005 : 0.00025));
+    }
+    return fmax(0.004, base - fmin(state->discount, base * 0.25));
+}
+
 static int fg_need_reset = 1;
 static u64 fg_interp_count;
 static id<MTLComputePipelineState> fg_snap_pso[2]; // 0 = depth2d, 1 = r32f
@@ -2434,6 +2468,7 @@ static NTSTATUS present(void *p)
         int want_fg = (mfx_fg_enabled && mfx_fg_ok && a->texture
                        && atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
                        && atomic_load_explicit(&fg_prev_ready, memory_order_acquire));
+        u64 cadence_start = want_fg && cadence_enabled() ? now_ns() : 0;
         id<CAMetalDrawable> drawable_interp = want_fg ? [layer nextDrawable] : nil;
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         a->waited_ns = now_ns() - asked;
@@ -2687,7 +2722,9 @@ static NTSTATUS present(void *p)
                                 tmp_u = fg_prev_usage; fg_prev_usage = fg_curr_usage; fg_curr_usage = tmp_u;
 
                                 fg_paced_real = 1;
-                                fg_pace_dt = half_dt;
+                                fg_pace_dt = cadence_start
+                                    ? cadence_interval(&fg_cadence, half_dt, asked + a->waited_ns - cadence_start, reset_fg)
+                                    : half_dt;
                                 drawable_interp = nil;
                             } else {
                                 fg_idle(6, "no texture for the frames it works on");
@@ -2808,6 +2845,7 @@ static NTSTATUS present(void *p)
             }
         }];
         // With a frame made in between, the real one follows it by half a frame's time.
+        if (!fg_paced_real && cadence_enabled()) fg_cadence = (FGCadence){0};
         if (fg_paced_real) [commands presentDrawable:drawable afterMinimumDuration:fg_pace_dt];
         else [commands presentDrawable:drawable];
         commit_timed(commands);
