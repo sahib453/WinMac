@@ -5543,6 +5543,29 @@ static const char *const RT_POSITIONS_SOURCE =
     "        out[at + 3u * c + 2u] = as_type<uint>(p.z);\n"
     "    }\n"
     "}\n";
+// Append to RT_POSITIONS_SOURCE. Only a contiguous, fully readable,
+// untransformed Float3 stream can skip the per-component format decoder.
+// The generic kernel handles every other geometry, including unmapped spans.
+static int rt_packed_eligible(struct rt_positions_args a)
+{
+    return a.format == MTLAttributeFormatFloat3 && a.stride == 12 && a.vertices && !a.transform &&
+           !(a.vbias & 3) && (uint64_t)(a.vbias / 4) + (uint64_t)a.vertices * 3 <= a.vlimit &&
+           a.triangles && a.triangles <= UINT32_MAX / 3;
+}
+
+static const char *const RT_PACKED_SOURCE =
+    "kernel void rt_packed(const device uint *vb [[buffer(0)]], const device uint *ib [[buffer(1)]],\n"
+    "                      device uint *out [[buffer(3)]], constant Args &a [[buffer(4)]],\n"
+    "                      uint t [[thread_position_in_grid]]) {\n"
+    "    if (t >= a.triangles) return;\n"
+    "    const device packed_uint3 *src = (const device packed_uint3 *)(vb + a.vbias / 4u);\n"
+    "    device packed_uint3 *dst = (device packed_uint3 *)(out + a.area / 4u);\n"
+    "    for (uint c=0u; c<3u; ++c) {\n"
+    "        uint i = min(index_of(ib, a, 3u*t+c), a.vertices-1u);\n"
+    "        dst[3u*(a.first+t)+c] = src[i];\n"
+    "    }\n"
+    "}\n";
+static id<MTLComputePipelineState> rt_positions_packed;
 static id<MTLComputePipelineState> rt_positions_pipeline(void)
 {
     static id<MTLComputePipelineState> made;
@@ -5551,7 +5574,18 @@ static id<MTLComputePipelineState> rt_positions_pipeline(void)
         NSError *e = nil;
         MTLCompileOptions *opts = [MTLCompileOptions new];
         opts.mathMode = MTLMathModeSafe;
-        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:RT_POSITIONS_SOURCE] options:opts error:&e];
+        const char *packed = getenv("WINMAC_METAL_RT_PACKED");
+        id<MTLLibrary> l = nil;
+        if (packed && !strcmp(packed, "1")) {
+            NSString *src = [NSString stringWithFormat:@"%s%s", RT_POSITIONS_SOURCE, RT_PACKED_SOURCE];
+            l = [device newLibraryWithSource:src options:opts error:&e];
+            id<MTLFunction> fast = [l newFunctionWithName:@"rt_packed"];
+            if (fast) rt_positions_packed = [device newComputePipelineStateWithFunction:fast error:&e];
+            if (!rt_positions_packed)
+                fprintf(stderr, "winmac_metal: packed positions unavailable, using general decoder: %s\n",
+                        e.localizedDescription.UTF8String ?: "?");
+        }
+        if (!l) l = [device newLibraryWithSource:[NSString stringWithUTF8String:RT_POSITIONS_SOURCE] options:opts error:&e];
         id<MTLFunction> f = [l newFunctionWithName:@"rt_positions"];
         made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
         if (!made) fprintf(stderr, "winmac_metal: the triangles' positions pipeline failed: %s\n", e.localizedDescription.UTF8String ?: "?");
@@ -5887,6 +5921,7 @@ static NTSTATUS submit(void *p)
 #define GT_ACCEL 0xACCE10ull
 #define GT_DECODE 0xDEC0D0ull
 #define GT_POSITIONS 0xC0B1E0ull
+#define GT_PACKED 0xC0B1E1ull
 #define GT_VIEW 0x51E3E0ull
 // Name each ambient pass separately so its time is not charged to the preceding title program.
 #define GT_AMBIENT 0xA8B100ull
@@ -7631,10 +7666,22 @@ static NTSTATUS submit(void *p)
                 struct rt_positions_args pa = { (uint32_t)ptriangles, (uint32_t)o[3], (uint32_t)o[2], (uint32_t)g[3], (uint32_t)g[2], (uint32_t)o[4],
                     (uint32_t)(g[1] & 15), (uint32_t)(pvlimit > 0x3fffffffull ? 0x3fffffffull : pvlimit), g[6] == 0 ? 0u : (g[6] == 2 ? 4u : 2u),
                     (uint32_t)(g[5] & 15), (uint32_t)(pilimit > 0x3fffffffull ? 0x3fffffffull : pilimit), g[9] != 0 };
-                GT_OWN(GT_POSITIONS)
+                // Changing this kernel must break a run of disjoint writes too.
+                // The fast path shares the same header, clamps and index decoding.
+                u64 pass_id = GT_POSITIONS;
+                if (rt_positions_packed && rt_packed_eligible(pa)) {
+                    pp = rt_positions_packed;
+                    pass_id = GT_PACKED;
+                    static int reported;
+                    if (!reported) {
+                        reported = 1;
+                        fprintf(stderr, "winmac_metal: packed Float3 position copies active\n");
+                    }
+                }
+                GT_OWN(pass_id)
                 COMPUTE
-                GT_OWNED(GT_POSITIONS)
-                int independent = rt_overlap && rt_independent(&rt_run, GT_POSITIONS, o[0],
+                GT_OWNED(pass_id)
+                int independent = rt_overlap && rt_independent(&rt_run, pass_id, o[0],
                     o[1] + o[2] + 36 * o[3], o[1] + o[2] + 36 * (o[3] + ptriangles),
                     g[0] == o[0] || g[4] == o[0] || g[9] == o[0]);
                 if (!independent) {

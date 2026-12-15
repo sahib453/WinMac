@@ -349,3 +349,9 @@ A value the option does not take is reported in the log and ignored. Keys from o
 | A pad is not seen | [macos.md](macos.md), game controllers |
 
 More switches, and the problems they solve: [macos.md](macos.md).
+
+### Packed RT position copies
+
+Set `WINMAC_METAL_RT_PACKED=1` to test a specialized copy kernel for tightly packed,
+untransformed Float3 positions. Other geometry uses the general decoder. The
+switch defaults to off.
