@@ -7772,12 +7772,30 @@ static const NSUInteger TEX_HEAP_MAX_ALLOC = 64ull << 20;
 
 // Bytes of empty heaps given back since the start (the governor's line, entry 20).
 static _Atomic u64 pruned_bytes;
-static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger keep)
+static int reuse_texture_heaps(void)
 {
-    if (!pool || pool.count <= keep) return;
+    static dispatch_once_t once;
+    static int enabled;
+    dispatch_once(&once, ^{
+        const char *value = getenv("WINMAC_METAL_REUSE_TEX_HEAPS");
+        const char *early = getenv("WINMAC_METAL_COMPLETION_EARLY");
+        enabled = value && !strcmp(value, "1") && early && !strcmp(early, "0") && !getenv("WINMAC_METAL_COMPLETION_SPIN");
+    });
+    return enabled;
+}
+
+static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger keep, int streamed)
+{
+    if (!pool.count) return;
+    NSUInteger spare = streamed && keep && reuse_texture_heaps() ? keep : 0;
+    if (spare) keep = 0;
     for (NSInteger k = (NSInteger)pool.count - 1; k >= 0 && pool.count > keep; k--) {
         id<MTLHeap> eh = pool[(NSUInteger)k];
         if (eh.usedSize == 0) {
+            if (spare && eh.size == tex_heap_bytes()) {
+                spare--;
+                continue;
+            }
             atomic_fetch_add(&pruned_bytes, (u64)eh.size);
             unresident(eh);
             [pool removeObjectAtIndex:(NSUInteger)k];
@@ -7791,32 +7809,77 @@ static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger
 // empty heaps each pool keeps below the budget (default 2,1,2).
 static double budget_gb(void)
 {
-    static double v = -1;
-    if (v < 0) { const char *e = getenv("WINMAC_METAL_BUDGET_GB"); v = e ? atof(e) : 0; }
+    static double v;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *value = getenv("WINMAC_METAL_BUDGET_GB");
+        if (value) v = atof(value);
+    });
     return v;
 }
 // WINMAC_METAL_GOVERNOR=1: the target the layer aims to keep the device's allocated size under, in bytes, as the
 // caller last gave it (entry 20); 0: none. Above it empty heaps are given back at once, as above the budget.
 static _Atomic u64 governor_target;
-static int over_budget(void)
+static u64 heap_limit(double budget, u64 target, u64 recommended)
 {
-    double b = budget_gb();
-    u64 t = atomic_load(&governor_target);
-    if (b <= 0 && !t) return 0;
-    u64 now = device.currentAllocatedSize;
-    return (b > 0 && now / 1073741824.0 > b) || (t && now > t);
+    u64 limit = recommended ? recommended-recommended/16 : UINT64_MAX;
+    if (target && target < limit) limit = target;
+    double bytes = budget*1073741824.0;
+    if (bytes > 0 && bytes < (double)limit) limit = (u64)bytes;
+    return limit;
 }
+
+static unsigned heap_tier(u64 room, unsigned previous)
+{
+    if (room < (64ull<<20) || (!previous && room < (96ull<<20))) return 0;
+    if (room < (128ull<<20) || (previous < 2 && room < (160ull<<20))) return 1;
+    if (room < (384ull<<20) || (previous < 4 && room < (448ull<<20))) return 2;
+    return 4;
+}
+
+static u64 heap_recommendation(void)
+{
+    static _Atomic u64 refreshed, recommendation;
+    u64 now = now_ns(), last = atomic_load(&refreshed);
+    if (!last || (now > last && now-last >= 1000000000ull)) {
+        atomic_store(&recommendation, device.recommendedMaxWorkingSetSize);
+        atomic_store(&refreshed, now);
+    }
+    return atomic_load(&recommendation);
+}
+
+static NSUInteger heap_allowance(u64 limit, u64 used)
+{
+    static _Atomic unsigned tier = 2;
+    u64 room = limit > used ? limit-used : 0;
+    unsigned previous = atomic_load(&tier);
+    unsigned next = heap_tier(room, previous);
+    if (next != previous) atomic_compare_exchange_strong(&tier, &previous, next);
+    return ((u64)next<<24)/tex_heap_bytes();
+}
+
 static void keep_heaps(NSUInteger out[3])
 {
     static NSUInteger k[3] = {2, 1, 2};
-    static int init;
-    if (!init) {
-        init = 1;
+    static dispatch_once_t once;
+    static int adaptive;
+    dispatch_once(&once, ^{
         const char *e = getenv("WINMAC_METAL_KEEP_HEAPS");
         if (e) sscanf(e, "%lu,%lu,%lu", (unsigned long *)&k[0], (unsigned long *)&k[1], (unsigned long *)&k[2]);
-    }
-    int over = over_budget();
+        const char *flag = getenv("WINMAC_METAL_ADAPTIVE_TEX_HEAPS");
+        adaptive = flag && !strcmp(flag, "1") && reuse_texture_heaps();
+        if (adaptive && !e) k[0] = 4;
+    });
+    double budget = budget_gb();
+    u64 target = atomic_load(&governor_target);
+    u64 used = budget > 0 || target || adaptive ? device.currentAllocatedSize : 0;
+    int over = (budget > 0 && used / 1073741824.0 > budget) || (target && used > target);
     for (int i = 0; i < 3; i++) out[i] = over ? 0 : k[i];
+    if (adaptive) {
+        u64 limit = heap_limit(budget, target, heap_recommendation());
+        NSUInteger spare = heap_allowance(limit, used);
+        if (out[0] > spare) out[0] = spare;
+    }
 }
 
 static void prune_empty_tex_heaps(void)
@@ -7829,11 +7892,11 @@ static void prune_empty_tex_heaps(void)
     NSUInteger keep[3];
     keep_heaps(keep);
     os_unfair_lock_lock(&tex_heap_lock);
-    prune_heap_pool_locked(tex_heaps, keep[0]);
-    prune_heap_pool_locked(rt_heaps, keep[1]);
+    prune_heap_pool_locked(tex_heaps, keep[0], 1);
+    prune_heap_pool_locked(rt_heaps, keep[1], 0);
     os_unfair_lock_unlock(&tex_heap_lock);
     os_unfair_lock_lock(&buf_heap_lock);
-    prune_heap_pool_locked(buf_heaps, keep[2]);
+    prune_heap_pool_locked(buf_heaps, keep[2], 0);
     os_unfair_lock_unlock(&buf_heap_lock);
 }
 
@@ -7859,7 +7922,7 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
         }
     }
     if (!t) {
-        { NSUInteger kp[3]; keep_heaps(kp); prune_heap_pool_locked(pool, is_rt ? kp[1] : kp[0]); }
+        { NSUInteger kp[3]; keep_heaps(kp); prune_heap_pool_locked(pool, is_rt ? kp[1] : kp[0], !is_rt); }
         MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
         hd.type = MTLHeapTypeAutomatic;
         hd.storageMode = MTLStorageModePrivate;
@@ -8156,7 +8219,7 @@ static NTSTATUS make_buffer(void *p)
                     }
                 }
                 if (!b) {
-                    { NSUInteger kp[3]; keep_heaps(kp); prune_heap_pool_locked(buf_heaps, kp[2]); }
+                    { NSUInteger kp[3]; keep_heaps(kp); prune_heap_pool_locked(buf_heaps, kp[2], 0); }
                     MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
                     hd.type = MTLHeapTypeAutomatic;
                     hd.storageMode = MTLStorageModeShared;

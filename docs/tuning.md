@@ -228,8 +228,71 @@ If memory is tight or textures turn to coloured noise:
 |---|---|
 | `WINMAC_METAL_TEX_MIP_DROP=0..3` | Leaves out the finest levels of large textures (saves memory, less sharp). Default 0 |
 | `WINMAC_METAL_BUDGET_GB=<n>` | Above this the device gives empty heaps back at once |
+| `WINMAC_METAL_REUSE_TEX_HEAPS=1` | Experimental, off by default. Count empty standard-size streaming texture heaps separately from occupied heaps. Requires `WINMAC_METAL_COMPLETION_EARLY=0` with `WINMAC_METAL_COMPLETION_SPIN` unset. |
 | `WINMAC_METAL_GOVERNOR=1` | Frees unused textures when the device nears its working set |
 | `WINMAC_TRIM_DEFER=1` | Experimental, off by default. With mip handles on the card, defer the submission-time cache check if the store is busy. After three consecutive deferrals the next check waits for the lock. Releasing a texture still enforces the cache limit. |
+
+### Streaming texture heap reuse
+
+Normally pruning stops at a total pool count, so occupied heaps can displace
+all spare heaps. With reuse enabled the first value of `WINMAC_METAL_KEEP_HEAPS`
+limits the number of empty standard-size heaps retained for future allocations.
+The defaults allow two 16 MiB spares (32 MiB total). Larger empty heaps are
+discarded. The budget and governor can still reduce the limit to zero.
+Render-target and buffer pools keep their existing policy. Each texture is
+still created individually.
+
+After rebuilding the bridge, run `bash tools/macos/tests/heap-stream.sh 100`
+for timing or `MTL_DEBUG_LAYER=1 bash tools/macos/tests/heap-stream.sh 2`
+for validation. Both paths wait for the completion word before release.
+The test alternates separate processes in order 0, 1, 1, 0, 1, 0, 0, 1.
+Each holds four large textures, warms up for two rounds, then runs the
+requested rounds (default 10) of 256, 512 and 768 temporary textures.
+It checks the first row of each texture, forces reclamation, checks the
+long-lived textures again and verifies the pool empties after release.
+
+Each stdout row gives the reuse flag, batch index, texture count, allocation,
+transfer and release times in ns, extra pool bytes after release and bytes
+pruned during that batch. Summed pruning measures repeated reclamation.
+It does not measure physical memory savings or frame rate.
+
+### Adaptive streaming heap budget
+
+`WINMAC_METAL_ADAPTIVE_TEX_HEAPS=1` is experimental and off by default.
+It requires `WINMAC_METAL_REUSE_TEX_HEAPS=1`, `WINMAC_METAL_COMPLETION_EARLY=0`
+and `WINMAC_METAL_COMPLETION_SPIN` unset. Leave reuse enabled and unset
+the adaptive switch to return to the fixed policy.
+
+The bridge subtracts current device allocations from the lowest available
+limit among the governor target, `WINMAC_METAL_BUDGET_GB` and 15/16 of the
+device's recommended working set. It caches the recommendation for about
+one second. As headroom falls below 384, 128 and 64 MiB, the spare capacity
+limit drops from 64 to 32, 16 and finally 0 MiB. As headroom recovers, it
+returns to 16, 32 and 64 MiB at 96, 160 and 448 MiB respectively.
+
+Only whole empty streaming heaps count. The first `WINMAC_METAL_KEEP_HEAPS`
+value caps their number (four by default in adaptive mode). With 16 MiB
+heaps this can retain 32 MiB more than fixed reuse. No heaps are allocated
+in advance. Render targets, buffers and live textures keep their existing
+policy. Exceeding the explicit budget or governor target still clears all
+empty heaps on pruning.
+
+```sh
+bash tools/macos/tests/heap-budget.sh
+MTL_DEBUG_LAYER=1 bash tools/macos/tests/heap-stream.sh --budget 1
+bash tools/macos/tests/heap-stream.sh --budget 30
+```
+
+The first test checks thresholds and overrides without a GPU. The second
+script compares fixed and adaptive reuse in the same process order as above.
+Each process holds 16 large textures and cycles through nine governor targets
+with four batches of 768 temporary textures per target. The first cycle is
+warmup. The test simulates changing headroom within the process. It checks
+the first row of every temporary texture and rechecks the long-lived ones
+after each phase. In budget mode the first output column selects adaptive
+reuse, the third gives requested headroom in MiB (zero forces pruning), and
+the last adds device allocation in bytes before release. Release timing
+includes the budget queries.
 
 ---
 
