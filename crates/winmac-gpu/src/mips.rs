@@ -418,7 +418,7 @@ pub(crate) enum Op {
     /// `hosted` is the handle's texture from now on: the copies before
     /// this are recorded ahead of it, and the slots showing the handle are
     /// written again by the GPU after them.
-    Shows { handle: u64, hosted: Arc<Hosted> },
+    Shows { handle: u64, first: u32, hosted: Arc<Hosted> },
 }
 
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
@@ -435,6 +435,14 @@ pub(crate) fn has_ops() -> bool {
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
     std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Return unrecorded operations ahead of any new arrivals. In particular
+/// a texture exchange must never pass the uploads or copies that fill it.
+pub(crate) fn put_back(mut tail: Vec<Op>) {
+    let mut pending = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    tail.append(&mut *pending);
+    *pending = tail;
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -1309,7 +1317,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     if c.found {
         let Some(name) = c.name else { return };
         // The texture it shows already: the change's hold is let go.
-        if r.shown.as_ref().is_some_and(|(_, _, h)| Arc::ptr_eq(h, &hosted)) {
+        if r.shown.as_ref().is_some_and(|(first, _, h)| *first == c.first && Arc::ptr_eq(h, &hosted)) {
             store.release(name, &hosted);
             return;
         }
@@ -1338,6 +1346,21 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     }
     // The levels it holds already, with nothing brought: no change.
     if c.new.0 == c.new.1 && r.shown.as_ref().is_some_and(|(first, ..)| *first == c.first) {
+        return;
+    }
+    // A shrink needs no writes. Keep the original cache hold (and key) until
+    // replacement or release. Growth still gets a separate destination since
+    // the old texture can be shared and its reads can finish out of order.
+    static REUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if c.new.0 == c.new.1 && r.range.kind == Kind::InPlace && r.shown_whole
+        && *REUSE.get_or_init(|| std::env::var("WINMAC_MIPS_REUSE").as_deref() == Ok("1"))
+        && let Some((first, _, old)) = &r.shown
+        && reuse_shrink(*first, c.first, old.bytes(), hosted.bytes())
+    {
+        let old = old.clone();
+        exchange(handle, r, c.first, shape.clone(), old.clone(), Vec::new());
+        r.shown = Some((c.first, shape, old));
+        add(REUSED, 1);
         return;
     }
     // Whether it will hold every piece of its levels, and their hashes.
@@ -1397,6 +1420,11 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     (r.shown_name, r.shown_whole, r.shown_hashes) = (indexed, whole, hashes);
 }
 
+// Compare with the original allocation on every shrink, including consecutive ones.
+fn reuse_shrink(first: u32, next: u32, allocated: Option<u64>, requested: Option<u64>) -> bool {
+    first < next && matches!((allocated, requested), (Some(a), Some(b)) if a >= b && a - b <= 256 << 10)
+}
+
 /// `hosted` (of `shape`, from title level `first`) is `handle`'s texture
 /// from now on, after `ops`: the registry's entry and the ops under the
 /// queue's lock, so a drain takes both or neither (its making of the
@@ -1405,7 +1433,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
 /// sent them (`mipcard::handle_shows`, `handle_sent`): that drain
 /// finds it waiting, as the registry has it before the ops are queued.
 fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
-    ops.push(Op::Shows { handle, hosted: hosted.clone() });
+    ops.push(Op::Shows { handle, first, hosted: hosted.clone() });
     add(EXCHANGED, 1);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     mipcard::handle_shows(handle, r.key, first, shape, hosted);
@@ -1927,7 +1955,8 @@ const CHECK_COMPARED: usize = 41;
 const CHECK_DIFFERENT: usize = 42;
 const CHECK_UNCOMPARED: usize = 43;
 const BANDED_BYTES: usize = 44;
-const COUNTS: usize = 45;
+const REUSED: usize = 45;
+const COUNTS: usize = 46;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -1967,7 +1996,7 @@ pub(crate) fn line(frames: u64) {
     tracing::info!(
         "mip handles, {frames} frames: handed out {} whole, {} in place; level sets grown {}, shrunk {}; released {}; \
          reads {} ({:.1} MiB), detiled {:.1} MiB (no staging memory {}, not detiled {}); card copies {} ({:.1} MiB); \
-         views {} (through device 0x230 {}); textures exchanged {}, slots written again {}; objects asked for at a handle \
+         views {} (through device 0x230 {}); textures exchanged {}, reused {}, slots written again {}; objects asked for at a handle \
          {}; now {live} handles standing for {:.0} MiB of the title's ranges, {buffers} buffers waiting for bytes",
         c[HANDED_WHOLE],
         c[HANDED_IN_PLACE],
@@ -1984,6 +2013,7 @@ pub(crate) fn line(frames: u64) {
         c[VIEWS],
         c[VIEWS_DEVICE],
         c[EXCHANGED],
+        c[REUSED],
         c[SLOTS_REMADE],
         c[OBJECTS_ASKED],
         outstanding as f64 / (1 << 20) as f64,
@@ -2123,6 +2153,22 @@ mod tests {
         assert!(d.upload.is_none());
     }
 
+    #[test]
+    fn deferred_copies_precede_concurrent_exchanges() {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let shape = mipcard::handle_shape(&desc(), 0).unwrap();
+        let from = Hosted::for_handle(&shape).unwrap();
+        let into = Hosted::for_handle(&shape).unwrap();
+        queue([Op::Copy { from, into: into.clone(), pieces: vec![(1, 0)] }]);
+        let deferred = take();
+        let handle = hand_out(&range(Kind::InPlace, 0, shape.layout().size));
+        with_mips(|m| exchange(handle, record(m, handle).unwrap(), 0, shape, into, Vec::new()));
+        release(handle);
+        put_back(deferred);
+        let ops = take();
+        assert!(matches!(ops.as_slice(), [Op::Copy { into, .. }, Op::Shows { hosted, .. }] if Arc::ptr_eq(into, hosted)));
+    }
+
     /// A change is complete only when it was issued and every byte of its
     /// reads has landed; a request's destination inside a buffer holds the
     /// buffer, one past it or at a handle is refused; a released handle
@@ -2154,6 +2200,37 @@ mod tests {
         release(handle);
         with_mips(|m| assert_eq!(record(m, handle).err(), Some(STALE)));
         assert!(!reads_pending(handle));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn shrink_publishes_the_new_first_level() {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let size = mipcard::placed_layout(&desc()).unwrap().size;
+        let handle = hand_out(&range(Kind::InPlace, 0, size));
+        let at = read_into(handle, 0, size) as usize;
+        issued(handle);
+        landed(destination(at, size as usize), true);
+        let shown = |ops: &[Op], level| ops.iter().find_map(|op| match op {
+            Op::Shows { handle: h, hosted, first } if *h == handle && *first == level => Some(hosted.clone()),
+            _ => None,
+        }).unwrap();
+        let old = shown(&take(), 0);
+        set_levels(handle, 2);
+        issued(handle);
+        let ops = take();
+        let reuse = std::env::var("WINMAC_MIPS_REUSE").as_deref() == Ok("1");
+        assert_eq!(Arc::ptr_eq(&old, &shown(&ops, 2)), reuse);
+        assert_eq!(ops.iter().any(|op| matches!(op, Op::Copy { .. })), !reuse);
+        release(handle);
+    }
+
+    #[test]
+    fn reuse_only_bounded_read_only_shrinks() {
+        assert!(reuse_shrink(1, 2, Some(300_000), Some(75_000)));
+        assert!(!reuse_shrink(2, 3, Some(300_000), Some(18_750)));
+        assert!(!reuse_shrink(2, 1, Some(300_000), Some(75_000)));
+        assert!(!reuse_shrink(1, 2, None, Some(75_000)));
     }
 
     /// An in-place handle's changes complete in the order they were

@@ -90,6 +90,22 @@ fi
 export WINEPREFIX="${WINEPREFIX:-$ROOT/target/wineprefix-play}"
 export WINEDEBUG="${WINEDEBUG:--all}"
 export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
+# Wine prefers raw HID for Sony pads, hiding them from XInput. Use SDL in our
+# dedicated play prefix only. Respect an existing explicit choice (including 0).
+if [ "$WINEPREFIX" = "$ROOT/target/wineprefix-play" ] &&
+   [ -f "$(dirname "$WINE")/../lib/libSDL2-2.0.0.dylib" ] &&
+   [ "${WINMAC_HOST_PADS:-1}" != 0 ] &&
+   { [ "${1:-}" = --version ] || [ "${1:-}" = run ]; } &&
+   ! grep -qi '^"DisableHidraw"=' "$WINEPREFIX/system.reg" 2>/dev/null; then
+    bus='HKLM\System\CurrentControlSet\Services\winebus'
+    if ! "$WINE" reg query "$bus" /v DisableHidraw >/dev/null 2>&1; then
+        if "$WINE" reg add "$bus" /v DisableHidraw /t REG_DWORD /d 1 /f >/dev/null; then
+            echo "Enabled SDL controller input in WinMac. If your pad is missing, quit Wine and relaunch." >&2
+        else
+            echo "Could not enable SDL controller input. See docs/macos.md." >&2
+        fi
+    fi
+fi
 # Rosetta tells the game about AVX and AVX2, which it may check for.
 export ROSETTA_ADVERTISE_AVX=1
 # WINMAC_METAL=1: the native Metal bridge (docs/metal/). Builds the Mac-side

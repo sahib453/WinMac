@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
-use std::thread::JoinHandle;
+use std::thread::{JoinHandle, ThreadId};
 use std::time::Instant;
 
 use opus_pure::OpusDecoder;
@@ -23,6 +23,8 @@ use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
+
+mod mixer_cpu;
 
 const QUEUE_FULL: HRESULT = 0x8AC8_1000_u32 as i32;
 /// No result yet, which titles poll for.
@@ -194,6 +196,8 @@ fn async_worker_count() -> usize {
 /// `WINMAC_AUDIO_PRIORITY=1` turns it on; `WINMAC_AUDIO_RT=0` then keeps
 /// the mixer off the real-time policy.
 pub(crate) fn promote_audio_thread(role: &'static str) {
+    // Told apart for `WINMAC_SLEEP_DIRECT` whether or not the priority is raised.
+    super::sleep_direct::mark_audio_thread();
     #[cfg(windows)]
     {
         static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -215,7 +219,9 @@ pub(crate) fn promote_audio_thread(role: &'static str) {
             };
             // SAFETY: elevates only the calling thread to `THREAD_PRIORITY_HIGHEST`.
             let ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) } != 0;
-            let realtime = matches!(role, "apu-mixer" | "apu-caller" | "dsp-caller")
+            // The thread that writes each 10 ms period to the device: real-time only with WINMAC_AUDIO_OUTPUT_RT=1.
+            let output_rt = role == "audio-output" && std::env::var_os("WINMAC_AUDIO_OUTPUT_RT").is_some_and(|v| v == "1");
+            let realtime = (matches!(role, "apu-mixer" | "apu-caller" | "dsp-caller") || output_rt)
                 && std::env::var_os("WINMAC_AUDIO_RT").is_none_or(|v| v != "0");
             let (qos_ok, qos_status, qos_rc, rt_kr) = winmac_gpu::promote_current_thread_qos(realtime);
             // SAFETY: plain query of calling thread's Windows TID.
@@ -249,7 +255,7 @@ pub(crate) fn audio_diag_on() -> bool {
 struct AudioDiag {
     window_start: Instant,
     last_poll: Option<Instant>,
-    last_cpu_100ns: u64,
+    mixer_cpu: mixer_cpu::MixerCpu<ThreadId>,
     polls: u64,
     gap_max_us: u64,
     over_6ms: u64,
@@ -267,7 +273,7 @@ fn diag() -> &'static Mutex<AudioDiag> {
         Mutex::new(AudioDiag {
             window_start: Instant::now(),
             last_poll: None,
-            last_cpu_100ns: current_thread_cpu_100ns(),
+            mixer_cpu: mixer_cpu::MixerCpu::new(),
             polls: 0,
             gap_max_us: 0,
             over_6ms: 0,
@@ -280,7 +286,7 @@ fn diag() -> &'static Mutex<AudioDiag> {
     })
 }
 
-fn current_thread_cpu_100ns() -> u64 {
+fn current_thread_cpu_100ns() -> Option<u64> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::FILETIME;
@@ -295,10 +301,10 @@ fn current_thread_cpu_100ns() -> u64 {
         if unsafe { GetThreadTimes(GetCurrentThread(), &mut c, &mut e, &mut k, &mut u) } != 0 {
             let kt = (u64::from(k.dwHighDateTime) << 32) | u64::from(k.dwLowDateTime);
             let ut = (u64::from(u.dwHighDateTime) << 32) | u64::from(u.dwLowDateTime);
-            return kt + ut;
+            return kt.checked_add(ut);
         }
     }
-    0
+    None
 }
 
 fn current_tid() -> u32 {
@@ -742,12 +748,14 @@ pub extern "system" fn XApuGetResultCount(handle: *mut Connection, total: *mut u
         }
         d.last_poll = Some(now);
         d.polls += 1;
+        // Rust's thread ID distinguishes thread lifetimes even if a Windows TID is reused.
+        d.mixer_cpu.observe(std::thread::current().id());
         let span = now.duration_since(d.window_start).as_secs_f64();
         if span >= 2.5 {
             let cpu_now = current_thread_cpu_100ns();
-            let cpu_ms = cpu_now.saturating_sub(d.last_cpu_100ns) as f64 / 10_000.0;
-            d.last_cpu_100ns = cpu_now;
-            let cpu_pct = cpu_ms / (span * 10.0);
+            let cpu = d.mixer_cpu.sample(Instant::now(), cpu_now);
+            let cpu_ms = cpu.map(|(ms, _)| format!("{ms:.0}"));
+            let cpu_pct = cpu.map(|(_, pct)| format!("{pct:.1}%"));
             let dsp_cmds = DSP_DIAG_CMDS.swap(0, Ordering::Relaxed);
             let dsp_us = DSP_DIAG_US.swap(0, Ordering::Relaxed);
             let dsp_max_us = DSP_DIAG_MAX_US.swap(0, Ordering::Relaxed);
@@ -755,8 +763,8 @@ pub extern "system" fn XApuGetResultCount(handle: *mut Connection, total: *mut u
                 span_s = format_args!("{span:.2}"),
                 mixer_hz = format_args!("{:.1}", d.polls as f64 / span),
                 polls = d.polls,
-                cpu_ms = format_args!("{cpu_ms:.0}"),
-                cpu_pct = format_args!("{cpu_pct:.1}%"),
+                cpu_ms = %cpu_ms.as_deref().unwrap_or("n/a"),
+                cpu_pct = %cpu_pct.as_deref().unwrap_or("n/a"),
                 mixer_tid = tid,
                 opus_tid = d.opus_tid,
                 gap_max_ms = format_args!("{:.2}", d.gap_max_us as f64 / 1000.0),

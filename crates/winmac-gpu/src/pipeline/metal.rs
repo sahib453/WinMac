@@ -69,6 +69,35 @@ pub(crate) struct MetalPipeline {
     /// matching `layout.root.for_stage(v).samplers`), which the converter reads
     /// after that stage's root arguments (0: none).
     pub(crate) static_samplers: Vec<u64>,
+    /// What a render pipeline is made of again for other target formats (`None` for compute).
+    variant_src: Option<VariantSource>,
+    /// Pipelines made for target formats other than the ones the title's pipeline names ([`MetalPipeline::handle_for`]).
+    variants: std::sync::Mutex<std::collections::HashMap<[u64; 8], Handle>>,
+}
+
+/// The parts of a render pipeline that is made again for other target formats.
+struct VariantSource {
+    containers: Vec<Vec<u8>>,
+    /// The pixel program `WINMAC_GLASS_LIMIT` swapped in, tried first, as when the title's pipeline was made.
+    glass: Option<Vec<u8>>,
+    geometry: Option<Vec<u8>>,
+    mesh: bool,
+    targets: RenderTargets,
+    inputs: Vec<VertexInput>,
+}
+
+/// The colour formats a pipeline made for `wanted` is made again with to draw into attachments of `attached`
+/// (0: none): `wanted` with each format both name replaced by the attachment's; `None` where they agree.
+fn retargeted(wanted: &[u64; 8], attached: &[u64; 8]) -> Option<[u64; 8]> {
+    let mut out = *wanted;
+    let mut differs = false;
+    for (o, &a) in out.iter_mut().zip(attached) {
+        if a != 0 && *o != 0 && a != *o {
+            *o = a;
+            differs = true;
+        }
+    }
+    differs.then_some(out)
 }
 
 /// An input layout as the bridge takes it, its slots, and per-vertex
@@ -120,7 +149,8 @@ impl Drop for MetalPipeline {
     // Lists recorded or running may still use it (command buffers keep no
     // references): released frames on (`metal::memory::bury`).
     fn drop(&mut self) {
-        for h in [self.handle, self.depth] {
+        let made: Vec<Handle> = self.variants.get_mut().map(|v| v.values().copied().collect()).unwrap_or_default();
+        for h in [self.handle, self.depth].into_iter().chain(made) {
             if h != 0 {
                 crate::metal::memory::bury(h);
             }
@@ -307,6 +337,50 @@ fn static_glass(mesh: &str, pixel: &str, color: u64, blend: u64) -> bool {
 }
 
 impl MetalPipeline {
+    /// The Metal pipeline to draw with into colour attachments of Metal formats `attached` (0: none): the title's
+    /// own, or, where an attachment's format is not the one the title's pipeline names for it, one made with the
+    /// attachment's. A pipeline made for R10G10B10A2 that draws into an R11G11B10 target stores its output in
+    /// the wrong encoding for the target, so what the target is read back as is noise. Made once for each set
+    /// of formats. `WINMAC_METAL_RT_VARIANTS=0` keeps the title's pipeline.
+    pub(crate) fn handle_for(&self, attached: &[u64; 8]) -> Handle {
+        let Some(src) = &self.variant_src else { return self.handle };
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("WINMAC_METAL_RT_VARIANTS").map_or(true, |v| v != "0")) {
+            return self.handle;
+        }
+        let Some(want) = retargeted(&src.targets.colors, attached) else { return self.handle };
+        let mut made = self.variants.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&h) = made.get(&want) {
+            return h;
+        }
+        let Some(m) = crate::metal::metal() else { return self.handle };
+        let first = match &src.geometry {
+            Some(gs) => Program::Geometry { vertex: &src.containers[0], geometry: gs },
+            None if src.mesh => Program::Mesh(&src.containers[0]),
+            None => Program::Vertex(&src.containers[0]),
+        };
+        let fragment = (src.containers.len() > 1).then(|| src.containers[1].as_slice());
+        let targets = RenderTargets { colors: want, ..src.targets };
+        let made_again = match src.glass.as_deref() {
+            Some(bytes) => m
+                .render_pipeline(first, Some(bytes), &targets, &src.inputs)
+                .or_else(|_| m.render_pipeline(first, fragment, &targets, &src.inputs)),
+            None => m.render_pipeline(first, fragment, &targets, &src.inputs),
+        };
+        let h = match made_again {
+            Ok(p) => {
+                tracing::info!(from = ?src.targets.colors, to = ?want, "metal: a pipeline made again for the formats of the targets it draws into");
+                p.handle
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "metal: a pipeline for other target formats refused");
+                self.handle
+            }
+        };
+        made.insert(want, h);
+        h
+    }
+
     /// A Metal pipeline for one compute shader, or vertex (or mesh) and
     /// pixel shaders with the graphics state `g`; `None` (said once per
     /// reason, counted in [`refused`]) when it cannot be made.
@@ -393,6 +467,8 @@ impl MetalPipeline {
                     vertex_slots: 0,
                     rect_inputs: Vec::new(),
                     static_samplers: compute_samplers,
+                    variant_src: None,
+                    variants: Default::default(),
                 }))
                 }
                 Err(_) if crate::metal::not_cached() => None,
@@ -463,6 +539,7 @@ impl MetalPipeline {
         } else {
             None
         };
+        let geometry_bytes = geometry.clone();
         let result = match glass.as_deref() {
             Some(bytes) => m.render_pipeline(first, Some(bytes), &targets, &inputs).or_else(|error| {
                 // An early cache-only miss is retried at first use. The caller
@@ -502,6 +579,15 @@ impl MetalPipeline {
             vertex_slots,
             rect_inputs,
             static_samplers,
+            variant_src: Some(VariantSource {
+                containers: containers.clone(),
+                glass: glass.clone(),
+                geometry: geometry_bytes,
+                mesh: is_mesh,
+                targets,
+                inputs: inputs.clone(),
+            }),
+            variants: Default::default(),
         }))
     }
 }
@@ -552,6 +638,19 @@ mod tests {
         assert_eq!(write_mask(0xf), 0xf);
         assert_eq!(write_mask(1), 8, "red");
         assert_eq!(write_mask(8), 1, "alpha");
+    }
+
+    /// A pipeline is made again only where an attachment's format is not the one the pipeline names, and only for
+    /// attachments that are there: R10G10B10A2 (90) drawing into R11G11B10 (92).
+    #[test]
+    fn a_pipeline_follows_the_formats_of_its_attachments() {
+        let wanted = [90, 70, 0, 0, 0, 0, 0, 0];
+        assert_eq!(retargeted(&wanted, &[90, 70, 0, 0, 0, 0, 0, 0]), None);
+        assert_eq!(retargeted(&wanted, &[0; 8]), None, "no attachments open");
+        assert_eq!(retargeted(&wanted, &[92, 70, 0, 0, 0, 0, 0, 0]), Some([92, 70, 0, 0, 0, 0, 0, 0]));
+        // An attachment the pipeline names no target for is left to the pass.
+        assert_eq!(retargeted(&wanted, &[90, 70, 53, 0, 0, 0, 0, 0]), None);
+        assert_eq!(retargeted(&wanted, &[90, 92, 0, 0, 0, 0, 0, 0]), Some([90, 92, 0, 0, 0, 0, 0, 0]));
     }
 
     #[test]

@@ -1,0 +1,78 @@
+#!/bin/bash
+# Run after Build Launcher.command. Exercise the bundled installer offline.
+set -euo pipefail
+cd "$(dirname "$0")/../../.."
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+script="$PWD/WinMac.app/Contents/Resources/update.sh"
+version=$(plutil -extract CFBundleShortVersionString raw WinMac.app/Contents/Info.plist)
+stage="$work/WinMac"
+live="$work/old installation"
+mkdir -p "$stage/tools/macos" "$live/WinMac.app" "$live/target" "$live/tools"
+cp -R WinMac.app "$stage/"
+cp setup.sh .winmac-root "$stage/"
+cp tools/macos/repro-native.sh "$stage/tools/macos/"
+cp setup.sh .winmac-root "$live/"
+touch "$live/WinMac.app/old" "$live/tools/local" "$live/winmac.toml" "$live/target/save"
+if command -v x86_64-w64-mingw32-gcc >/dev/null; then
+    cp tools/macos/metal-bridge.sh "$stage/tools/macos/"
+    mkdir -p "$stage/tools/metal/"{bridge,frame-replay}
+    cp tools/metal/frame-replay/frame-capture.h "$stage/tools/metal/frame-replay/"
+    cp tools/metal/bridge/{shadow-blur,hair-exchange}.h "$stage/tools/metal/bridge/"
+    mkdir "$live/target/metal"
+    # An installed FSR 4 bridge is built again too (where its runtime folder is on this Mac).
+    if [[ -d "$HOME/Library/Application Support/fsr4-native-macos/src" ]]; then
+        mkdir -p "$stage/tools/macos/fsr4" "$live/target/metal-fsr4/x86_64-windows"
+        cp tools/macos/fsr4/build.sh "$stage/tools/macos/fsr4/"
+        echo old > "$live/target/metal-fsr4/x86_64-windows/winmac_metal.dll"
+    fi
+fi
+ditto -c -k --keepParent "$stage" "$work/update.zip"
+if bash "$script" "$live" "$work/update.zip" "v$version"0; then exit 1; fi
+test -f "$live/WinMac.app/old"
+test ! -e "$live/.winmac-update"
+# Force a failure after the application has been replaced.
+chflags uchg "$live/setup.sh"
+trap 'chflags nouchg "$live/setup.sh"; rm -rf "$work"' EXIT
+if bash "$script" "$live" "$work/update.zip" "v$version"; then exit 1; fi
+chflags nouchg "$live/setup.sh"
+test -f "$live/WinMac.app/old"
+test ! -e "$live/.winmac-update"
+bash "$script" "$live" "$work/update.zip" "v$version"
+codesign --verify --strict "$live/WinMac.app"
+test -x "$live/tools/macos/repro-native.sh"
+test -f "$live"/.winmac-backup-*/files/tools/local
+test -f "$live/winmac.toml"
+test -f "$live/target/save"
+if [[ -d $live/target/metal ]]; then
+    test -s "$live/target/metal/x86_64-unix/winmac_metal.so"
+    test -s "$live/target/metal/x86_64-windows/winmac_metal.dll"
+fi
+if [[ -d $live/target/metal-fsr4 ]]; then
+    test -s "$live/target/metal-fsr4/x86_64-unix/winmac_metal.so"
+    [[ $(wc -c < "$live/target/metal-fsr4/x86_64-windows/winmac_metal.dll") -gt 1000 ]]
+fi
+
+# Redirect the official fetch to a local tag and verify clean and dirty checkouts.
+export GIT_CONFIG_GLOBAL="$work/gitconfig" GIT_CONFIG_NOSYSTEM=1
+git config --global user.email test@example.invalid
+git config --global user.name Test
+repo="$work/repo"
+git init -q "$repo"
+cp setup.sh .winmac-root "$repo/"
+git -C "$repo" add setup.sh .winmac-root
+git -C "$repo" commit -qm base
+git clone -q "$repo" "$work/checkout"
+mkdir "$work/checkout/WinMac.app"
+touch "$repo/new"
+git -C "$repo" add new
+git -C "$repo" commit -qm release
+git -C "$repo" tag "v$version"
+git config --global url."$repo".insteadOf https://github.com/sahib453/WinMac.git
+echo '# edit' >> "$work/checkout/setup.sh"
+if bash "$script" "$work/checkout" "$work/update.zip" "v$version"; then exit 1; fi
+test ! -e "$work/checkout/new"
+git -C "$work/checkout" restore setup.sh
+bash "$script" "$work/checkout" "$work/update.zip" "v$version"
+test -f "$work/checkout/new"
+codesign --verify --strict "$work/checkout/WinMac.app"

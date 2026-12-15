@@ -1709,7 +1709,11 @@ fn the_devices_memory_is_told_with_its_heap_pools() {
     let plain = m.memory(0, false);
     assert!(plain.working_set >= 1 << 30, "the working set: {plain:?}");
     assert!(plain.allocated >= 16 << 20, "allocated: {plain:?}");
-    assert_eq!([plain.tex, plain.tex_used, plain.rt, plain.rt_used, plain.buf, plain.buf_used], [0; 6], "no detail was asked for");
+    assert_eq!(
+        [plain.tex, plain.tex_used, plain.rt, plain.rt_used, plain.buf, plain.buf_used, plain.resident],
+        [0; 7],
+        "no detail was asked for"
+    );
     let detail = m.memory(0, true);
     assert_eq!(detail.working_set, plain.working_set);
     assert!(detail.tex_used >= 16 << 20 && detail.tex >= detail.tex_used, "the held texture's heap: {detail:?}");

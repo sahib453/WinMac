@@ -212,13 +212,25 @@ impl Drop for Hosted {
     }
 }
 
+/// Hide finer levels retained by a shrink, preserving the requested end.
+pub(crate) fn visible_levels(level: u32, levels: u32, first: u32) -> (u32, u32) {
+    (level.max(first), levels.saturating_sub(first.saturating_sub(level)).max(1))
+}
+
+#[test]
+fn a_reused_chain_hides_dropped_levels() {
+    assert_eq!(visible_levels(0, 6, 2), (2, 4));
+    assert_eq!(visible_levels(0, 1, 2), (2, 1));
+    assert_eq!(visible_levels(3, 2, 2), (3, 2));
+}
+
 /// A heap slot made at a handle: the record key it was made from and its
 /// view (resource description, view description with the handle).
 type Slot = (u64, [u32; 14], [u32; 16]);
 
 #[derive(Default)]
 struct Entry {
-    shown: Option<Arc<Hosted>>,
+    shown: Option<(Arc<Hosted>, u32)>,
     /// mac: the frame (plus one) a slot was first made null at this handle while it showed nothing; 0: none.
     first_null: u64,
     /// mac: which texture of the title's the handle's levels are (its mip file's path hash and texinfo index), 0
@@ -313,18 +325,22 @@ pub(crate) fn take_null_waits() -> [u64; 5] {
 /// a handle that shows none yet gets the texture another handle of the same texture of the title's shows (another
 /// level set of it), and says so (the third value).
 #[cfg(windows)]
-pub(crate) fn shown_and_ident(handle: u64, stand_in: bool) -> (Option<Arc<MetalTexture>>, u64, bool) {
+pub(crate) fn shown_and_ident(handle: u64, stand_in: bool) -> (Option<(Arc<MetalTexture>, u32)>, u64, bool) {
+    let visible = |e: &Entry| {
+        let (h, first) = e.shown.as_ref()?;
+        Some((h.texture()?.clone(), if *first > h.first { *first } else { 0 }))
+    };
     with_registry(|r| {
         let Some(e) = r.get(&handle) else { return (None, 0, false) };
         let ident = e.ident;
-        if let Some(t) = e.shown.as_ref().and_then(|h| h.texture().cloned()) {
+        if let Some(t) = visible(e) {
             return (Some(t), ident, false);
         }
         if !stand_in || ident == 0 {
             return (None, ident, false);
         }
         let other = with_by_ident(|b| b.get(&ident).copied());
-        let t = other.filter(|&o| o != handle).and_then(|o| r.get(&o)?.shown.as_ref()?.texture().cloned());
+        let t = other.filter(|&o| o != handle).and_then(|o| visible(r.get(&o)?));
         let stood = t.is_some();
         (t, ident, stood)
     })
@@ -358,7 +374,81 @@ pub(crate) fn drain(stream: &mut Stream) -> Vec<Staging> {
         crate::mips::line(frame - last);
     }
     crate::mips::submission();
-    let ops = crate::mips::take();
+    static LIMIT: OnceLock<std::time::Duration> = OnceLock::new();
+    let limit = *LIMIT.get_or_init(|| {
+        let ms = std::env::var("WINMAC_MIPS_DRAIN_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        std::time::Duration::from_millis(ms)
+    });
+    if limit.is_zero() {
+        return record(stream, crate::mips::take());
+    }
+
+    // Submissions are serialized by the queue. Workers append to OPS while
+    // we record, so never hold its lock across texture or descriptor work.
+    static BUDGET: Mutex<Budget> = Mutex::new(Budget::new());
+    let mut budget = BUDGET.lock().unwrap_or_else(|e| e.into_inner());
+    let start = std::time::Instant::now();
+    if !budget.begin(frame, limit, start) {
+        return Vec::new();
+    }
+    let mut ops = crate::mips::take().into_iter();
+    let staging = record(stream, std::iter::from_fn(|| {
+        if ops.len() == 0 || !budget.allow(start.elapsed(), limit) {
+            return None;
+        }
+        ops.next()
+    }));
+    budget.finish(start.elapsed(), ops.len());
+    if ops.len() != 0 {
+        DEFERRED.fetch_add(ops.len() as u64, Relaxed);
+        crate::mips::put_back(ops.collect());
+    }
+    staging
+}
+
+static DEFERRED: AtomicU64 = AtomicU64::new(0);
+
+/// Charge CPU encoding time across all submissions in a frame. Always
+/// finish the previous tail first, even if it exceeds the next allowance.
+/// During loading, presents can stop. Reopen after 50 ms in that case.
+struct Budget {
+    frame: u64,
+    since: Option<std::time::Instant>,
+    spent: std::time::Duration,
+    owed: usize,
+}
+
+impl Budget {
+    const fn new() -> Self {
+        Self { frame: 0, since: None, spent: std::time::Duration::ZERO, owed: 0 }
+    }
+
+    fn begin(&mut self, frame: u64, limit: std::time::Duration, now: std::time::Instant) -> bool {
+        if self.frame != frame || self.since.is_none_or(|t| now.duration_since(t).as_millis() >= 50) {
+            self.frame = frame;
+            self.since = Some(now);
+            self.spent = std::time::Duration::ZERO;
+        }
+        self.spent < limit
+    }
+
+    fn allow(&mut self, elapsed: std::time::Duration, limit: std::time::Duration) -> bool {
+        if self.owed > 0 {
+            self.owed -= 1;
+            true
+        } else {
+            self.spent + elapsed < limit
+        }
+    }
+
+    fn finish(&mut self, elapsed: std::time::Duration, remaining: usize) {
+        self.spent += elapsed;
+        self.owed = remaining;
+    }
+}
+
+#[cfg(windows)]
+fn record(stream: &mut Stream, ops: impl IntoIterator<Item = Op>) -> Vec<Staging> {
     let mut staging = Vec::new();
     let mut remade = 0u64;
     for op in ops {
@@ -379,7 +469,7 @@ pub(crate) fn drain(stream: &mut Stream) -> Vec<Staging> {
                     }
                 }
             }
-            Op::Shows { handle, hosted } => {
+            Op::Shows { handle, first, hosted } => {
                 // Made here if no read needed it (a change of kept levels
                 // alone), so that the slots find it.
                 let _ = hosted.texture();
@@ -393,7 +483,7 @@ pub(crate) fn drain(stream: &mut Stream) -> Vec<Staging> {
                         if e.ident != 0 {
                             with_by_ident(|b| b.insert(e.ident, handle));
                         }
-                        e.shown = Some(hosted);
+                        e.shown = Some((hosted, first));
                         e.slots.iter().map(|(&at, &slot)| (at, slot)).collect()
                     }
                 });
@@ -430,10 +520,11 @@ pub(crate) fn figures() -> String {
     let (made, gone) = (MADE.load(Relaxed), GONE.load(Relaxed));
     let (made_bytes, gone_bytes) = (MADE_BYTES.load(Relaxed), GONE_BYTES.load(Relaxed));
     format!(
-        "the handles' textures since the start: {made} made, {gone} gone, {} standing with {:.1} MiB; Metal made none for {}",
+        "the handles' textures since the start: {made} made, {gone} gone, {} standing with {:.1} MiB; Metal made none for {}, mip operations deferred {}",
         made.saturating_sub(gone),
         made_bytes.saturating_sub(gone_bytes) as f64 / (1 << 20) as f64,
         NOT_MADE.load(Relaxed),
+        DEFERRED.load(Relaxed),
     )
 }
 
@@ -478,4 +569,26 @@ mod tests {
         // Other tests may add to the counts meanwhile: at least these.
         assert!(w[0] >= 1 && w[1] >= 1 && w[2] >= 2 && w[3] >= 2 && w[4] >= 2, "{w:?}");
     }
+}
+
+#[test]
+fn mip_budget_spans_submissions_and_guarantees_progress() {
+    use std::time::{Duration, Instant};
+    let ms = Duration::from_millis;
+    let now = Instant::now();
+    let mut b = Budget::new();
+    assert!(b.begin(0, ms(4), now));
+    b.finish(ms(3), 0);
+    assert!(b.begin(0, ms(4), now + ms(5)));
+    assert!(!b.allow(ms(1), ms(4)));
+    b.finish(ms(1), 2);
+    assert!(!b.begin(0, ms(4), now + ms(8)));
+    assert!(b.begin(1, ms(4), now + ms(16)));
+    assert!(b.allow(ms(5), ms(4)));
+    assert!(b.allow(ms(6), ms(4)));
+    assert!(!b.allow(ms(7), ms(4)));
+    b.finish(ms(7), 1);
+    assert!(!b.begin(1, ms(4), now + ms(30)));
+    assert!(b.begin(1, ms(4), now + ms(66)));
+    assert!(b.allow(ms(5), ms(4)));
 }

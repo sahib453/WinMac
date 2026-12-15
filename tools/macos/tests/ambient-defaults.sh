@@ -16,6 +16,22 @@ printf '%s/%s/%s/%s/%s/%s\n' "${WINMAC_METAL_AMBIENT_DEPTH_CACHE-unset}" "$WINMA
 STUB
 chmod +x "$dir/winmac.sh"
 
+check_lighting() {
+    expected=$1
+    shift
+    env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin "$@" bash "$dir/repro-native.sh" test.exe > /dev/null 2>"$fixture/log"
+    grep -Fxq "play-main-mac.sh: selected lighting: $expected" "$fixture/log" || {
+        cat "$fixture/log" >&2
+        exit 1
+    }
+}
+check_lighting 'stand-in (default). Use RAYS=1 for bundled hardware rays.'
+check_lighting 'stand-in (RAYS=0)' RAYS=0
+check_lighting 'compute (RAYS=compute)' RAYS=compute
+check_lighting hardware RAYS=1
+check_lighting hybrid RAYS=hybrid
+check_lighting hardware WINMAC_SHADER_REPLACE_DIR="$fixture"
+
 check() {
     expected=$1
     shift

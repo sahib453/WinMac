@@ -75,6 +75,8 @@ pub fn run(
     winmac_hle::modules::fidelityfx::use_host_dir(cfg.fidelityfx_dir.as_deref());
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = winmac_loader::prepare(&original)?;
+    // Which build this is, for what is known about one build only (the controls).
+    let build = blake3::hash(&original).to_hex();
     // The user's title profile, checked against this executable before the
     // image is mapped and any hook placed (winmac_core::profile). Nothing
     // reads it yet.
@@ -122,6 +124,52 @@ pub fn run(
     drop(prepared);
     winmac_hle::runtime::set_main_image(image.base());
     winmac_hle::runtime::set_image_path(image.base(), exe);
+    // Driving keys and direct mouse look (supported build only). No title thread runs yet.
+    let xbox = winmac_hle::modules::gameinput::xbox_layout();
+    if !xbox {
+        // SAFETY: `image` is the mapped title.
+        unsafe { winmac_hle::modules::title_controls::install(&build, image.base()) };
+    }
+    // Only this build has known icon movie offsets. Controller styles also work with legacy keys.
+    use winmac_game::prompts::{self, Style, hook};
+    const PROMPTS_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    let style = match std::env::var("WINMAC_PROMPTS").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+        "xbox" => None,
+        "ps5" | "ps4" | "playstation" => Some(Style::PlayStation),
+        "nintendo" | "switch" => Some(Style::Nintendo),
+        _ => winmac_hle::modules::gameinput::bound_keys().map(|(keys, menu)| {
+            prompts::use_bound_keys(keys, menu);
+            if let Some(spin) = winmac_hle::modules::gameinput::spin_key() {
+                prompts::use_spin_key(spin);
+            }
+            Style::KeyCaps
+        }),
+    };
+    if !xbox && build.as_str() == PROMPTS_BUILD && let Some(style) = style {
+        let offsets = prompts::HookOffsets {
+            movie_address_builder: prompts::PointerOffset(0x62f_3388),
+            string_assign: prompts::CodeOffset(0xeb_ba60),
+            class_lookup: prompts::CodeOffset(0x58f_2b90),
+            // push rsi; push rdi; push rbx; sub rsp, 0x60
+            class_lookup_entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x60],
+        };
+        let mut styles = vec![style];
+        if style == Style::KeyCaps {
+            styles.push(Style::MenuKeys);
+        }
+        let pick = move || {
+            Some(if style == Style::KeyCaps && winmac_hle::modules::gameinput::menu_prompts() {
+                Style::MenuKeys
+            } else {
+                style
+            })
+        };
+        // SAFETY: the mapped, bound title image of that build; no title thread runs yet.
+        match unsafe { hook::install(&image, offsets, styles, Box::new(pick)) } {
+            Ok(()) => println!("prompts        {style:?}: hook placed"),
+            Err(refused) => println!("prompts        {style:?}: {refused}"),
+        }
+    }
     // mac, diagnostics: every thread's stack while a frame is overdue
     // (`WINMAC_METAL_HITCH_STACKS` with `WINMAC_METAL_HITCH_MS`; off unless set).
     winmac_gpu::watch_hitches(winmac_loader::dump_stacks_now);
@@ -478,6 +526,10 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(0);
     }
+    // The supported build's range allocator and rain height range races
+    // (`WINMAC_RANGE_FIX`, `WINMAC_RAIN_RANGE_FIX`).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::title_fixes::install(title_hash.as_str(), image.base()) };
     // mac (`WINMAC_METAL_RT=1`): the title's calls into its ray-tracing structure
     // builder are observed.
     if winmac_hle::bvh::wanted() {

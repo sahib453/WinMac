@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 
 struct Option: Identifiable {
     let id: String
@@ -10,9 +11,11 @@ struct Option: Identifiable {
         case "WINMAC_CONSOLE": "Series S (default)"
         case "WINMAC_METAL_ASPECT_16_9": "Fit 16:9 (default)"
         case "WINMAC_UPSCALER_MODE": "Balanced (58%)"
+        case "WINMAC_FIDELITYFX_METALFX": "FSR 4 Lite (default)"
         case "WINMAC_OUTPUT": "Game default"
         case "RAYS": "Automatic"
         case "WINMAC_PREWARM": "Automatic (default)"
+        case "WINMAC_KEYMAP": "PC (default)"
         case "WINMAC_KEYS": "On (default)"
         default: "Default"
         }
@@ -36,9 +39,15 @@ let quick = [
 let renderQuality = Option("UPSCALER_MODE", "Render quality",
     "quality:Quality|" + (59...66).map { "\($0)%" }.joined(separator: "|"),
     "Balanced (58%) is the default. Quality uses the game’s original render size.")
+// The "fsr4-" values are the launcher's own: the game gets the temporal path with WINMAC_FSR4 and WINMAC_FSR4_MODE
+// (tools/macos/fsr4). Unset is FSR 4 Lite on M5 and MetalFX temporal on M1 to M4, where FSR 4 is experimental and
+// "fsr4-lite" asks for it. Where the optional FSR 4 bridge is not installed, MetalFX temporal upscales.
+let upscaler = Option("FIDELITYFX_METALFX", "Upscaler",
+    "fsr4-lite:FSR 4 Lite|fsr4-lite-pixfix:FSR 4 Lite + pixel fix|fsr4-full:FSR 4.1.1 full model|fsr4-full-exact:FSR 4.1.1 full, exact math|fsr4-full-lossy:FSR 4.1.1 full, lossy|temporal:MetalFX temporal|spatial:MetalFX spatial|bilinear:Bilinear|0:Game",
+    "FSR 4 needs its optional component (System → FSR 4 upscaler → Install) and 1920 × 1080 output. Without the bridge, MetalFX temporal upscales. The full models cost more GPU time than Lite.")
 let display = [
     renderQuality,
-    Option("FIDELITYFX_METALFX", "Upscaler", "temporal:MetalFX temporal|spatial:MetalFX spatial|bilinear:Bilinear|0:Game"),
+    upscaler,
     Option("METALFX_FG", "Frame generation", "1:On|0:Off", "Requires macOS 26 and MetalFX temporal."),
     Option("METALFX_FG_CLEAN", "Motion clean-up"),
     Option("METAL_ASPECT_16_9", "Aspect ratio", "0:Stretch to fill", "Fit keeps the picture in proportion with black bars where needed. Stretch fills the window or fullscreen display."),
@@ -59,8 +68,13 @@ let world = [
     Option("DRAW_SCALE", "Draw distance", percentages(20))
 ]
 let inputOptions = [
+    Option("KEYMAP", "Control layout", "pc:PC|xbox:Xbox (pre-PR #21)|legacy:Legacy",
+           "Xbox restores the original controls and icons. Change layouts before launching."),
     Option("KEYS", "Press Enter on startup", ":Off", "By default, presses Enter after 20, 30 and 40 seconds."),
-    Option("KEYMAP", "Keyboard layout", "pc:PC|legacy:Legacy"),
+    Option("PROMPTS", "Button prompts", "keyboard:Keyboard|xbox:Xbox|playstation:PlayStation|nintendo:Nintendo",
+           "Default uses keyboard prompts on PC and Xbox on Legacy. Custom icons require a supported game build. Keyboard icons use the PC layout."),
+    Option("HOST_PADS", "Game controllers", "1:On|0:Off", "Pair a DualSense, Xbox or other SDL-compatible controller with macOS before play."),
+    Option("ONE_PAD", "Combine keyboard and controllers", "1:On|0:Off", "On by default. Turn off to expose separate controllers."),
     Option("MOUSE_PAD", "Mouse look"),
     Option("MOUSE_SENS", "Mouse speed", "0.5|0.75|1|1.25|1.5|1.75|2|2.5|3"),
     Option("MOUSE_DEADZONE", "Mouse dead zone", "0|0.05|0.1|0.15|0.2|0.25|0.3"),
@@ -107,6 +121,47 @@ struct Settings: Codable {
 
     var hardwareRays: Bool { values["RAYS"] == "1" }
 
+    /// The Upscaler menu says what will run: without the optional FSR 4 component, MetalFX temporal upscales
+    /// whatever FSR 4 choice is saved, so the default is named for it and the FSR 4 choices cannot be picked.
+    func upscalerDefault(fsrInstalled: Bool) -> String {
+        fsrInstalled && Self.fsrNative ? upscaler.defaultLabel : "MetalFX temporal (default)"
+    }
+
+    func upscalerLabel(_ value: String, _ label: String, fsrInstalled: Bool) -> String {
+        guard value.hasPrefix("fsr4-") else { return label }
+        return !fsrInstalled ? label + " (not installed)" : Self.fsrNative ? label : label + " (experimental)"
+    }
+
+    func upscalerHint(fsrInstalled: Bool) -> String {
+        let saved = values[upscaler.id]?.hasPrefix("fsr4-") == true
+        if fsrInstalled {
+            if Self.fsrNative { return upscaler.hint }
+            return "FSR 4 is experimental on M1 to M4: it costs more GPU time than on M5 and needs 1920 × 1080 output. "
+                + (saved ? "If it cannot start, MetalFX temporal upscales." : "MetalFX temporal is the default here.")
+        }
+        return (saved ? "FSR 4 is not installed, so MetalFX temporal upscales instead of this choice. " : "MetalFX temporal upscales. ")
+            + "To use FSR 4, which keeps thin details steady in motion, install it on System → FSR 4 upscaler."
+            + (Self.fsrNative ? "" : " It is experimental on M1 to M4.")
+    }
+
+    /// Whether the GPU runs FSR 4 on the port's tensor kernels (Apple GPU family 10, M5). M1 to M4 run its slower
+    /// simdgroup kernels, measured on one M3 Max only: FSR 4 is experimental there and MetalFX temporal stays the
+    /// default. A variable so that the launcher test covers both cases on any Mac.
+    static var fsrNative = MTLCreateSystemDefaultDevice().map { device in
+        MTLGPUFamily(rawValue: 1010).map(device.supportsFamily) ?? false
+    } ?? false
+
+    /// The Upscaler choices this Mac lists: on M5 the default is FSR 4 Lite already.
+    var upscalerChoices: [(String, String)] {
+        upscaler.choices.filter { !Self.fsrNative || $0.0 != "fsr4-lite" }
+    }
+
+    /// The FSR 4 model asked for (a `WINMAC_FSR4_MODE`), or nil for another upscaler. Unset is FSR 4 Lite on M5.
+    var fsrMode: String? {
+        let choice = values[upscaler.id] ?? (Self.fsrNative ? "fsr4-lite" : "temporal")
+        return choice.hasPrefix("fsr4-") ? String(choice.dropFirst(5)) : nil
+    }
+
     var lightingHint: String {
         switch values["RAYS"] {
         case "0": "Usually fastest overall. Even fill lighting without ray tracing."
@@ -124,15 +179,24 @@ struct Settings: Codable {
                         "WINMAC_RAY_SKIP", "WINMAC_AMBIENT", "WINMAC_ALPHA_LIGHT"] : []
     }
 
+    /// MetalFX frame generation needs macOS 26. A variable so that the launcher test covers both cases on any Mac.
+    static var frameGeneration = ProcessInfo.processInfo.isOperatingSystemAtLeast(
+        .init(majorVersion: 26, minorVersion: 0, patchVersion: 0))
+
+    var xboxLayout: Bool { values["WINMAC_KEYMAP"] == "xbox" }
+
     var active: [Option] {
         var options = quick + display + world + inputOptions + memoryOptions
+        if xboxLayout {
+            options.removeAll { ["WINMAC_PROMPTS", "WINMAC_ONE_PAD"].contains($0.id) }
+        }
         switch values["RAYS"] {
         case "compute": options += compute
         case "hybrid": options += hybrid
         default: break
         }
-        if !ProcessInfo.processInfo.isOperatingSystemAtLeast(.init(majorVersion: 26, minorVersion: 0, patchVersion: 0))
-            || (values["WINMAC_FIDELITYFX_METALFX"] ?? "temporal") != "temporal" {
+        if !Self.frameGeneration
+            || (fsrMode == nil && values[upscaler.id] ?? "temporal" != "temporal") {
             options.removeAll { $0.id.hasPrefix("WINMAC_METALFX_FG") }
         }
         if values["WINMAC_METALFX_FG"] == "0" { options.removeAll { $0.id == "WINMAC_METALFX_FG_CLEAN" } }
@@ -146,6 +210,16 @@ struct Settings: Codable {
         if !folder.isEmpty { result["WINMAC_GAME_DIR"] = "Z:" + folder.replacingOccurrences(of: "/", with: "\\") }
         if keepLog { result["WINMAC_METAL_HITCH_MS"] = "100" }
         result.merge(extra.filter { $0.key == "WINEMSYNC" || Self.validCustomKey($0.key) }) { _, new in new }
+        // FSR 4 takes MetalFX temporal's place on the same inputs, and frame generation works from them as before.
+        if let mode = fsrMode {
+            result[upscaler.id] = "temporal"
+            result["WINMAC_FSR4"] = "412"
+            result["WINMAC_FSR4_MODE"] = mode
+        }
+        if xboxLayout {
+            result["WINMAC_PROMPTS"] = "xbox"
+            result["WINMAC_ONE_PAD"] = "0"
+        }
         result["WINMAC_GPU"] = "metal"
         if hardwareRays {
             result["RAYS_PLUS"] = "1"
@@ -179,7 +253,62 @@ struct Settings: Codable {
         }
         if exe.isEmpty || !exe.lowercased().hasSuffix(".exe") { return "Choose your game’s .exe file." }
         if folder.isEmpty { return "Choose your game folder." }
-        return nil
+        return executableProblem()
+    }
+
+    /// Quick header check before launch. The loader still validates the PE image.
+    private func executableProblem() -> String? {
+        let choose = "Choose the 64-bit x86 (AMD64 PE32+) .exe from your game dump."
+        let malformed = "The selected .exe has a missing or damaged PE header. " + choose
+        let unreadable = "Could not read the selected .exe. Check its permissions or choose another file."
+
+        // Nonblocking open avoids waiting on a FIFO. Inspect the opened file so symlinks still work.
+        let fd = open(exe, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return unreadable }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { return unreadable }
+        guard (info.st_mode & S_IFMT) == S_IFREG else {
+            return "Choose a regular file for the game .exe."
+        }
+
+        let dosSize = 64
+        let coffEnd = 24  // PE signature (4 bytes) and COFF header (20 bytes).
+        let prefixSize = coffEnd + 2  // Include the optional header magic.
+        func word(_ bytes: Data, at offset: Int) -> UInt16 {
+            UInt16(bytes[offset]) | (UInt16(bytes[offset + 1]) << 8)
+        }
+
+        do {
+            guard let dos = try file.read(upToCount: dosSize), dos.count == dosSize,
+                  word(dos, at: 0) == 0x5a4d else { return malformed }
+            // e_lfanew is a signed 32-bit offset. Widen before doing any offset arithmetic.
+            let peOffset = Int64(word(dos, at: 0x3c)) | (Int64(word(dos, at: 0x3e)) << 16)
+            guard peOffset >= Int64(dosSize), peOffset <= Int64(Int32.max),
+                  peOffset + Int64(prefixSize) <= info.st_size else { return malformed }
+            try file.seek(toOffset: UInt64(peOffset))
+            guard let pe = try file.read(upToCount: prefixSize), pe.count == prefixSize,
+                  pe.prefix(4).elementsEqual([0x50, 0x45, 0, 0]) else { return malformed }
+
+            let optionalSize = Int64(word(pe, at: 20))
+            guard optionalSize >= 2, peOffset + Int64(coffEnd) + optionalSize <= info.st_size else {
+                return malformed
+            }
+            let magic = word(pe, at: coffEnd)
+            if magic == 0x010b { return "This game .exe is 32-bit (PE32). " + choose }
+            // The fixed PE32+ optional header is 112 bytes, before any data-directory entries.
+            guard magic == 0x020b, optionalSize >= 112 else { return malformed }
+
+            let machine = word(pe, at: 4)
+            if machine == 0xaa64 { return "This game .exe uses ARM64. " + choose }
+            guard machine == 0x8664 else {
+                return String(format: "This game .exe uses an unsupported CPU architecture (0x%04X). ", machine) + choose
+            }
+            return nil
+        } catch {
+            return unreadable
+        }
     }
 
     func process(root: URL, prepareRecent: Bool = false) -> Process {
@@ -199,6 +328,49 @@ struct Settings: Codable {
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:\(NSHomeDirectory())/.cargo/bin:" + (env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")
         return env
+    }
+
+    /// Where tools/macos/fsr4/install.sh downloads the FSR 4 runtime: WinMac's own folder, since the port's own
+    /// app keeps another version in `fsr4-native-macos` beside it.
+    static let fsrDownload = URL(fileURLWithPath: NSHomeDirectory())
+        .appendingPathComponent("Library/Application Support/WinMac/fsr4-native-macos-v3.2")
+
+    /// The runtime folder the FSR 4 bridge was built against: install.sh notes it beside the bridge. An install
+    /// from before that used the port's folder.
+    static func fsrRuntime(root: URL) -> URL {
+        let noted = (try? String(contentsOf: root.appendingPathComponent("target/metal-fsr4/fsr4-root"), encoding: .utf8))?
+            .split(separator: "\n").first.map(String.init) ?? ""
+        return noted.hasPrefix("/") ? URL(fileURLWithPath: noted)
+            : URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support/fsr4-native-macos")
+    }
+
+    /// Whether the optional FSR 4 upscaler is ready: its bridge in the checkout and its runtime folder.
+    static func fsrInstalled(root: URL, runtime: URL? = nil) -> Bool {
+        let fm = FileManager.default
+        let runtime = runtime ?? fsrRuntime(root: root)
+        // A bridge older than its sources is refused by repro-native.sh, so it does not count as installed.
+        let dll = root.appendingPathComponent("target/metal-fsr4/x86_64-windows/winmac_metal.dll")
+        func modified(_ url: URL) -> Date? { (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date }
+        if let built = modified(dll) {
+            for source in ["tools/macos/metal-bridge.sh", "tools/macos/fsr4/build.sh"] {
+                if let changed = modified(root.appendingPathComponent(source)), changed > built { return false }
+            }
+        }
+        return fm.fileExists(atPath: dll.path)
+            && fm.fileExists(atPath: root.appendingPathComponent("target/metal-fsr4/x86_64-unix/winmac_metal.so").path)
+            && fm.fileExists(atPath: runtime.appendingPathComponent("build/fsr412_native_1080").path)
+    }
+
+    /// The optional FSR 4 install (System page): downloads the port's release, compiles its graphs, builds its bridge.
+    static func fsrProcess(root: URL) -> Process {
+        let p = Process()
+        p.currentDirectoryURL = root
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = [root.appendingPathComponent("tools/macos/fsr4/install.sh").path]
+        var env = baseEnvironment
+        env.removeValue(forKey: "WINMAC_FSR4_ROOT")
+        p.environment = env
+        return p
     }
 
     static func setupProcess(root: URL, dmg: URL?) -> Process {

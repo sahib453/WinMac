@@ -87,7 +87,8 @@ fn quick(value: Option<&str>, default: bool) -> [bool; 2] {
 /// (`winmac_shader::emit::Options::lds_order`,
 /// "Shared LDS"): only with `WINMAC_HALVES_LDS_ORDER=1`. Exact where it
 /// applies; a program it cannot order stays refused, or runs unsynced with
-/// `WINMAC_HALVES_SHARED_LDS=1`.
+/// `WINMAC_HALVES_SHARED_LDS=1`. This global form is only the `=1` setting;
+/// a hash list is read per container by [`lds_order_for`].
 pub(crate) fn lds_order() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -99,6 +100,13 @@ pub(crate) fn lds_order() -> bool {
         }
         on
     })
+}
+
+/// Whether the program in `container` gets the LDS order: with
+/// `WINMAC_HALVES_LDS_ORDER=1`, or when the variable lists its hash.
+pub(crate) fn lds_order_for(container: &[u8]) -> bool {
+    let (all, only) = order_rule("WINMAC_HALVES_LDS_ORDER");
+    all || (!only.is_empty() && only.contains(&blake3::hash(container).to_hex()[..16].to_owned()))
 }
 
 /// Whether a lane read across the two 32-lane halves of a console wave64,
@@ -174,7 +182,8 @@ pub(crate) fn lds_rounds() -> bool {
 /// `WINMAC_HALVES_ORDER=1`. The console wave's lockstep orders such a load
 /// after another lane's store; two 32-lane host waves do not. The programs
 /// that have it are logged at translation either way ("UAV order across
-/// 32-lane halves").
+/// 32-lane halves"). This global form is only the `=1` setting; a hash list
+/// is read per container by [`halves_order_for`].
 pub(crate) fn halves_order() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -397,6 +406,40 @@ fn uav_size_rule() -> &'static (bool, Vec<String>) {
         }
         rule
     })
+}
+
+/// Whether the program in `container` gets the UAV order: with
+/// `WINMAC_HALVES_ORDER=1`, or when the variable lists its hash.
+pub(crate) fn halves_order_for(container: &[u8]) -> bool {
+    let (all, only) = order_rule("WINMAC_HALVES_ORDER");
+    all || (!only.is_empty() && only.contains(&blake3::hash(container).to_hex()[..16].to_owned()))
+}
+
+fn order_rule(name: &'static str) -> (bool, Vec<String>) {
+    static RULES: OnceLock<std::sync::Mutex<std::collections::HashMap<&'static str, (bool, Vec<String>)>>> = OnceLock::new();
+    let map = RULES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut m = map.lock().unwrap_or_else(|e| e.into_inner());
+    m.entry(name)
+        .or_insert_with(|| {
+            let raw = std::env::var(name).ok();
+            let rule = uav_size(raw.as_deref());
+            if rule.0 {
+                tracing::info!(switch = name, "=1: order is attempted in every program that needs it");
+            } else if !rule.1.is_empty() {
+                tracing::info!(switch = name, programs = ?rule.1, "order is attempted in these programs only");
+            } else if raw.as_deref().is_some_and(|v| {
+                let v = v.trim();
+                !v.is_empty() && v != "0"
+            }) {
+                tracing::warn!(
+                    switch = name,
+                    value = ?raw,
+                    "not `1` or a comma list of 16-hex shader hashes; order is off"
+                );
+            }
+            rule
+        })
+        .clone()
 }
 
 /// `WINMAC_UAV_SIZE_LEVEL0`'s rule: `1` is every program; a list of

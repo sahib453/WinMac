@@ -29,6 +29,11 @@ final class Session: ObservableObject {
     init() {
         var saved = (try? JSONDecoder().decode(Settings.self, from: UserDefaults.standard.data(forKey: "settings") ?? Data())) ?? Settings()
         saved.migrateAspectRatio()
+        for id in ["WINMAC_HOST_PADS", "WINMAC_ONE_PAD", "WINMAC_PROMPTS"] {
+            if let value = saved.extra.removeValue(forKey: id) {
+                saved.values[id] = ["ps4", "ps5"].contains(value) ? "playstation" : value
+            }
+        }
         // Older launchers saved Balanced as an explicit menu choice.
         if saved.values[renderQuality.id] == "balanced" { saved.values[renderQuality.id] = nil }
         settings = saved
@@ -87,6 +92,14 @@ final class Session: ObservableObject {
     func setup() {
         guard !running else { return }
         run(Settings.setupProcess(root: root, dmg: dmg), setup: true)
+    }
+
+    var fsrInstalled: Bool { Settings.fsrInstalled(root: root) }
+
+    /// The optional FSR 4 upscaler, from the System page. Its log is kept in bench-logs like setup's.
+    func installFSR() {
+        guard !running else { return }
+        run(Settings.fsrProcess(root: root), setup: true)
     }
 
     private func run(_ p: Process, setup: Bool) {

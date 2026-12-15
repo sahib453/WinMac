@@ -21,7 +21,38 @@ mkdir -p "$out/x86_64-unix" "$out/x86_64-windows"
 so="$out/x86_64-unix/winmac_metal.so"
 dll="$out/x86_64-windows/winmac_metal.dll"
 
-/usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
+# The optional native FSR 4 adapter (WINMAC_BUILD_FSR4=1, tools/macos/fsr4) targets macOS 26. The standard build
+# does not require that SDK, a model or the C++ runtime.
+set -- -mmacosx-version-min=15.0
+if [ "${WINMAC_BUILD_FSR4:-0}" = 1 ]; then
+    fsr_src="$(cd "$(dirname "$0")" && pwd)/fsr4"
+    fsr_dir="$out/fsr4"
+    mkdir -p "$fsr_dir"
+    sh "$fsr_src/build.sh" "${WINMAC_FSR4_ROOT:-$HOME/Library/Application Support/fsr4-native-macos}" "$fsr_dir/winmac_fsr4.o"
+    set -- -mmacosx-version-min=26.0 -DWINMAC_HAVE_FSR4=1 -I"$fsr_dir" -x none "$fsr_dir/winmac_fsr4.o" -lc++
+fi
+
+# The launcher needs the same family before the title chooses its output size.
+cat > "$out/winmac-family.h" <<'HEADER'
+#import <Metal/Metal.h>
+static int winmac_family(id<MTLDevice> gpu)
+{
+    if (!gpu) return 0;
+    for (int family = 1010; family >= 1001; --family)
+        if ([gpu supportsFamily:(MTLGPUFamily)family]) return family;
+    return 0;
+}
+HEADER
+/usr/bin/clang -O2 -fobjc-arc -include "$out/winmac-family.h" -x objective-c - \
+    -framework Metal -framework Foundation -o "$out/gpu-family" <<'PROBE'
+#include <stdio.h>
+int main(void) {
+    @autoreleasepool { printf("%d\n", winmac_family(MTLCreateSystemDefaultDevice())); }
+    return 0;
+}
+PROBE
+
+/usr/bin/clang -include "$out/winmac-family.h" -arch x86_64 "$@" -O2 -g -fobjc-arc -fvisibility=hidden \
     -iquote "$(dirname "$0")/../metal/frame-replay" \
     -iquote "$(dirname "$0")/../metal/bridge" \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/winmac_metal.so -o "$so" \
@@ -39,6 +70,9 @@ dll="$out/x86_64-windows/winmac_metal.dll"
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
+#ifdef WINMAC_HAVE_FSR4
+#include "winmac_fsr4.h"
+#endif
 #if __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
 #define WINMAC_HAVE_MFX_FG 1
 #else
@@ -78,6 +112,23 @@ static id<MTLSharedEvent> event;
 static id<MTLFence> fence;
 // WINMAC_METALFX_FG: MetalFX frame interpolation is on and this Mac has it.
 static int mfx_fg_enabled;
+#ifdef WINMAC_HAVE_FSR4
+// mac: WINMAC_FSR4=1 or 412 (in a bridge built with WINMAC_BUILD_FSR4=1): FSR 4.1.2 INT8 Lite upscales in MetalFX
+// temporal's place, from the same color, depth, motion and jitter (tools/macos/fsr4/README.md). Runtime opt-in is
+// separate from build support. A frame the adapter refuses goes to MetalFX temporal as before.
+static _Atomic int fsr4_failed;
+static _Atomic u64 fsr4_presents, fsr4_encoded;
+static int fsr4_requested(void)
+{
+    static dispatch_once_t once;
+    static int wanted;
+    dispatch_once(&once, ^{
+        const char *e = getenv("WINMAC_FSR4");
+        wanted = e && (!strcmp(e, "1") || !strcmp(e, "412"));
+    });
+    return wanted;
+}
+#endif
 static id<MTLResidencySet> residency;
 static os_unfair_lock residency_lock = OS_UNFAIR_LOCK_INIT;
 static int residency_dirty;
@@ -144,7 +195,8 @@ static void save_archive_at_exit(void);
 
 static void init_cache(const char *given)
 {
-    for (gpu_family = 1010; gpu_family > 1001 && ![device supportsFamily:(MTLGPUFamily)gpu_family]; gpu_family--) {}
+    gpu_family = winmac_family(device);
+    if (!gpu_family) gpu_family = 1001;
     ir_cache = [NSMutableDictionary new];
     if (getenv("WINMAC_METAL_NO_CACHE")) return;
     const char *named = getenv("WINMAC_METAL_CACHE");
@@ -765,7 +817,7 @@ static CGSize fit_layer(void)
 
 // Mouse look through AppKit (`WINMAC_MOUSE_PAD`, on unless 0): clicking inside the game window hides the cursor and
 // frees it from the pointer
-// (CGAssociateMouseAndMouseCursorPosition), so event.deltaX/deltaY give relative motion with no screen edge; F8,
+// (CGAssociateMouseAndMouseCursorPosition), so event.deltaX/deltaY give relative motion with no screen edge; F6,
 // Option+Esc or the window losing the focus give it back. Plain Esc goes to the title (its pause menu). Buttons while
 // captured: bit 0 left, bit 1 right, bit 2 middle (entry 23 hands them out).
 //
@@ -951,9 +1003,11 @@ static void install_mouse_monitor_main(void)
         }
         if (type == NSEventTypeKeyDown) {
             unsigned short kc = event.keyCode;
+            const char *layout = getenv("WINMAC_KEYMAP");
+            unsigned short capture_key = layout && !strcasecmp(layout, "xbox") ? 100 : 97; // F8 or F6
             if (kc == 53 && (event.modifierFlags & NSEventModifierFlagOption)) { // Option+Esc releases capture (plain Esc opens pause menu)
                 if (mouse_captured) set_mouse_captured_main(0);
-            } else if (kc == 100) { // F8 toggles capture
+            } else if (kc == capture_key) {
                 if (mouse_captured) {
                     set_mouse_captured_main(0);
                 } else if (gw && gw.isKeyWindow && NSApp.isActive) {
@@ -963,7 +1017,9 @@ static void install_mouse_monitor_main(void)
             return event;
         }
         if (type == NSEventTypeLeftMouseUp || type == NSEventTypeRightMouseUp || type == NSEventTypeOtherMouseUp) {
-            uint32_t bit = type == NSEventTypeLeftMouseUp ? 1u : type == NSEventTypeRightMouseUp ? 2u : 4u;
+            // Button 3 / 4 (back, forward) are bits 8 / 16.
+            uint32_t bit = type == NSEventTypeLeftMouseUp ? 1u : type == NSEventTypeRightMouseUp ? 2u
+                : event.buttonNumber == 3 ? 8u : event.buttonNumber == 4 ? 16u : 4u;
             os_unfair_lock_lock(&mouse_lock);
             mouse_held &= ~bit;
             if (!(mouse_held & 3u)) {
@@ -990,7 +1046,8 @@ static void install_mouse_monitor_main(void)
         }
         if (type == NSEventTypeRightMouseDown || type == NSEventTypeOtherMouseDown) {
             if (mouse_captured) {
-                uint32_t bit = type == NSEventTypeRightMouseDown ? 2u : 4u;
+                uint32_t bit = type == NSEventTypeRightMouseDown ? 2u
+                    : event.buttonNumber == 3 ? 8u : event.buttonNumber == 4 ? 16u : 4u;
                 if (pressure && bit == 2u) [pressure_config() set];
                 press_down(event, bit, pressure);
             }
@@ -1727,6 +1784,9 @@ static void mfx_fg_init_once(void)
         } else {
             fprintf(stderr, "winmac_metal: WINMAC_METALFX_FG=1 requested but MTLFXFrameInterpolator is unavailable on this OS/GPU; falling back\n");
         }
+    } else {
+        fprintf(stderr, "winmac_metal: frame generation not asked for (WINMAC_METALFX_FG is %s; tools/macos/repro-native.sh and play-logged.sh set it to 1)\n",
+                fg && fg[0] ? fg : "unset");
     }
 }
 
@@ -1735,6 +1795,14 @@ static void mfx_fg_init(void)
 {
     static dispatch_once_t once;
     dispatch_once(&once, ^{ mfx_fg_init_once(); });
+}
+
+// Why frame generation makes no frame, said once for each reason (a log used to show nothing at all for most).
+static void fg_idle(unsigned reason, const char *why)
+{
+    static _Atomic unsigned said;
+    if (atomic_fetch_or(&said, 1u << reason) & (1u << reason)) return;
+    fprintf(stderr, "winmac_metal: frame generation makes no frame: %s\n", why);
 }
 
 struct fg_snap_args { uint32_t w, h; float mv_sx, mv_sy; uint32_t depth_rev, clean; };
@@ -1753,6 +1821,18 @@ static int fg_clean(void)
 {
     if (fg_clean_on < 0) fg_clean_on = fg_clean_env();
     return fg_clean_on;
+}
+// WINMAC_METALFX_FG_HITCH_SKIP (default off; "1" enables): bail out of
+// `afterMinimumDuration:` hold on moderate frame hitches (>1.35x EMA and >50 ms)
+// and skip encoding an interpolated frame on severe hitches (>2.0x EMA and >80 ms).
+static int fg_hitch_skip_on(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("WINMAC_METALFX_FG_HITCH_SKIP");
+        v = (e && strcmp(e, "1") == 0) ? 1 : 0;
+    }
+    return v;
 }
 
 // Gated by `clean`, the switch above. There is no explicit interpolate command; only the interpolation at the
@@ -1852,7 +1932,14 @@ static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
         @"    snapshot(src_d, src_m, dst_d, dst_m, a, gid);\n"
         @"}\n";
     NSError *err = nil;
-    id<MTLLibrary> lib = [device newLibraryWithSource:src options:nil error:&err];
+    // The snapshot shader relies on isfinite() for both depth and motion.
+    MTLCompileOptions *options = nil;
+    const char *safe = getenv("WINMAC_METALFX_FG_SAFE_MATH");
+    if (safe && !strcmp(safe, "1")) {
+        options = [MTLCompileOptions new];
+        options.mathMode = MTLMathModeSafe;
+    }
+    id<MTLLibrary> lib = [device newLibraryWithSource:src options:options error:&err];
     NSString *names[2] = { @"fg_snap_depth_mv", @"fg_snap_r32f_mv" };
     for (int i = 0; i < 2; i++) {
         id<MTLFunction> fn = lib ? [lib newFunctionWithName:names[i]] : nil;
@@ -2445,6 +2532,29 @@ static NTSTATUS present(void *p)
                             }
                             drawable_interp = nil;
                         } else {
+                            u64 now_fg = now_ns();
+                            double elapsed_s = (fg_prev_time_ns > 0 && now_fg > fg_prev_time_ns)
+                                ? (double)(now_fg - fg_prev_time_ns) * 1e-9 : (1.0 / 30.0);
+                            double prev_ema = fg_ema_dt > 0.0 ? fg_ema_dt : (1.0 / 30.0);
+                            fg_prev_time_ns = now_fg;
+                            if (elapsed_s > 0.25) {
+                                fg_need_reset = 1;
+                                fg_ema_dt = 1.0 / 30.0;
+                            } else {
+                                double clamped_e = elapsed_s < 0.008 ? 0.008 : (elapsed_s > 0.125 ? 0.125 : elapsed_s);
+                                fg_ema_dt = 0.85 * fg_ema_dt + 0.15 * clamped_e;
+                            }
+                            int hitch_skip = fg_hitch_skip_on();
+                            int skip_interp = hitch_skip && elapsed_s > prev_ema * 2.0 && elapsed_s > 0.080;
+                            int bail_hold = hitch_skip && elapsed_s > prev_ema * 1.35 && elapsed_s > 0.050;
+                            if (skip_interp) {
+                                // Severe frame hitch: skip interpolation across a discontinuous
+                                // gap, re-seed history from this frame, and present immediately.
+                                fg_seed_dst = fg_prev_color;
+                                fg_seeded_this_frame = 1;
+                                fg_need_reset = 1;
+                                drawable_interp = nil;
+                            } else {
                             NSMutableArray *fg_retain = [NSMutableArray new];
                             id<MTLTexture> cur_c = mfx_ensure_private_tex(
                                 &fg_curr_color, &fg_curr_w, &fg_curr_h, &fg_curr_fmt, &fg_curr_usage,
@@ -2458,17 +2568,6 @@ static NTSTATUS present(void *p)
                                 if (residency_dirty) { [residency commit]; if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; }
                                 os_unfair_lock_unlock(&residency_lock);
 
-                                u64 now_fg = now_ns();
-                                double elapsed_s = (fg_prev_time_ns > 0 && now_fg > fg_prev_time_ns)
-                                    ? (double)(now_fg - fg_prev_time_ns) * 1e-9 : (1.0 / 30.0);
-                                fg_prev_time_ns = now_fg;
-                                if (elapsed_s > 0.25) {
-                                    fg_need_reset = 1;
-                                    fg_ema_dt = 1.0 / 30.0;
-                                } else {
-                                    double clamped_e = elapsed_s < 0.008 ? 0.008 : (elapsed_s > 0.125 ? 0.125 : elapsed_s);
-                                    fg_ema_dt = 0.85 * fg_ema_dt + 0.15 * clamped_e;
-                                }
                                 int clean = fg_clean();
                                 float dt = (clean && fg_snap_dt > 0.0f && isfinite(fg_snap_dt)) ? fg_snap_dt : (float)elapsed_s;
                                 if (dt < 0.004f) dt = 0.004f;
@@ -2618,14 +2717,23 @@ static NTSTATUS present(void *p)
                                 tmp_u = fg_prev_fmt; fg_prev_fmt = fg_curr_fmt; fg_curr_fmt = tmp_u;
                                 tmp_u = fg_prev_usage; fg_prev_usage = fg_curr_usage; fg_curr_usage = tmp_u;
 
-                                fg_paced_real = 1;
-                                fg_pace_dt = half_dt;
+                                if (bail_hold) {
+                                    fg_paced_real = 0;
+                                    fg_pace_dt = 0.0;
+                                } else {
+                                    fg_paced_real = 1;
+                                    fg_pace_dt = half_dt;
+                                }
                                 drawable_interp = nil;
                             } else {
+                                fg_idle(6, "no texture for the frames it works on");
                                 drawable_interp = nil;
+                            }
                             }
                         }
                     } else {
+                        fg_idle(7, fg ? "the snapshot textures lack a usage the interpolator needs"
+                                      : "the interpolator was not made for these sizes (see the creation failed line)");
                         drawable_interp = nil;
                     }
                 } else {
@@ -2640,6 +2748,11 @@ static NTSTATUS present(void *p)
                 atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
                 fg_need_reset = 1;
                 drawable_interp = nil;
+                // A minute of pictures and never a snapshot: the world is not upscaled by MetalFX temporal.
+                static u64 fg_bare;
+                if (src && !fg_interp_count && ++fg_bare == 1800)
+                    fg_idle(8, "1800 pictures shown and no MetalFX temporal upscale among them (frame generation "
+                               "needs the temporal upscaler: upscaler = temporal in settings.ini, WINMAC_FIDELITYFX_METALFX=temporal)");
             }
         }
         id<MTLCommandBuffer> commands = [queue commandBuffer];
@@ -2661,6 +2774,11 @@ static NTSTATUS present(void *p)
         }
         id<MTLTexture> plane = pipeline ? present_src : nil;
         id<MTLTexture> scaled = (filter == 2 && plane) ? fx_prepare(plane, target.pixelFormat, viewport.width, viewport.height) : nil;
+#ifdef WINMAC_HAVE_FSR4
+        // Counts presents: an upscale that does not follow the last one by one present starts FSR 4's history again.
+        if (fsr4_requested() && atomic_fetch_add(&fsr4_presents, 1) == 1799 && !atomic_load(&fsr4_encoded))
+            fprintf(stderr, "winmac_metal: FSR 4 requested but no neural frame encoded in 1800 presents; check the temporal input path\n");
+#endif
         if (scaled) {
             id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
             [blit waitForFence:fence];
@@ -2877,6 +2995,10 @@ static void prune_empty_tex_heaps(void);
 static void keep_heaps(NSUInteger out[3]);
 struct release_args { u64 handle; };
 #include "shadow-blur.h"
+// Bumped whenever a heap-backed texture is released or a texture heap is
+// pruned, invalidating cached "heap too full" hints in `alloc_private_texture`.
+static _Atomic u64 tex_heap_free_gen = 1;
+
 static void conc_drop(u64 handle);
 static NTSTATUS release_handle(void *p)
 {
@@ -2888,6 +3010,7 @@ static NTSTATUS release_handle(void *p)
         // Heap-backed resources stay resident via their owning MTLHeap and are
         // never added to or removed from the residency set individually.
         int from_heap = [object conformsToProtocol:@protocol(MTLResource)] && [(id<MTLResource>)object heap] != nil;
+        int is_tex = [object conformsToProtocol:@protocol(MTLTexture)];
         if (!from_heap && [object conformsToProtocol:@protocol(MTLAllocation)]) {
             unresident(object);
         }
@@ -2899,11 +3022,14 @@ static NTSTATUS release_handle(void *p)
             if ([object conformsToProtocol:@protocol(MTLBuffer)]) {
                 u64 n = ((id<MTLBuffer>)object).length;
                 atomic_fetch_sub([((id<MTLBuffer>)object).label isEqualToString:@"w"] ? &mem_wrap : &mem_buf, (long long)n);
-            } else if ([object conformsToProtocol:@protocol(MTLTexture)] && ((id<MTLTexture>)object).parentTexture == nil && ((id<MTLTexture>)object).buffer == nil) {
+            } else if (is_tex && ((id<MTLTexture>)object).parentTexture == nil && ((id<MTLTexture>)object).buffer == nil) {
                 atomic_fetch_sub(&mem_tex, (long long)((id<MTLTexture>)object).allocatedSize);
             }
         }
         object = nil;
+        if (from_heap && is_tex) {
+            atomic_fetch_add_explicit(&tex_heap_free_gen, 1, memory_order_release);
+        }
         if (from_heap) {
             static _Atomic u64 heap_releases = 0;
             static _Atomic u64 last_prune_ns = 0;
@@ -4234,6 +4360,21 @@ static MTLFXTemporalScalerDescriptor *mfx_descriptor(struct mfx_temporal_key key
     desc.outputHeight = key.out_h;
     desc.autoExposureEnabled = (key.cfg_flags & 1) != 0;
     desc.requiresSynchronousInitialization = YES;
+    if (key.cfg_flags & 8) {
+        desc.inputContentPropertiesEnabled = YES;
+        float min_s = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:device];
+        float max_s = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:device];
+        desc.inputContentMinScale = min_s > 1.0f ? min_s : 1.0f;
+        desc.inputContentMaxScale = max_s < 3.0f ? max_s : 3.0f;
+    }
+    if (key.cfg_flags & 16) {
+        desc.reactiveMaskTextureEnabled = YES;
+        desc.reactiveMaskTextureFormat = key.reactive_fmt;
+    }
+    if ((key.cfg_flags & 2) && [desc respondsToSelector:@selector(setOutputResolutionMotionVectorsEnabled:)])
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(desc, @selector(setOutputResolutionMotionVectorsEnabled:), YES);
+    if ((key.cfg_flags & 4) && [desc respondsToSelector:@selector(setJitteredMotionVectorsEnabled:)])
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(desc, @selector(setJitteredMotionVectorsEnabled:), YES);
     return desc;
 }
 
@@ -4254,28 +4395,77 @@ static int mfx_hint(const char *hint, struct mfx_temporal_key *key)
 }
 
 static pthread_mutex_t prewarm_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t prewarm_done = PTHREAD_COND_INITIALIZER;
 static id<MTLFXTemporalScaler> prewarmed;
 static struct mfx_temporal_key prewarm_key;
 static id<MTLDevice> prewarm_device;
-static int prewarm_consumed;
+static int prewarm_consumed, prewarm_making;
 
+// The temporal scaler the title's upscale last had made, kept beside the shader cache: the next start makes the same
+// one in the background at its first present (the menus), so the first upscale in the world does not wait the
+// 0.5 to 1 s its making takes with the submit lock held. A key that no longer fits (another output or render size)
+// is simply not used, and the upscale makes its own as before.
+static NSString *mfx_key_path(void)
+{
+    return archive_root ? [archive_root stringByAppendingPathComponent:@"temporal-scaler.key"] : nil;
+}
+
+static void mfx_remember(struct mfx_temporal_key key)
+{
+    NSString *path = mfx_key_path();
+    if (!path) return;
+    NSData *now = [NSData dataWithBytes:&key length:sizeof(key)];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        if (![[NSData dataWithContentsOfFile:path] isEqualToData:now]) [now writeToFile:path atomically:YES];
+    });
+}
+
+static int mfx_remembered(struct mfx_temporal_key *key)
+{
+    NSString *path = mfx_key_path();
+    NSData *kept = path ? [NSData dataWithContentsOfFile:path] : nil;
+    if (kept.length != sizeof(*key)) return 0;
+    memcpy(key, kept.bytes, sizeof(*key));
+    return key->in_w && key->in_h && key->in_w <= key->out_w && key->in_h <= key->out_h
+        && key->out_w <= 8192 && key->out_h <= 8192 && key->cfg_flags < 32;
+}
+
+// WINMAC_METALFX_PREWARM: a size pair makes that scaler; 0 makes none; unset (or anything else) makes the one
+// remembered from the last start.
 static void mfx_prewarm(void)
 {
     struct mfx_temporal_key key;
     const char *mode = getenv("WINMAC_FIDELITYFX_METALFX");
-    if (!mfx_hint(getenv("WINMAC_METALFX_PREWARM"), &key) || !mode || strcmp(mode, "temporal") ||
-        !mfx_temporal_allowed() || ![MTLFXTemporalScalerDescriptor supportsDevice:device]) return;
+    const char *hint = getenv("WINMAC_METALFX_PREWARM");
+    if (hint && !strcmp(hint, "0")) return;
+    if (!mode || strcmp(mode, "temporal") || !mfx_temporal_allowed() ||
+        ![MTLFXTemporalScalerDescriptor supportsDevice:device]) return;
+    int remembered = 0;
+    if (!mfx_hint(hint, &key)) {
+        if (!mfx_remembered(&key)) return;
+        remembered = 1;
+    }
     id<MTLDevice> selected = device;
+    pthread_mutex_lock(&prewarm_lock);
+    prewarm_making = 1;
+    prewarm_key = key;
+    pthread_mutex_unlock(&prewarm_lock);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         @autoreleasepool {
+            u64 began = now_ns();
             id<MTLFXTemporalScaler> ready = [mfx_descriptor(key) newTemporalScalerWithDevice:selected];
             pthread_mutex_lock(&prewarm_lock);
             if (ready && !prewarm_consumed) {
                 prewarmed = ready;
-                prewarm_key = key;
                 prewarm_device = selected;
             }
+            prewarm_making = 0;
+            pthread_cond_broadcast(&prewarm_done);
             pthread_mutex_unlock(&prewarm_lock);
+            fprintf(stderr, "winmac_metal: MetalFX temporal scaler %lux%lu -> %lux%lu %s in the background in %.0f ms%s\n",
+                    (unsigned long)key.in_w, (unsigned long)key.in_h, (unsigned long)key.out_w, (unsigned long)key.out_h,
+                    ready ? "made" : "not made", (double)(now_ns() - began) / 1e6,
+                    remembered ? " (the last start's)" : "");
         }
     });
 }
@@ -4283,6 +4473,9 @@ static void mfx_prewarm(void)
 static id<MTLFXTemporalScaler> mfx_take_prewarmed(struct mfx_temporal_key want)
 {
     pthread_mutex_lock(&prewarm_lock);
+    // The one being made is the one wanted: the rest of its making is shorter than making a second beside it.
+    while (prewarm_making && !prewarm_consumed && !memcmp(&prewarm_key, &want, sizeof(want)))
+        pthread_cond_wait(&prewarm_done, &prewarm_lock);
     prewarm_consumed = 1;
     id<MTLFXTemporalScaler> ready = prewarmed;
     int match = ready && prewarm_device == device && !memcmp(&prewarm_key, &want, sizeof(want));
@@ -5457,7 +5650,10 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
             if (k == 0 && rec[i].pipe) {
                 int b = -1;
                 for (unsigned j = 0, at = (unsigned)((rec[i].pipe >> 4) * 0x9E3779B1u) & 2047; j < 2048; j++, at = (at + 1) & 2047) {
-                    if (gt.pp[at].pipe == rec[i].pipe || !gt.pp[at].pipe) { b = (int)at; break; }
+                    // A mixed encoder's first pipeline does not own its whole time.
+                    // Keep separate rows so an unsplit run still has usable samples.
+                    if (!gt.pp[at].pipe || (gt.pp[at].pipe == rec[i].pipe &&
+                        (gt.pp[at].mixed != 0) == (rec[i].pipes > 1))) { b = (int)at; break; }
                 }
                 if (b >= 0) {
                     if (!gt.pp[b].pipe) { gt.pp[b].pipe = rec[i].pipe; gt.pp[b].gx = rec[i].gx; gt.pp[b].gy = rec[i].gy; gt.pp[b].gz = rec[i].gz;
@@ -5567,8 +5763,9 @@ static NTSTATUS submit(void *p)
         struct rt_write_run rt_run = {0};
         const int rt_overlap = rt_overlap_on();
         int enc_is_decode = 0;
+        MTLCommandBufferDescriptor *cd = nil;
         if (error_encoders()) {
-            MTLCommandBufferDescriptor *cd = [MTLCommandBufferDescriptor new];
+            cd = [MTLCommandBufferDescriptor new];
             cd.retainedReferences = NO;
             cd.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
             commands = [queue commandBufferWithDescriptor:cd];
@@ -5678,7 +5875,7 @@ static NTSTATUS submit(void *p)
                 gt_cur = NULL; \
                 compute = [commands computeCommandEncoderWithDispatchType:(serial_compute == 1 && !want_conc) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
             } \
-            ENC_LABEL(compute, 'C') \
+            ENC_NOTED(compute, 'C') \
             [compute waitForFence:fence]; }
 #define BLIT if (!blit) { END_COMPUTE END_RENDER \
             blit = [commands blitCommandEncoder]; if (profile_cpu) atomic_fetch_add(&enc_blit, 1); \
@@ -5732,16 +5929,19 @@ static NTSTATUS submit(void *p)
             if (residency_dirty) { [residency commit]; if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; } \
             os_unfair_lock_unlock(&residency_lock); \
             id<MTLCommandBuffer> _pre_cb = commands; \
+            /* The completion block captures the old dictionary. Never mutate it after commit. */ \
+            NSDictionary *pre_notes = enc_notes; \
+            if (enc_notes) { enc_notes = [NSMutableDictionary new]; enc_note = nil; } \
             [_pre_cb addCompletedHandler:^(id<MTLCommandBuffer> done) { \
                 atomic_fetch_sub(&cb_inflight, 1); atomic_store(&cb_last_done_ns, now_ns()); \
-                if (done.status == MTLCommandBufferStatusError && error_word) { atomic_fetch_add(error_word, 1); report_error(done, 0, nil); } \
+                if (done.status == MTLCommandBufferStatusError && error_word) { atomic_fetch_add(error_word, 1); report_error(done, 0, pre_notes); } \
                 if (gpu_word && done.status == MTLCommandBufferStatusCompleted \
                     && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) \
                     atomic_fetch_add(gpu_word, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9)); \
             }]; \
             atomic_fetch_add(&cb_inflight, 1); atomic_store(&cb_last_commit_ns, now_ns()); \
             commit_timed(_pre_cb); \
-            commands = [queue commandBufferWithUnretainedReferences]; \
+            commands = cd ? [queue commandBufferWithDescriptor:cd] : [queue commandBufferWithUnretainedReferences]; \
         } while (0)
         // Indirect commands + TLAB arguments: pre-size pooled scratch and TLAB
         // shared buffers in one pass so dispatches/draws use `setBufferOffset:`
@@ -5991,7 +6191,11 @@ static NTSTATUS submit(void *p)
                         if (profile_cpu) atomic_fetch_add(&bar_auto, 1);
                         compute_dirty = 0;
                     }
-                    if (cur_cpipe != o[8]) { [compute setComputePipelineState:OBJ(o[8])]; cur_cpipe = o[8]; }
+                    if (cur_cpipe != o[8]) {
+                        if (enc_notes && enc_note.length < 512) [enc_note appendFormat:@" indirect=%#llx@%llu", o[8], at];
+                        [compute setComputePipelineState:OBJ(o[8])];
+                        cur_cpipe = o[8];
+                    }
                     if (o[9] && cur_ch0 != o[9]) { [compute setBuffer:OBJ(o[9]) offset:0 atIndex:0]; cur_ch0 = o[9]; }
                     if (o[10] && cur_ch1 != o[10]) { [compute setBuffer:OBJ(o[10]) offset:0 atIndex:1]; cur_ch1 = o[10]; }
                     bind_compute_args(compute, (const void *)(uintptr_t)o[11], o[12], tlab, tlab_ptr,
@@ -6096,7 +6300,11 @@ static NTSTATUS submit(void *p)
                         gt_cur->pipes = 1; gt_cur->last_pipe = o[0];
                     } else if (gt_cur->last_pipe != o[0]) { gt_cur->pipes++; gt_cur->last_pipe = o[0]; }
                 }
-                if (cur_cpipe != o[0]) { [compute setComputePipelineState:OBJ(o[0])]; cur_cpipe = o[0]; }
+                if (cur_cpipe != o[0]) {
+                    if (enc_notes && enc_note.length < 512) [enc_note appendFormat:@" direct=%#llx@%llu", o[0], at];
+                    [compute setComputePipelineState:OBJ(o[0])];
+                    cur_cpipe = o[0];
+                }
                 if (o[1] && cur_ch0 != o[1]) { [compute setBuffer:OBJ(o[1]) offset:0 atIndex:0]; cur_ch0 = o[1]; }
                 if (o[2] && cur_ch1 != o[2]) { [compute setBuffer:OBJ(o[2]) offset:0 atIndex:1]; cur_ch1 = o[2]; }
                 bind_compute_args(compute, (const void *)(uintptr_t)o[3], o[4], tlab, tlab_ptr,
@@ -6272,27 +6480,11 @@ static NTSTATUS submit(void *p)
                             mfx_temporal = nil;
                         }
                         MTLFXTemporalScalerDescriptor *md = mfx_descriptor(want);
-                        if (dyn_res) {
-                            md.inputContentPropertiesEnabled = YES;
-                            float min_s = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:device];
-                            float max_s = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:device];
-                            md.inputContentMinScale = min_s > 1.0f ? min_s : 1.0f;
-                            md.inputContentMaxScale = max_s < 3.0f ? max_s : 3.0f;
-                        }
-                        if (use_reactive) {
-                            md.reactiveMaskTextureEnabled = YES;
-                            md.reactiveMaskTextureFormat = want.reactive_fmt;
-                        }
-                        if (disp_mv && [md respondsToSelector:@selector(setOutputResolutionMotionVectorsEnabled:)]) {
-                            ((void (*)(id, SEL, BOOL))objc_msgSend)(md, @selector(setOutputResolutionMotionVectorsEnabled:), YES);
-                        }
-                        if (jit_mv && [md respondsToSelector:@selector(setJitteredMotionVectorsEnabled:)]) {
-                            ((void (*)(id, SEL, BOOL))objc_msgSend)(md, @selector(setJitteredMotionVectorsEnabled:), YES);
-                        }
                         mfx_temporal = mfx_take_prewarmed(want) ?: [md newTemporalScalerWithDevice:device];
                         if (mfx_temporal) {
                             mfx_temporal_k = want;
                             just_created = 1;
+                            mfx_remember(want);
                             fprintf(stderr, "winmac_metal: MetalFX temporal scaler created %lux%lu -> %lux%lu (cfmt=%lu dfmt=%lu mfmt=%lu rfmt=%lu auto_exp=%d dyn=%d)\n",
                                     (unsigned long)want.in_w, (unsigned long)want.in_h, (unsigned long)want.out_w, (unsigned long)want.out_h,
                                     (unsigned long)want.color_fmt, (unsigned long)want.depth_fmt, (unsigned long)want.motion_fmt,
@@ -6317,7 +6509,12 @@ static NTSTATUS submit(void *p)
                             && ((motion_tex.usage & mfx_temporal.motionTextureUsage) == mfx_temporal.motionTextureUsage)
                             && (!use_reactive || (reactive_tex.usage & req_reactive) == req_reactive);
                         if (!cb_retain) cb_retain = [NSMutableArray new];
-                        id<MTLTexture> out_tex = usage_ok ? ensure_mfx_out(out_w, out_h, mfx_temporal.outputTextureUsage, cb_retain) : nil;
+                        MTLTextureUsage out_usage = mfx_temporal.outputTextureUsage;
+#ifdef WINMAC_HAVE_FSR4
+                        int try_fsr4 = fsr4_requested() && !atomic_load(&fsr4_failed);
+                        if (try_fsr4) out_usage |= MTLTextureUsageShaderWrite;
+#endif
+                        id<MTLTexture> out_tex = usage_ok ? ensure_mfx_out(out_w, out_h, out_usage, cb_retain) : nil;
                         if (out_tex) {
                             id<MTLTexture> exp_r16 = nil;
                             if (!auto_exp) {
@@ -6363,15 +6560,34 @@ static NTSTATUS submit(void *p)
                             // internal resources, ANE handoff, and completion handler are isolated
                             // from the title's unretained multi-pass command buffers.
                             id<MTLCommandBuffer> mfx_cb = [queue commandBuffer];
-                            [mfx_temporal encodeToCommandBuffer:mfx_cb];
+                            int encoded_fsr4 = 0;
+#ifdef WINMAC_HAVE_FSR4
+                            static u64 previous;
+                            static int previous_fsr4;
+                            u64 current = atomic_load(&fsr4_presents);
+                            if (try_fsr4) {
+                                if (!previous_fsr4 || current != previous + 1) winmac_fsr4_invalidate();
+                                encoded_fsr4 = winmac_fsr4_encode(mfx_cb, mfx_temporal, uflags);
+                                if (encoded_fsr4 && atomic_fetch_add(&fsr4_encoded, 1) == 0)
+                                    fprintf(stderr, "winmac_metal: first FSR 4 frame encoded %ux%u -> %ux%u\n", in_w, in_h, out_w, out_h);
+                            }
+                            // Back on MetalFX after FSR 4 frames: its history is from before them.
+                            if (!encoded_fsr4 && previous_fsr4) mfx_temporal.reset = YES;
+                            previous_fsr4 = encoded_fsr4;
+                            previous = current;
+#endif
+                            if (!encoded_fsr4) [mfx_temporal encodeToCommandBuffer:mfx_cb];
                             [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                 atomic_fetch_sub(&cb_inflight, 1);
                                 if (done.status == MTLCommandBufferStatusError) {
+#ifdef WINMAC_HAVE_FSR4
+                                    if (encoded_fsr4) atomic_store(&fsr4_failed, 1);
+#endif
                                     if (error_word) atomic_fetch_add(error_word, 1);
                                     static _Atomic u64 mfx_err_said;
                                     if (atomic_fetch_add(&mfx_err_said, 1) < 8) {
-                                        say_memory("a MetalFX temporal GPU error");
-                                        fprintf(stderr, "winmac_metal: MetalFX temporal command buffer failed: code %ld, %s\n",
+                                        say_memory(encoded_fsr4 ? "an FSR 4 GPU error" : "a MetalFX temporal GPU error");
+                                        fprintf(stderr, "winmac_metal: %s command buffer failed: code %ld, %s\n", encoded_fsr4 ? "FSR 4" : "MetalFX temporal",
                                                 (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
                                     }
                                 } else if (gpu_word && done.status == MTLCommandBufferStatusCompleted
@@ -6417,6 +6633,8 @@ static NTSTATUS submit(void *p)
                     int depth_is_r32f = (depth_tex.pixelFormat == MTLPixelFormatR32Float);
                     int depth_ok = depth_is_r32f || mfx_is_depth_format(depth_tex.pixelFormat);
                     int snap_active = atomic_load_explicit(&fg_snap_valid, memory_order_acquire);
+                    if (!depth_ok) fg_idle(1, "the upscale's depth texture has a format the snapshot cannot read");
+                    else if (sw < 64 || sh < 64) fg_idle(2, "the render size is under 64 pixels on a side");
                     if (depth_ok && sw >= 64 && sh >= 64
                         && (!snap_active || (u64)sw * (u64)sh >= (u64)fg_snap_w * (u64)fg_snap_h)) {
                         id<MTLComputePipelineState> spso = mfx_fg_snap_pipeline(depth_is_r32f);
@@ -6464,9 +6682,14 @@ static NTSTATUS submit(void *p)
                                 fg_snap_depth_rev = (uflags & 0x8ull) != 0 ? 1 : 0;
                                 fg_snap_reset = reset ? 1 : 0;
                                 atomic_store_explicit(&fg_snap_valid, 1, memory_order_release);
-                            }
-                        }
+                            } else fg_idle(3, "no texture for the depth and motion snapshot");
+                        } else fg_idle(4, "the snapshot pipeline was not made");
                     }
+                } else if (mfx_fg_enabled && mfx_fg_ok) {
+                    fg_idle(5, !depth_tex || !motion_tex ? "the upscale came without a depth or a motion texture"
+                        : depth_tex.width != motion_tex.width || depth_tex.height != motion_tex.height
+                            ? "the upscale's depth and motion textures differ in size"
+                            : "the upscale's depth or motion texture cannot be read by a shader");
                 }
                 // MetalFX Spatial fallback (when mode == 1 or temporal unavailable/unsupported).
                 if (!did_mfx && umode != 2 && [MTLFXSpatialScalerDescriptor supportsDevice:device]) {
@@ -7116,6 +7339,7 @@ static NTSTATUS submit(void *p)
                     if (!sp) break;
                     COMPUTE
                     if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+                    if (enc_notes && enc_note.length < 512) [enc_note appendFormat:@" depth=%llu@%llu", mode, at];
                     [compute setComputePipelineState:sp];
                     cur_cpipe = 0;
                     [compute setTexture:OBJ(o[1]) atIndex:0];
@@ -7596,13 +7820,18 @@ static _Atomic u64 pruned_bytes;
 static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger keep)
 {
     if (!pool || pool.count <= keep) return;
+    int removed = 0;
     for (NSInteger k = (NSInteger)pool.count - 1; k >= 0 && pool.count > keep; k--) {
         id<MTLHeap> eh = pool[(NSUInteger)k];
         if (eh.usedSize == 0) {
             atomic_fetch_add(&pruned_bytes, (u64)eh.size);
             unresident(eh);
             [pool removeObjectAtIndex:(NSUInteger)k];
+            removed = 1;
         }
+    }
+    if (removed && (pool == tex_heaps || pool == rt_heaps)) {
+        atomic_fetch_add_explicit(&tex_heap_free_gen, 1, memory_order_release);
     }
 }
 
@@ -7658,11 +7887,86 @@ static void prune_empty_tex_heaps(void)
     os_unfair_lock_unlock(&buf_heap_lock);
 }
 
+// WINMAC_METAL_TEX_HEAP_CACHE (default off; "1" enables): 512-slot 2-way cache
+// of per-heap `maxAvailableSizeWithAlignment:` upper bounds, invalidated by
+// `tex_heap_free_gen` when any heap-backed texture is released or pruned, plus
+// unlocked new-heap creation.
+static int tex_heap_cache_on(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("WINMAC_METAL_TEX_HEAP_CACHE");
+        v = (e && strcmp(e, "1") == 0) ? 1 : 0;
+    }
+    return v;
+}
+
+#define TEX_HINT_SLOTS 512u
+struct tex_heap_hint {
+    uintptr_t heap_ptr;
+    NSUInteger align;
+    u64 free_gen;
+    NSUInteger max_avail;
+};
+static struct tex_heap_hint tex_hints[TEX_HINT_SLOTS];
+
+static inline NSUInteger tex_hint_idx(uintptr_t heap_ptr, NSUInteger align)
+{
+    return ((NSUInteger)(heap_ptr >> 6) ^ (NSUInteger)(heap_ptr >> 15) ^ (align * 2654435761u)) & (TEX_HINT_SLOTS - 1u);
+}
+
+static inline int tex_hint_skip_locked(uintptr_t heap_ptr, NSUInteger align, u64 cur_gen, NSUInteger need_size)
+{
+    NSUInteger idx = tex_hint_idx(heap_ptr, align);
+    for (NSUInteger w = 0; w < 2; w++) {
+        struct tex_heap_hint *e = &tex_hints[idx ^ w];
+        if (e->heap_ptr == heap_ptr && e->align == align && e->free_gen == cur_gen) {
+            return e->max_avail < need_size;
+        }
+    }
+    return 0;
+}
+
+static inline void tex_hint_record_locked(uintptr_t heap_ptr, NSUInteger align, u64 cur_gen, NSUInteger avail)
+{
+    NSUInteger idx = tex_hint_idx(heap_ptr, align);
+    struct tex_heap_hint *a = &tex_hints[idx];
+    struct tex_heap_hint *b = &tex_hints[idx ^ 1u];
+    struct tex_heap_hint *dst;
+    if (a->heap_ptr == heap_ptr && a->align == align) {
+        dst = a;
+    } else if (b->heap_ptr == heap_ptr && b->align == align) {
+        dst = b;
+    } else if (a->free_gen != cur_gen) {
+        dst = a;
+    } else if (b->free_gen != cur_gen) {
+        dst = b;
+    } else {
+        dst = a;
+    }
+    dst->heap_ptr = heap_ptr;
+    dst->align = align;
+    dst->free_gen = cur_gen;
+    dst->max_avail = avail;
+}
+
+static inline void tex_hint_invalidate_locked(uintptr_t heap_ptr, NSUInteger align)
+{
+    NSUInteger idx = tex_hint_idx(heap_ptr, align);
+    for (NSUInteger w = 0; w < 2; w++) {
+        struct tex_heap_hint *e = &tex_hints[idx ^ w];
+        if (e->heap_ptr == heap_ptr && e->align == align) {
+            e->free_gen = 0;
+        }
+    }
+}
+
 static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
 {
     MTLSizeAndAlign sa = [device heapTextureSizeAndAlignWithDescriptor:d];
     if (sa.size == 0 || sa.size > TEX_HEAP_MAX_ALLOC) return nil;
     int is_rt = (d.usage & MTLTextureUsageRenderTarget) != 0;
+    int use_cache = tex_heap_cache_on();
     os_unfair_lock_lock(&tex_heap_lock);
     if (!tex_heaps) tex_heaps = [NSMutableArray new];
     if (!rt_heaps) rt_heaps = [NSMutableArray new];
@@ -7670,31 +7974,67 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
     NSUInteger heap_bytes = is_rt ? RT_HEAP_BYTES : tex_heap_bytes();
     id<MTLTexture> t = nil;
     NSUInteger count = pool.count;
+    u64 cur_gen = use_cache ? atomic_load_explicit(&tex_heap_free_gen, memory_order_acquire) : 0;
     // First-fit from oldest heap so long-lived textures pack into early heaps
     // and newer heaps empty out cleanly after loading bursts.
     for (NSUInteger k = 0; k < count; k++) {
         id<MTLHeap> h = pool[k];
-        if ([h maxAvailableSizeWithAlignment:sa.align] >= sa.size) {
+        uintptr_t hp = (uintptr_t)(__bridge void *)h;
+        if (use_cache && tex_hint_skip_locked(hp, sa.align, cur_gen, sa.size)) {
+            continue;
+        }
+        NSUInteger avail = [h maxAvailableSizeWithAlignment:sa.align];
+        if (avail >= sa.size) {
             t = [h newTextureWithDescriptor:d];
-            if (t) break;
+            if (t) {
+                if (use_cache) tex_hint_invalidate_locked(hp, sa.align);
+                break;
+            }
+            if (use_cache) tex_hint_record_locked(hp, sa.align, cur_gen, sa.size - 1);
+        } else if (use_cache) {
+            tex_hint_record_locked(hp, sa.align, cur_gen, avail);
         }
     }
-    if (!t) {
-        { NSUInteger kp[3]; keep_heaps(kp); prune_heap_pool_locked(pool, is_rt ? kp[1] : kp[0]); }
+    if (t) {
+        os_unfair_lock_unlock(&tex_heap_lock);
+        return t;
+    }
+    { NSUInteger kp[3]; keep_heaps(kp); prune_heap_pool_locked(pool, is_rt ? kp[1] : kp[0]); }
+    NSUInteger new_size = sa.size > heap_bytes ? sa.size : heap_bytes;
+    if (!use_cache) {
         MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
         hd.type = MTLHeapTypeAutomatic;
         hd.storageMode = MTLStorageModePrivate;
         hd.cpuCacheMode = MTLCPUCacheModeDefaultCache;
         hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
-        hd.size = sa.size > heap_bytes ? sa.size : heap_bytes;
+        hd.size = new_size;
         id<MTLHeap> h = [device newHeapWithDescriptor:hd];
         if (h) {
             make_resident(h);
             [pool addObject:h];
             t = [h newTextureWithDescriptor:d];
         }
+        os_unfair_lock_unlock(&tex_heap_lock);
+        return t;
     }
     os_unfair_lock_unlock(&tex_heap_lock);
+
+    // Allocate the new Metal heap and make it resident outside `tex_heap_lock`
+    // so concurrent texture allocations on other threads do not stall.
+    MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+    hd.type = MTLHeapTypeAutomatic;
+    hd.storageMode = MTLStorageModePrivate;
+    hd.cpuCacheMode = MTLCPUCacheModeDefaultCache;
+    hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+    hd.size = new_size;
+    id<MTLHeap> h = [device newHeapWithDescriptor:hd];
+    if (h) {
+        make_resident(h);
+        t = [h newTextureWithDescriptor:d];
+        os_unfair_lock_lock(&tex_heap_lock);
+        [pool addObject:h];
+        os_unfair_lock_unlock(&tex_heap_lock);
+    }
     return t;
 }
 
@@ -7702,8 +8042,10 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
 // metal/governor.rs): what is allocated now and the working set macOS recommends. `target` (in) is what the caller
 // aims to stay under, 0 for none: above it the empty heaps of every pool are given back here and at every release.
 // With `detail` set the pools' sizes and what is used of them are counted too (a walk of every heap: the caller
-// asks for it once a minute). `pruned` is the bytes of empty heaps given back since the start.
-struct memory_args { u64 target, detail, allocated, working_set, pruned, tex, tex_used, rt, rt_used, buf, buf_used; };
+// asks for it once a minute), and `resident` is the residency set's allocated size: what of `allocated` is outside it
+// (wrapped title memory nothing has used yet, and what the set leaves out) is said in the governor's line and still
+// counted as use. `pruned` is the bytes of empty heaps given back since the start.
+struct memory_args { u64 target, detail, allocated, working_set, pruned, tex, tex_used, rt, rt_used, buf, buf_used, resident; };
 static void pool_bytes_locked(NSMutableArray<id<MTLHeap>> *pool, u64 *size, u64 *used)
 {
     u64 t = 0, u = 0;
@@ -7729,6 +8071,9 @@ static NTSTATUS memory(void *p)
             os_unfair_lock_lock(&buf_heap_lock);
             pool_bytes_locked(buf_heaps, &a->buf, &a->buf_used);
             os_unfair_lock_unlock(&buf_heap_lock);
+            os_unfair_lock_lock(&residency_lock);
+            a->resident = residency.allocatedSize;
+            os_unfair_lock_unlock(&residency_lock);
         }
     }
     return 0;
@@ -8102,7 +8447,7 @@ static NTSTATUS set_thread_qos(void *p)
         tc.constraint = (uint32_t)((double)a->rt_constraint_ns * ns_to_abs);
         tc.preemptible = 1;
         kern_return_t kr = thread_policy_set(
-            mach_thread_self(),
+            pthread_mach_thread_np(pthread_self()),
             THREAD_TIME_CONSTRAINT_POLICY,
             (thread_policy_t)&tc,
             THREAD_TIME_CONSTRAINT_POLICY_COUNT
@@ -8113,7 +8458,7 @@ static NTSTATUS set_thread_qos(void *p)
         thread_precedence_policy_data_t prec;
         prec.importance = 31;
         kern_return_t kr = thread_policy_set(
-            mach_thread_self(),
+            pthread_mach_thread_np(pthread_self()),
             THREAD_PRECEDENCE_POLICY,
             (thread_policy_t)&prec,
             THREAD_PRECEDENCE_POLICY_COUNT

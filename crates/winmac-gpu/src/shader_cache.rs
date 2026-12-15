@@ -719,7 +719,7 @@ pub(crate) fn runtime_options() -> winmac_shader::emit::Options {
         early_depth: crate::mac_switches::early_depth(under_wine()),
         atomic_lock_helpers: lock_writers[0],
         atomic_lock_keys: lock_writers[1],
-        lds_order: crate::mac_switches::lds_order(),
+        lds_order: false,
         halves_exchange: crate::mac_switches::exchange(),
         uav_size_level0: crate::mac_switches::uav_size_level0(),
         // Per program (`host_shader_with`, `WINMAC_CONSERVATIVE_HIZ`).
@@ -745,7 +745,7 @@ pub(crate) fn runtime_options() -> winmac_shader::emit::Options {
         // (`crate::pipeline::builder`).
         thread_counts: false,
         halves_uniform_strict: crate::mac_switches::uniform_strict(),
-        halves_order: crate::mac_switches::halves_order(),
+        halves_order: false,
         shader_clean: crate::mac_switches::shader_clean(),
         fast_math: crate::mac_switches::fast_math(),
         halves_fast_first: crate::mac_switches::fast_first(),
@@ -796,6 +796,9 @@ pub(crate) fn host_shader_with(
     let mut options = options;
     // One program at a time, if the switch lists hashes (mac).
     options.uav_size_level0 = crate::mac_switches::uav_size_level0_for(container);
+    // The order switches, per program when they list hashes (mac).
+    options.lds_order = crate::mac_switches::lds_order_for(container);
+    options.halves_order = crate::mac_switches::halves_order_for(container);
     // The depth pyramid build's taps as minimum gathers (`WINMAC_CONSERVATIVE_HIZ`).
     options.min_gather_samples = conservative_hiz(container);
     if options.min_gather_samples {

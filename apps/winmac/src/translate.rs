@@ -452,7 +452,12 @@ fn warm_stamp(dir: &Path, pack: &Path) -> Option<PathBuf> {
 /// (`prebuild`).
 pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result<()> {
     let paths = crate::default_paths(paths)?;
-    let shaders = winmac_core::Config::load()?.cache_subdir("shaders")?;
+    let config = winmac_core::Config::load()?;
+    let shaders = config.cache_subdir("shaders")?;
+    // Match d3d12x::use_shader_cache before any worker can open the Metal device.
+    if pipelines && std::env::var("WINMAC_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("metal")) {
+        winmac_gpu::use_metal_cache(config.cache_subdir("metal")?);
+    }
     let Some(dir) = winmac_gpu::shader_cache::use_shader_cache(shaders.clone()) else {
         anyhow::bail!("no shader cache in {}", shaders.display());
     };

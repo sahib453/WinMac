@@ -44,12 +44,15 @@ struct Place {
     calls: AtomicU64,
     nanos: AtomicU64,
     longest: AtomicU64,
+    /// The milliseconds asked for (calls with a time limit), and the longest a call ran past its limit.
+    asked: AtomicU64,
+    late: AtomicU64,
     /// A bit a thread, by its id's low six bits: how many threads called.
     threads: AtomicU64,
 }
 
 static COUNTED: [Place; PLACES + 1] = [const {
-    Place { key: AtomicUsize::new(0), calls: AtomicU64::new(0), nanos: AtomicU64::new(0), longest: AtomicU64::new(0), threads: AtomicU64::new(0) }
+    Place { key: AtomicUsize::new(0), calls: AtomicU64::new(0), nanos: AtomicU64::new(0), longest: AtomicU64::new(0), asked: AtomicU64::new(0), late: AtomicU64::new(0), threads: AtomicU64::new(0) }
 }; PLACES + 1];
 
 fn place(key: usize) -> &'static Place {
@@ -65,8 +68,8 @@ fn place(key: usize) -> &'static Place {
     &COUNTED[PLACES]
 }
 
-/// Call `call` (its number in [`NAMES`]) made from `caller` took `wait`.
-fn counted<R>(call: usize, caller: usize, wait: impl FnOnce() -> R) -> R {
+/// Call `call` (its number in [`NAMES`]) made from `caller` took `wait`; `ms` is the time limit it asked for.
+fn counted<R>(call: usize, caller: usize, ms: u32, wait: impl FnOnce() -> R) -> R {
     // An address outside the image is a caller above the title, and reads as one.
     let offset = runtime::main_image().and_then(|base| caller.checked_sub(base)).filter(|&o| o < 1 << 40).unwrap_or(0);
     let place = place((call << 56 | offset) + 1);
@@ -76,6 +79,10 @@ fn counted<R>(call: usize, caller: usize, wait: impl FnOnce() -> R) -> R {
     place.calls.fetch_add(1, Relaxed);
     place.nanos.fetch_add(nanos, Relaxed);
     place.longest.fetch_max(nanos, Relaxed);
+    if ms != u32::MAX {
+        place.asked.fetch_add(ms as u64, Relaxed);
+        place.late.fetch_max(nanos.saturating_sub(ms as u64 * 1_000_000), Relaxed);
+    }
     // SAFETY: no arguments.
     let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     place.threads.fetch_or(1 << ((thread >> 2) & 63), Relaxed);
@@ -84,12 +91,13 @@ fn counted<R>(call: usize, caller: usize, wait: impl FnOnce() -> R) -> R {
 
 /// The line for the last `seconds`, longest standing first.
 fn report(seconds: f64) {
-    let mut places: Vec<(usize, u64, u64, u64, u32)> = COUNTED
+    let mut places: Vec<(usize, u64, u64, u64, u32, u64, u64)> = COUNTED
         .iter()
         .filter_map(|p| {
             let calls = p.calls.swap(0, Relaxed);
             let (nanos, longest, threads) = (p.nanos.swap(0, Relaxed), p.longest.swap(0, Relaxed), p.threads.swap(0, Relaxed));
-            (calls > 0).then(|| (p.key.load(Relaxed), calls, nanos, longest, threads.count_ones()))
+            let (asked, late) = (p.asked.swap(0, Relaxed), p.late.swap(0, Relaxed));
+            (calls > 0).then(|| (p.key.load(Relaxed), calls, nanos, longest, threads.count_ones(), asked, late))
         })
         .collect();
     if places.is_empty() {
@@ -99,12 +107,18 @@ fn report(seconds: f64) {
     let text: Vec<String> = places
         .iter()
         .take(18)
-        .map(|&(key, calls, nanos, longest, threads)| {
+        .map(|&(key, calls, nanos, longest, threads, asked, late)| {
             let (call, offset) = (key.wrapping_sub(1) >> 56, key.wrapping_sub(1) & ((1 << 56) - 1));
             let name = NAMES.get(call).copied().unwrap_or("?");
             let at = if key == 0 { "further places".to_owned() } else if offset == 0 { format!("{name} outside the title") } else { format!("{name} +{offset:#x}") };
+            // Where a time limit was asked for: its sum, and the longest a call ran past it (a late wake).
+            let limit = if asked > 0 || late > 0 {
+                format!(", asked {:.1} ms/s, latest {:.1} ms over", asked as f64 / seconds, late as f64 / 1e6)
+            } else {
+                String::new()
+            };
             format!(
-                "{at}: {:.0} calls/s, {:.1} ms/s, longest {:.1} ms, {threads} threads",
+                "{at}: {:.0} calls/s, {:.1} ms/s, longest {:.1} ms, {threads} threads{limit}",
                 calls as f64 / seconds,
                 nanos as f64 / 1e6 / seconds,
                 longest as f64 / 1e6
@@ -122,8 +136,8 @@ extern "system" fn Sleep(_ms: u32) {
 }
 
 extern "system" fn sleep_from(ms: u32, caller: usize) {
-    // SAFETY: the title's call, passed on.
-    counted(0, caller, || unsafe { windows_sys::Win32::System::Threading::Sleep(ms) });
+    // The title's call, passed on (through `WINMAC_SLEEP_DIRECT` where that is on).
+    counted(0, caller, ms, || super::sleep_direct::sleep(ms));
 }
 
 #[unsafe(naked)]
@@ -133,7 +147,7 @@ extern "system" fn WaitForSingleObject(_handle: isize, _ms: u32) -> u32 {
 
 extern "system" fn wait_one_from(handle: isize, ms: u32, caller: usize) -> u32 {
     // SAFETY: the title's call, passed on.
-    counted(1, caller, || unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(handle as _, ms) })
+    counted(1, caller, ms, || unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(handle as _, ms) })
 }
 
 #[unsafe(naked)]
@@ -143,7 +157,7 @@ extern "system" fn WaitForSingleObjectEx(_handle: isize, _ms: u32, _alertable: i
 
 extern "system" fn wait_one_ex_from(handle: isize, ms: u32, alertable: i32, caller: usize) -> u32 {
     // SAFETY: the title's call, passed on.
-    counted(2, caller, || unsafe { windows_sys::Win32::System::Threading::WaitForSingleObjectEx(handle as _, ms, alertable) })
+    counted(2, caller, ms, || unsafe { windows_sys::Win32::System::Threading::WaitForSingleObjectEx(handle as _, ms, alertable) })
 }
 
 /// Four arguments in registers: the place goes on the stack as a fifth, in a
@@ -164,7 +178,7 @@ extern "system" fn WaitForMultipleObjects(_count: u32, _handles: *const isize, _
 
 extern "system" fn wait_many_from(count: u32, handles: *const isize, all: i32, ms: u32, caller: usize) -> u32 {
     // SAFETY: the title's call, passed on.
-    counted(3, caller, || unsafe { windows_sys::Win32::System::Threading::WaitForMultipleObjects(count, handles.cast(), all, ms) })
+    counted(3, caller, ms, || unsafe { windows_sys::Win32::System::Threading::WaitForMultipleObjects(count, handles.cast(), all, ms) })
 }
 
 #[unsafe(naked)]
@@ -174,7 +188,7 @@ extern "system" fn SleepConditionVariableCS(_variable: *mut core::ffi::c_void, _
 
 extern "system" fn sleep_condition_from(variable: *mut core::ffi::c_void, section: *mut core::ffi::c_void, ms: u32, caller: usize) -> i32 {
     // SAFETY: the title's call, passed on.
-    counted(4, caller, || unsafe { windows_sys::Win32::System::Threading::SleepConditionVariableCS(variable.cast(), section.cast(), ms) })
+    counted(4, caller, ms, || unsafe { windows_sys::Win32::System::Threading::SleepConditionVariableCS(variable.cast(), section.cast(), ms) })
 }
 
 pub(crate) fn module() -> HleModule {

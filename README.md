@@ -37,6 +37,10 @@
 
 If your download includes **WinMac.app**, extract the whole folder to a writable location and keep the app beside `setup.sh`. A source checkout can build the app first with **Build Launcher.command** once the Xcode Command Line Tools are installed.
 
+WinMac checks GitHub for a newer stable release when it opens. Choose **Update & Restart** to download and verify the release, update the launcher and sources, and rebuild the Metal bridge if installed. Finish setup or stop the game first. **Later** dismisses the offer. To retry, use **WinMac → Check for Updates…**. If the shader translator changed, expect another shader warm-up on the next game start.
+
+Updates keep your settings, Wine prefix, saves and logs. ZIP installations keep replaced files in a hidden `.winmac-backup-*` folder. Git checkouts update only when tracked files are clean and the current branch can fast-forward to the release tag.
+
 **If macOS cannot verify the developer**, open WinMac.app once and dismiss the warning. This preview is not notarized. Only proceed if you trust the source and are confident the files are intact. Go to **Apple menu → System Settings → Privacy & Security → Security**, find WinMac and click **Open Anyway**. Authenticate if asked and confirm **Open**. This creates an exception for WinMac. If macOS reports malware or damage, stop. See [Apple’s guidance](https://support.apple.com/en-us/102445) and [START HERE.txt](START%20HERE.txt).
 
 WinMac.app always uses native Metal. Apple’s Game Porting Toolkit supplies required shader tools. On a fresh installation the **System** page guides you through Rosetta, Xcode Command Line Tools and Homebrew. Download the **Game Porting Toolkit** disk image yourself from Apple and select it with **Choose .dmg**. Click **Run setup** to review the installation before approving it. Keep the launcher open and follow progress under **Session**. Setup saves a log in `bench-logs/`. If a step fails, fix the problem and run setup again from **System**.
@@ -115,7 +119,7 @@ Everything below has a working default; change it only if your Mac or your taste
 | **Render quality** | **Graphics → Render quality** or `WINMAC_UPSCALER_MODE=quality` for the game’s original render size | Balanced (58%) |
 | **Output size** | `WINMAC_OUTPUT=1280x720` (or `1664x936`) | the title's own, 1920x1080 |
 | **Frame generation** | F10 > Frame generation (MetalFX, macOS 26 or newer), or `WINMAC_METALFX_FG=0` | on |
-| **Mouse look** | Click the window to capture the mouse; **F8** or **Option+Esc** releases it. F10 > Mouse look speed | on |
+| **Mouse look** | Click the window to capture the mouse; **F6** or **Option+Esc** releases it. F10 > Mouse look speed | on |
 | **Frame-rate counter** | F10 > Frame-rate counter, or `WINMAC_METAL_FPS_OVERLAY=0` | on |
 | **16 GB Macs** | `WINMAC_SET=16gb` before the launcher | Macs with 32 GB or less get a Metal budget of 45 % of memory automatically |
 
@@ -174,6 +178,8 @@ RAYS=compute WINMAC_GAME_EXE="/path/to/<title executable>.exe" tools/macos/play-
 ```
 
 **Default resolution.** Series S outputs 1920×1080. On the supported build, the Mac launchers default to [Balanced (58%)](docs/tuning.md#balanced-rendering) in every lighting mode. At 1080p, MetalFX temporal scales 1120×624 up to the output size. Choose Quality for 1280×720 internal rendering. Other executable builds keep their original render size.
+
+**FSR 4 (optional).** In WinMac.app, **System → FSR 4 upscaler → Install FSR 4** sets up AMD's FSR 4 upscaler through a community Metal port (about a minute, a 30 MB download); **Skip for now** puts it off, and the same panel installs it later. From a terminal, `sh tools/macos/fsr4/install.sh` does the same. It keeps thin things such as overhead wires whole while the camera moves, where MetalFX temporal breaks them into dashes. Once installed, WinMac.app uses FSR 4 Lite by default on M5 (**Graphics → Upscaler** lists the other FSR 4 models and MetalFX). On M1 to M4 FSR 4 is experimental: it runs slower kernels, so MetalFX temporal stays the default and you choose FSR 4 on **Graphics → Upscaler**; if it cannot start, MetalFX temporal upscales. On the command line `WINMAC_FSR4=1` in front of a launcher turns it on. It works with frame generation and needs 1920×1080 output. See [tools/macos/fsr4/README.md](tools/macos/fsr4/README.md).
 
 `WINMAC_OUTPUT=<width>x<height>` sets another output size, one of the title's display modes (1280x720, 1664x936 or 1920x1080 on the Series S profile), and the render size follows it (736×416 at 1280×720 with Balanced). It changes the title's code at load, at places built in for the supported build or named by a title profile's `[resolution]` ([docs/tuning.md](docs/tuning.md#output-size-winmac_output)); every place is compared first, so another build keeps its own size (`resolution not applied`). The first starts at a new size translate shaders again (here about 4,200 programs over two starts; the first of them stopped by itself once, the title's own hang check, so start it again).
 
@@ -279,21 +285,13 @@ tools/macos/score-bench.sh bench-logs/ab-profile.log bench-logs/ab-builtin.log
 
 ## Controls (PC layout, the default)
 
-| Input | Action |
-|---|---|
-| Click in the window | Capture the mouse for the camera (F8 or Option+Esc gives the cursor back; plain Esc is the pause menu) |
-| Mouse / trackpad movement | Camera |
-| Left / right click | Right / left trigger |
-| W A S D | Move |
-| Shift / Space / F / R | A / X / Y / B |
-| Tab / Q or E | Left / right shoulder |
-| Left Ctrl or C / Z | Left / right stick click |
-| V / Esc or P | View / Menu |
-| Arrow keys | D-pad |
-| I J K L | Camera from the keyboard |
-| F10 | Settings menu |
+W A S D move, mouse looks, left / right button shoot / aim, 1 to 8 pick from the weapon wheel, W / S drive. The full table and `controls.ini` are in [docs/macos.md](docs/macos.md#controls). F10 opens the settings menu.
 
-`WINMAC_KEYMAP=legacy` brings back the older keyboard layout. Xbox and PlayStation pads work through SDL in Wine: see [docs/macos.md](docs/macos.md).
+Open **WinMac.app → Controls → View and edit…** to change keyboard, mouse and controller buttons. Save and restart the game. WASD drives while the arrow keys navigate the phone. Backspace sends B during gameplay and in menus. F6 or Option+Esc releases the mouse.
+
+For the controls from before PR #21, select **Controls → Control layout → Xbox (pre-PR #21)** or set `WINMAC_KEYMAP=xbox`. This restores Xbox prompts, the fixed key layout, stick-based mouse look and F8 for mouse release. The separate Legacy layout remains available.
+
+Pair a DualSense, DualShock 4, Xbox or other SDL-compatible pad with macOS. Select **Controls → Button prompts** for PlayStation, Xbox or Nintendo icons. See [Game controllers](docs/macos.md#game-controllers) for setup and troubleshooting.
 
 ---
 

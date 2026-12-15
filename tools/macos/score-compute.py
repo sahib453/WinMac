@@ -2,7 +2,9 @@
 """Rank compute pipelines by total GPU time in the last N reports of each launch.
 
 Use WINMAC_METAL_GPU_TIMES=2 WINMAC_METAL_GPU_TIMES_ROWS=600 WINMAC_PROGRAM_NAMES=1.
-Only logged rows count. Mixed encoders charge all their dispatches to the first pipeline.
+Only logged rows count. By default mixed encoders charge their work to the first pipeline.
+Use --unmixed-only with WINMAC_METAL_GPU_TIMES=1 to keep only single-pipeline rows.
+Use --by-dispatches to find high-frequency kernels independently of total time.
 Use --frame-marker with the exact name of a program dispatched once per rendered frame.
 Use --skip-last to inspect an earlier slowdown after the game has recovered.
 """
@@ -12,7 +14,7 @@ from collections import Counter, deque
 from pathlib import Path
 
 
-def measure(lines, count, details=False, frame_marker=None, skip_last=0):
+def measure(lines, count, details=False, frame_marker=None, skip_last=0, unmixed_only=False, by_dispatches=False):
     reports = deque(maxlen=count + skip_last)
     shaders = {}
     binaries = {}
@@ -34,9 +36,13 @@ def measure(lines, count, details=False, frame_marker=None, skip_last=0):
             if row:
                 handle, ms, mixed, calls = row.groups()
                 shader = shaders.get(handle, handle)
+                if details and handle not in groups:
+                    shape = re.search(r"groups of (\d+x\d+x\d+)", line)
+                    if shape:
+                        groups[handle] = shape[1]
                 key = (shader, binaries.get(handle), groups.get(handle)) if details else shader
                 reports[-1].append((key, float(ms), int(mixed), int(calls)))
-        elif details and "dxil " in line and " fnv " in line:
+        elif "dxil " in line and " fnv " in line:
             match = re.search(r"compute pipeline (0x\w+) dxil (\d+) bytes fnv ([0-9a-f]{16})", line)
             if match:
                 handle, size, fnv = match.groups()
@@ -75,12 +81,20 @@ def measure(lines, count, details=False, frame_marker=None, skip_last=0):
             if len(markers) != 1 or markers[0][0] or not markers[0][1]:
                 raise ValueError("need one unmixed frame marker in every report")
             frames += markers[0][1]
+        if unmixed_only:
+            # Filter after validating frame markers. Dropping a mixed marker
+            # would silently undercount frames and inflate costs per frame.
+            report = [row for row in report if not row[2]]
         seen.update({key for key, *_ in report})
         for key, duration, other, dispatches in report:
             total[key] += duration
             mixed[key] += other
             calls[key] += dispatches
-    for key, duration in total.most_common():
+    if not total:
+        raise ValueError("no single-pipeline rows in selected reports")
+    ranking = calls if by_dispatches else total
+    for key, _ in ranking.most_common():
+        duration = total[key]
         average = f"{duration / calls[key]:.4f}" if calls[key] else "n/a"
         if details:
             shader, binary, group = key
@@ -99,6 +113,8 @@ if __name__ == "__main__":
     parser.add_argument("--skip-last", type=int, default=0, help="exclude this many recent GPU reports")
     parser.add_argument("--frame-marker", help="exact program name dispatched once per frame")
     parser.add_argument("--details", action="store_true", help="split by DXIL binary and show threadgroup sizes")
+    parser.add_argument("--unmixed-only", action="store_true", help="exclude rows containing mixed encoders")
+    parser.add_argument("--by-dispatches", action="store_true", help="rank by dispatch count instead of duration")
     parser.add_argument("--top", type=int, default=15)
     parser.add_argument("logs", nargs="+", type=Path)
     args = parser.parse_args()
@@ -114,7 +130,8 @@ if __name__ == "__main__":
                 columns = "DXIL FNV           bytes    threads  " if args.details else ""
                 prefix = " ms/frame " if args.frame_marker else ""
                 print(f"{prefix} total ms ms/dispatch dispatches   mixed reports  {columns}program")
-                rows = measure(log, args.reports, args.details, args.frame_marker, args.skip_last)
+                rows = measure(log, args.reports, args.details, args.frame_marker, args.skip_last,
+                               args.unmixed_only, args.by_dispatches)
                 for _, row in zip(range(args.top), rows):
                     print(row)
         except (ValueError, OSError) as error:

@@ -3,6 +3,25 @@ import Foundation
 
 @main
 struct LauncherTests {
+    // Build just the DOS, COFF and fixed optional headers for the launcher preflight.
+    static func peHeader(machine: UInt16 = 0x8664, magic: UInt16 = 0x020b,
+                         offset: UInt32 = 0x80, optionalSize: UInt16 = 112) -> Data {
+        let pe = 0x80
+        var bytes = Data(repeating: 0, count: pe + 24 + 112)
+        func put<T: FixedWidthInteger>(_ value: T, at start: Int) {
+            withUnsafeBytes(of: value.littleEndian) {
+                bytes.replaceSubrange(start..<(start + $0.count), with: $0)
+            }
+        }
+        bytes.replaceSubrange(0..<2, with: [0x4d, 0x5a])
+        put(offset, at: 0x3c)
+        bytes.replaceSubrange(pe..<(pe + 4), with: [0x50, 0x45, 0, 0])
+        put(machine, at: pe + 4)
+        put(optionalSize, at: pe + 20)
+        put(magic, at: pe + 24)
+        return bytes
+    }
+
     static func main() throws {
         precondition(Settings.validCustomKey("WINMAC_OVERRIDE_2"))
         precondition(!Settings.validCustomKey("WINMAC_BAD; echo"))
@@ -23,7 +42,7 @@ struct LauncherTests {
         """.write(to: stub, atomically: true, encoding: .utf8)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stub.path)
         let exe = temp.appendingPathComponent("Player's Game.exe")
-        try Data().write(to: exe)
+        try peHeader().write(to: exe)
         var settings = Settings(exe: exe.path, folder: temp.path)
         precondition(settings.environment["WINMAC_PREWARM"] == nil)
         settings.values["WINMAC_PREWARM"] = "only"
@@ -44,6 +63,54 @@ struct LauncherTests {
         settings.migrateAspectRatio()
         precondition(settings.extra[aspect] == nil && settings.environment[aspect] == nil)
         precondition(settings.problem(root: repo) == nil)
+        var candidate = settings
+        let link = temp.appendingPathComponent("Player's Game Link.EXE")
+        try fm.createSymbolicLink(at: link, withDestinationURL: exe)
+        candidate.exe = link.path
+        precondition(candidate.problem(root: repo) == nil)
+
+        var invalidSignature = peHeader()
+        invalidSignature[0x82] = 1
+        let malformed = "The selected .exe has a missing or damaged PE header."
+        let invalidCases: [(String, Data, String)] = [
+            ("PE32", peHeader(machine: 0x014c, magic: 0x010b, optionalSize: 96),
+             "This game .exe is 32-bit (PE32)."),
+            ("ARM64", peHeader(machine: 0xaa64), "This game .exe uses ARM64."),
+            ("unknown machine", peHeader(machine: 0x1234), "This game .exe uses an unsupported CPU architecture"),
+            ("empty", Data(), malformed),
+            ("non-PE", Data((0..<160).map { UInt8(truncatingIfNeeded: $0 * 73 + 11) }), malformed),
+            ("truncated DOS header", Data(peHeader().prefix(63)), malformed),
+            ("truncated COFF header", Data(peHeader().prefix(0x80 + 23)), malformed),
+            ("truncated optional header", Data(peHeader().dropLast()), malformed),
+            ("oversized optional header", peHeader(optionalSize: .max), malformed),
+            ("undersized optional header", peHeader(optionalSize: 2), malformed),
+            ("unknown optional magic", peHeader(magic: 0), malformed),
+            ("overlapping PE offset", peHeader(offset: 63), malformed),
+            ("offset past EOF", peHeader(offset: 4096), malformed),
+            ("extreme PE offset", peHeader(offset: .max), malformed),
+            ("invalid PE signature", invalidSignature, malformed)
+        ]
+        let invalid = temp.appendingPathComponent("Invalid.exe")
+        candidate.exe = invalid.path
+        var failures: [String] = []
+        for (label, bytes, expected) in invalidCases {
+            try bytes.write(to: invalid)
+            let problem = candidate.problem(root: repo)
+            if problem?.hasPrefix(expected) != true {
+                failures.append("\(label) reported \(problem ?? "no error")")
+            }
+        }
+        let fifo = temp.appendingPathComponent("Pipe.exe")
+        precondition(mkfifo(fifo.path, 0o600) == 0)
+        candidate.exe = fifo.path
+        if candidate.problem(root: repo)?.contains("regular file") != true {
+            failures.append("named pipe did not report a regular-file error")
+        }
+        if !failures.isEmpty {
+            throw NSError(domain: "Launcher executable preflight", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: failures.joined(separator: "; ")])
+        }
+        print("Launcher executable preflight passed (2 valid and \(invalidCases.count + 1) rejected)")
         settings.folder = repo.path
         precondition(settings.problem(root: repo) != nil)
         settings.folder = temp.path
@@ -61,6 +128,16 @@ struct LauncherTests {
             precondition(p.terminationStatus == 0)
             return String(decoding: output, as: UTF8.self)
         }
+        var controls = settings
+        controls.values["WINMAC_PROMPTS"] = "playstation"
+        controls.values["WINMAC_ONE_PAD"] = "1"
+        controls.values["WINMAC_KEYMAP"] = "xbox"
+        let xbox = controls.process(root: repo).environment!
+        precondition(xbox["WINMAC_KEYMAP"] == "xbox")
+        precondition(xbox["WINMAC_PROMPTS"] == "xbox" && xbox["WINMAC_ONE_PAD"] == "0")
+        controls.values["WINMAC_KEYMAP"] = "pc"
+        precondition(controls.environment["WINMAC_PROMPTS"] == "playstation")
+        precondition(controls.environment["WINMAC_ONE_PAD"] == "1")
         let setup = repo.appendingPathComponent("setup.sh")
         try """
         [[ -f ./tools/macos/winmac.sh ]] || exit 1
@@ -142,6 +219,96 @@ struct LauncherTests {
             let explicit = try run(settings.process(root: repo))
             precondition(explicit == override + "\n")
         }
+        // FSR 4 is the launcher's own choice and its default: the game gets the temporal path and the FSR 4 switches.
+        // Frame generation stays the launcher's own setting.
+        try """
+        #!/bin/bash
+        printf '%s\\n' "$WINMAC_FIDELITYFX_METALFX" "$WINMAC_FSR4" "$WINMAC_FSR4_MODE" "$WINMAC_METALFX_FG"
+        """.write(to: stub, atomically: false, encoding: .utf8)
+        settings = Settings(exe: exe.path, folder: temp.path)
+        settings.values["WINMAC_METALFX_FG"] = "0"
+        Settings.fsrNative = true
+        // Before macOS 26 there is no frame generation: its setting is neither shown nor passed on.
+        Settings.frameGeneration = false
+        precondition(settings.active.allSatisfy { !$0.id.hasPrefix("WINMAC_METALFX_FG") })
+        precondition(settings.environment["WINMAC_METALFX_FG"] == nil)
+        let fsrOlder = try run(settings.process(root: repo))
+        precondition(fsrOlder.hasPrefix("temporal\n412\nlite\n"))
+        Settings.frameGeneration = true
+        precondition(settings.active.contains { $0.id == "WINMAC_METALFX_FG" })
+        let fsrDefault = try run(settings.process(root: repo))
+        precondition(fsrDefault == "temporal\n412\nlite\n0\n")
+        settings.values[upscaler.id] = "fsr4-full-lossy"
+        settings = try JSONDecoder().decode(Settings.self, from: JSONEncoder().encode(settings))
+        precondition(!settings.command.contains("fsr4-"))
+        let fsrLossy = try run(settings.process(root: repo))
+        precondition(fsrLossy == "temporal\n412\nfull-lossy\n0\n")
+        for choice in upscaler.choices.map(\.0) where choice.hasPrefix("fsr4-") {
+            settings.values[upscaler.id] = choice
+            precondition(["lite", "lite-pixfix", "full", "full-exact", "full-lossy"].contains(settings.environment["WINMAC_FSR4_MODE"]!))
+        }
+        settings.values[upscaler.id] = "temporal"
+        precondition(settings.environment["WINMAC_FSR4"] == nil)
+        precondition(settings.environment["WINMAC_METALFX_FG"] == "0")
+        precondition(settings.active.contains { $0.id == "WINMAC_METALFX_FG" })
+        // Without the FSR 4 component the Upscaler menu names what runs.
+        precondition(settings.upscalerDefault(fsrInstalled: true) == "FSR 4 Lite (default)")
+        precondition(settings.upscalerDefault(fsrInstalled: false) == "MetalFX temporal (default)")
+        precondition(settings.upscalerLabel("fsr4-full", "FSR 4.1.1 full model", fsrInstalled: false).hasSuffix("(not installed)"))
+        precondition(settings.upscalerLabel("temporal", "MetalFX temporal", fsrInstalled: false) == "MetalFX temporal")
+        settings.values[upscaler.id] = "fsr4-full"
+        precondition(settings.upscalerHint(fsrInstalled: false).hasPrefix("FSR 4 is not installed"))
+        precondition(settings.upscalerHint(fsrInstalled: true) == upscaler.hint)
+        // On M1 to M4 FSR 4 is experimental: MetalFX temporal is the default, with frame generation as before, and
+        // FSR 4 runs only when it is chosen. A saved choice is kept.
+        precondition(!settings.upscalerChoices.contains { $0.0 == "fsr4-lite" })
+        Settings.fsrNative = false
+        settings.values[upscaler.id] = nil
+        precondition(settings.fsrMode == nil && settings.environment["WINMAC_FSR4"] == nil)
+        precondition(settings.environment[upscaler.id] == nil && settings.environment["WINMAC_METALFX_FG"] == "0")
+        precondition(settings.upscalerDefault(fsrInstalled: true) == "MetalFX temporal (default)")
+        precondition(settings.upscalerChoices.first?.0 == "fsr4-lite")
+        precondition(settings.upscalerLabel("fsr4-lite", "FSR 4 Lite", fsrInstalled: true) == "FSR 4 Lite (experimental)")
+        precondition(settings.upscalerLabel("fsr4-lite", "FSR 4 Lite", fsrInstalled: false) == "FSR 4 Lite (not installed)")
+        precondition(settings.upscalerLabel("temporal", "MetalFX temporal", fsrInstalled: true) == "MetalFX temporal")
+        precondition(settings.upscalerHint(fsrInstalled: true).hasPrefix("FSR 4 is experimental on M1 to M4"))
+        settings.values[upscaler.id] = "fsr4-lite"
+        let fsrExperimental = try run(settings.process(root: repo))
+        precondition(fsrExperimental == "temporal\n412\nlite\n0\n")
+        Settings.fsrNative = true
+        // The System page's optional FSR 4 step: installed means the bridge and the runtime folder, and the
+        // install runs the checkout's own script from its folder (a path with a space and a quote here).
+        let runtime = temp.appendingPathComponent("fsr runtime")
+        precondition(!Settings.fsrInstalled(root: repo, runtime: runtime))
+        for part in ["x86_64-windows/winmac_metal.dll", "x86_64-unix/winmac_metal.so"] {
+            let file = repo.appendingPathComponent("target/metal-fsr4/" + part)
+            try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: file)
+        }
+        precondition(!Settings.fsrInstalled(root: repo, runtime: runtime))
+        try fm.createDirectory(at: runtime.appendingPathComponent("build/fsr412_native_1080"), withIntermediateDirectories: true)
+        precondition(Settings.fsrInstalled(root: repo, runtime: runtime))
+        // install.sh notes the runtime folder it used beside the bridge. Without the note it is the port's folder.
+        precondition(Settings.fsrRuntime(root: repo).path.hasSuffix("/Library/Application Support/fsr4-native-macos"))
+        try (runtime.path + "\n").write(to: repo.appendingPathComponent("target/metal-fsr4/fsr4-root"), atomically: true, encoding: .utf8)
+        precondition(Settings.fsrRuntime(root: repo).path == runtime.path)
+        precondition(Settings.fsrInstalled(root: repo))
+        try fm.removeItem(at: runtime.appendingPathComponent("build"))
+        precondition(!Settings.fsrInstalled(root: repo))
+        try fm.createDirectory(at: runtime.appendingPathComponent("build/fsr412_native_1080"), withIntermediateDirectories: true)
+        // A bridge older than its source does not count.
+        let bridgeSource = scripts.appendingPathComponent("metal-bridge.sh")
+        try Data().write(to: bridgeSource)
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: bridgeSource.path)
+        precondition(!Settings.fsrInstalled(root: repo, runtime: runtime))
+        try fm.removeItem(at: bridgeSource)
+        try fm.createDirectory(at: scripts.appendingPathComponent("fsr4"), withIntermediateDirectories: true)
+        try """
+        [ -f ./setup.sh ] || exit 1
+        printf '%s\\n' "$0" "${WINMAC_FSR4_ROOT-unset}"
+        """.write(to: scripts.appendingPathComponent("fsr4/install.sh"), atomically: true, encoding: .utf8)
+        let fsrInstall = try run(Settings.fsrProcess(root: repo))
+        precondition(fsrInstall == "\(scripts.path)/fsr4/install.sh\nunset\n", fsrInstall)
         print("Launcher tests passed with \(hashes.count) hardware replacements")
     }
 }

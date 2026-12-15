@@ -3,6 +3,8 @@
 //! The Mac launcher sets WINMAC_AUDIO_STEADY. Diagnostics can also observe
 //! the original behavior with retries disabled.
 
+mod queued;
+
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -31,7 +33,15 @@ static STREAMS: AtomicU64 = AtomicU64::new(0);
 static MAX_WAIT_US: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn on() -> bool {
-    super::super::apu::audio_diag_on() || retry()
+    queued::enabled() || super::super::apu::audio_diag_on() || retry() || output_marked()
+}
+
+/// The thread that writes the stream's periods is told apart for `WINMAC_SLEEP_DIRECT` and `WINMAC_AUDIO_OUTPUT_RT`.
+fn output_marked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        super::super::sleep_direct::on() || std::env::var_os("WINMAC_AUDIO_OUTPUT_RT").is_some_and(|v| v == "1")
+    })
 }
 
 fn retry() -> bool {
@@ -101,7 +111,7 @@ impl IMMDevice_Impl for SteadyDevice_Impl {
                 return (Interface::vtable(&self.host).Activate)(Interface::as_raw(&self.host), iid, context, params, out).ok();
             }
             let client: ISpatialAudioClient = self.host.Activate(context, (!params.is_null()).then_some(params))?;
-            let wrapped: ISpatialAudioClient = SteadyClient { host: client }.into();
+            let wrapped: ISpatialAudioClient = SteadyClient { host: client, device: self.host.clone() }.into();
             *out = wrapped.into_raw();
         }
         Ok(())
@@ -120,15 +130,58 @@ impl IMMDevice_Impl for SteadyDevice_Impl {
     }
 }
 
+/// Static speaker directions when the host has no positions. LFE is non-directional.
+#[allow(non_upper_case_globals)]
+pub(super) fn speaker_position(kind: AudioObjectType) -> Option<(f32, f32, f32)> {
+    use windows::Win32::Media::Audio::*;
+    // cos(30°) keeps the front and rear pairs on the unit circle.
+    let a = 0.8660254;
+    // 1 / sqrt(3) normalizes the diagonal height channels.
+    let b = 0.57735026;
+    Some(match kind {
+        AudioObjectType_FrontLeft => (-0.5, 0., -a),
+        AudioObjectType_FrontRight => (0.5, 0., -a),
+        AudioObjectType_FrontCenter => (0., 0., -1.),
+        AudioObjectType_LowFrequency => (0., 0., 0.),
+        AudioObjectType_SideLeft => (-1., 0., 0.),
+        AudioObjectType_SideRight => (1., 0., 0.),
+        AudioObjectType_BackLeft => (-0.5, 0., a),
+        AudioObjectType_BackRight => (0.5, 0., a),
+        AudioObjectType_BackCenter => (0., 0., 1.),
+        AudioObjectType_TopFrontLeft => (-b, b, -b),
+        AudioObjectType_TopFrontRight => (b, b, -b),
+        AudioObjectType_TopBackLeft => (-b, b, b),
+        AudioObjectType_TopBackRight => (b, b, b),
+        AudioObjectType_BottomFrontLeft => (-b, -b, -b),
+        AudioObjectType_BottomFrontRight => (b, -b, -b),
+        AudioObjectType_BottomBackLeft => (-b, -b, b),
+        AudioObjectType_BottomBackRight => (b, -b, b),
+        _ => return None,
+    })
+}
+
 #[implement(ISpatialAudioClient)]
 struct SteadyClient {
+    device: IMMDevice,
     host: ISpatialAudioClient,
 }
 
 impl ISpatialAudioClient_Impl for SteadyClient_Impl {
     fn GetStaticObjectPosition(&self, kind: AudioObjectType, x: *mut f32, y: *mut f32, z: *mut f32) -> Result<()> {
+        if queued::enabled() && (x.is_null() || y.is_null() || z.is_null()) {
+            return Err(E_POINTER.into());
+        }
         // SAFETY: the title's out pointers, passed to the host's live client.
-        unsafe { self.host.GetStaticObjectPosition(kind, x, y, z) }
+        let result = unsafe { self.host.GetStaticObjectPosition(kind, x, y, z) };
+        if queued::enabled()
+            && matches!(&result, Err(e) if e.code() == windows::Win32::Foundation::E_NOTIMPL)
+            && let Some(position) = speaker_position(kind)
+        {
+            // SAFETY: all three caller-provided outputs are non-null.
+            unsafe { (*x, *y, *z) = position; }
+            return Ok(());
+        }
+        result
     }
     fn GetNativeStaticObjectTypeMask(&self) -> Result<AudioObjectType> {
         // SAFETY: a plain call on the host's live client.
@@ -144,7 +197,13 @@ impl ISpatialAudioClient_Impl for SteadyClient_Impl {
     }
     fn GetMaxFrameCount(&self, format: *const WAVEFORMATEX) -> Result<u32> {
         // SAFETY: the title's format, passed on.
-        unsafe { self.host.GetMaxFrameCount(format) }
+        unsafe {
+            let native = self.host.GetMaxFrameCount(format)?;
+            if queued::enabled() && queued::supports(format) {
+                return Ok(queued::FRAMES);
+            }
+            Ok(native)
+        }
     }
     fn IsAudioObjectFormatSupported(&self, format: *const WAVEFORMATEX) -> Result<()> {
         // SAFETY: as above.
@@ -167,6 +226,10 @@ impl ISpatialAudioClient_Impl for SteadyClient_Impl {
                 ).ok();
             }
             *out = std::ptr::null_mut();
+            if queued::enabled() && let Some(stream) = queued::open(&self.device, params)? {
+                *out = stream.into_raw();
+                return Ok(());
+            }
             let stream: ISpatialAudioObjectRenderStream = self.host.ActivateSpatialAudioStream(params)?;
             let streams = STREAMS.fetch_add(1, Ordering::Relaxed) + 1;
             if super::super::apu::audio_diag_on() && streams.is_power_of_two() {
@@ -212,6 +275,9 @@ impl ISpatialAudioObjectRenderStreamBase_Impl for SteadyStream_Impl {
         static CALLS: AtomicU64 = AtomicU64::new(0);
         if super::super::apu::audio_diag_on() && CALLS.fetch_add(1, Ordering::Relaxed) % 256 == 0 {
             report();
+        }
+        if output_marked() {
+            super::super::apu::promote_audio_thread("audio-output");
         }
         retry_full(retry(), RETRY_FOR, || {
             // SAFETY: the title's output pointers remain live for the synchronous call.

@@ -444,8 +444,9 @@ const BLOCK_256_3D: [[u32; 3]; 5] = [[8, 4, 8], [4, 4, 8], [4, 4, 4], [4, 2, 4],
 const BLOCK_1K_3D: [[u32; 3]; 5] = [[16, 8, 8], [8, 8, 8], [8, 8, 4], [8, 4, 4], [4, 4, 4]];
 
 impl Layout {
-    pub fn new(desc: &Desc) -> Result<Layout, Error> {
-        let d = *desc;
+    /// Validate a plane description and return `block_log2` without
+    /// allocating mip tables.
+    fn validate_desc(d: &Desc) -> Result<u32, Error> {
         let block_log2 = d.swizzle.block_log2().ok_or(Error::Invalid)?;
         let valid = (1..=MAX_EXTENT).contains(&d.width)
             && (1..=MAX_EXTENT).contains(&d.height)
@@ -464,6 +465,12 @@ impl Layout {
         if !valid {
             return Err(Error::Invalid);
         }
+        Ok(block_log2)
+    }
+
+    pub fn new(desc: &Desc) -> Result<Layout, Error> {
+        let d = *desc;
+        let block_log2 = Self::validate_desc(&d)?;
         if block_log2 == 0 {
             Ok(Layout::linear(d))
         } else {
@@ -2057,6 +2064,45 @@ pub struct Texture {
 }
 
 impl Texture {
+    /// Validate `desc` with the exact same rules as [`Texture::new`] and
+    /// return its resolved swizzle mode without allocating any plane or
+    /// mip vectors.
+    pub fn validate(desc: &TextureDesc) -> Result<Swizzle, Error> {
+        let f = format(desc.format).ok_or(Error::Invalid)?;
+        let depth3d = if desc.dimension == Dimension::Tex3d {
+            desc.depth_or_array
+        } else {
+            1
+        };
+        let mips = match desc.mips {
+            0 => {
+                32 - desc
+                    .width
+                    .max(desc.height)
+                    .max(depth3d)
+                    .max(1)
+                    .leading_zeros()
+            }
+            n => n,
+        };
+        let plane = |bytes| Desc {
+            dimension: desc.dimension,
+            width: desc.width,
+            height: desc.height,
+            depth: desc.depth_or_array,
+            mips,
+            element_bytes: bytes,
+            block: f.block,
+            samples: desc.samples.max(1),
+            swizzle: desc.swizzle,
+        };
+        Layout::validate_desc(&plane(f.bytes))?;
+        if f.stencil {
+            Layout::validate_desc(&plane(1))?;
+        }
+        Ok(desc.swizzle)
+    }
+
     pub fn new(desc: &TextureDesc) -> Result<Texture, Error> {
         let f = format(desc.format).ok_or(Error::Invalid)?;
         let depth3d = if desc.dimension == Dimension::Tex3d {
@@ -3735,5 +3781,117 @@ mod tests {
             checked > 100,
             "only {checked} random descriptions were valid"
         );
+    }
+
+    #[test]
+    fn validate_matches_texture_new_across_valid_and_invalid_descs() {
+        let cases = [
+            // Valid 2D, 3D, 1D, stencil, MSAA, linear, and explicit swizzles.
+            TextureDesc {
+                dimension: Dimension::Tex2d,
+                width: 256,
+                height: 256,
+                depth_or_array: 1,
+                mips: 0,
+                format: 28,
+                samples: 1,
+                swizzle: Swizzle::SW_4KB_S,
+            },
+            TextureDesc {
+                dimension: Dimension::Tex2d,
+                width: 128,
+                height: 128,
+                depth_or_array: 1,
+                mips: 1,
+                format: 45, // D24_UNORM_S8_UINT (two planes: depth + stencil)
+                samples: 4,
+                swizzle: Swizzle::SW_64KB_Z_X,
+            },
+            TextureDesc {
+                dimension: Dimension::Tex3d,
+                width: 64,
+                height: 64,
+                depth_or_array: 32,
+                mips: 0,
+                format: 98, // BC7
+                samples: 1,
+                swizzle: Swizzle::SW_64KB_S,
+            },
+            TextureDesc {
+                dimension: Dimension::Tex1d,
+                width: 512,
+                height: 1,
+                depth_or_array: 4,
+                mips: 0,
+                format: 28,
+                samples: 1,
+                swizzle: Swizzle::LINEAR,
+            },
+            // Invalid cases: unknown format, bad swizzle, 1D height > 1, 3D bad swizzle, MSAA linear, 0 width.
+            TextureDesc {
+                dimension: Dimension::Tex2d,
+                width: 64,
+                height: 64,
+                depth_or_array: 1,
+                mips: 1,
+                format: 999,
+                samples: 1,
+                swizzle: Swizzle::SW_4KB_S,
+            },
+            TextureDesc {
+                dimension: Dimension::Tex2d,
+                width: 64,
+                height: 64,
+                depth_or_array: 1,
+                mips: 1,
+                format: 28,
+                samples: 1,
+                swizzle: Swizzle(3),
+            },
+            TextureDesc {
+                dimension: Dimension::Tex1d,
+                width: 64,
+                height: 2,
+                depth_or_array: 1,
+                mips: 1,
+                format: 28,
+                samples: 1,
+                swizzle: Swizzle::LINEAR,
+            },
+            TextureDesc {
+                dimension: Dimension::Tex3d,
+                width: 64,
+                height: 64,
+                depth_or_array: 8,
+                mips: 1,
+                format: 28,
+                samples: 1,
+                swizzle: Swizzle::SW_256B_S,
+            },
+            TextureDesc {
+                dimension: Dimension::Tex2d,
+                width: 64,
+                height: 64,
+                depth_or_array: 1,
+                mips: 1,
+                format: 28,
+                samples: 4,
+                swizzle: Swizzle::LINEAR,
+            },
+            TextureDesc {
+                dimension: Dimension::Tex2d,
+                width: 0,
+                height: 64,
+                depth_or_array: 1,
+                mips: 1,
+                format: 28,
+                samples: 1,
+                swizzle: Swizzle::SW_4KB_S,
+            },
+        ];
+        for td in cases {
+            let expected = Texture::new(&td).map(|t| t.planes[0].layout.desc.swizzle);
+            assert_eq!(Texture::validate(&td), expected, "mismatch for {td:?}");
+        }
     }
 }

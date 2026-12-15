@@ -4,6 +4,7 @@ private struct Prerequisites: Sendable {
     let tools: Bool
     let rosetta: Bool
     let brew: Bool
+    let metal: Bool
     let freeGB: Int?
 
     static func inspect() -> Self {
@@ -22,7 +23,7 @@ private struct Prerequisites: Sendable {
                     rosetta: succeeds("/usr/bin/arch", ["-x86_64", "/usr/bin/true"]),
                     brew: Settings.baseEnvironment["PATH"]!.split(separator: ":").contains {
                         fm.isExecutableFile(atPath: String($0) + "/brew")
-                    }, freeGB: bytes.map { $0 >> 30 })
+                    }, metal: succeeds("/usr/bin/xcrun", ["-f", "metal"]), freeGB: bytes.map { $0 >> 30 })
     }
 }
 
@@ -44,8 +45,67 @@ struct SetupGuide: View {
     @State private var revision = 0
     @State private var confirm = false
     @State private var expand = false
+    @State private var confirmFSR = false
+    // The optional FSR 4 step was put off. It stays on this page as one line and can be installed any time.
+    @AppStorage("fsrSkipped") private var fsrSkipped = false
 
     var body: some View {
+        Group {
+            setup
+            if !s.needsSetup && !root.path.contains("/AppTranslocation/") { fsr }
+        }
+    }
+
+    /// The optional FSR 4 upscaler: offered once WinMac itself is set up, and skippable.
+    @ViewBuilder var fsr: some View {
+        let installed = s.fsrInstalled
+        let recent = ProcessInfo.processInfo.isOperatingSystemAtLeast(.init(majorVersion: 26, minorVersion: 0, patchVersion: 0))
+        Panel {
+            HStack {
+                Text("FSR 4 upscaler").font(.title3.bold())
+                Text(Settings.fsrNative ? "Optional" : "Optional · Experimental on M1 to M4").font(.callout).foregroundStyle(.secondary)
+                Spacer()
+                if installed { Button("Reinstall") { confirmFSR = true }.disabled(s.running) }
+                else if fsrSkipped { Button("Install") { confirmFSR = true }.disabled(s.running || !recent || prerequisites?.metal != true) }
+            }
+            if installed {
+                row(Settings.fsrNative ? "Installed. Graphics → Upscaler uses FSR 4 Lite unless you choose another."
+                    : "Installed. Experimental on this Mac: MetalFX temporal stays the default, and Graphics → Upscaler lists the FSR 4 models to try.", true)
+            } else if !recent {
+                Text("FSR 4 needs macOS 26 or newer. MetalFX temporal upscales on this Mac.").foregroundStyle(.secondary)
+            } else if s.settingUp {
+                Button("View progress") { showSession() }.buttonStyle(.link)
+            } else {
+                if fsrSkipped {
+                    Text("Skipped. MetalFX temporal upscales until you install it.").foregroundStyle(.secondary)
+                } else {
+                    Text("AMD’s FSR 4 keeps thin details such as overhead wires steady while the camera moves. Installing takes about a minute and downloads 30 MB from a community Metal port’s release; about 120 MB is kept in your Library folder. Without it, MetalFX temporal upscales as before."
+                         + (Settings.fsrNative ? "" : " On M1 to M4 it is experimental: it costs more GPU time than on M5, MetalFX temporal stays the default, and you choose FSR 4 on Graphics → Upscaler."))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let info = prerequisites, !info.metal {
+                    row("Xcode Metal toolchain", false)
+                    command("xcodebuild -downloadComponent MetalToolchain")
+                }
+                if !fsrSkipped {
+                    HStack {
+                        Button("Install FSR 4") { confirmFSR = true }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(s.running || prerequisites?.metal != true)
+                        Button("Skip for now") { fsrSkipped = true }
+                    }
+                }
+            }
+        }
+        .alert(installed ? "Reinstall FSR 4?" : "Install FSR 4?", isPresented: $confirmFSR) {
+            Button("Cancel", role: .cancel) {}
+            Button("Download and install") { fsrSkipped = false; s.installFSR(); showSession() }
+        } message: {
+            Text("This runs tools/macos/fsr4/install.sh from \(root.path). It downloads the FSR 4 Metal port’s v3.2 release from GitHub, which includes AMD’s model data, into \(Settings.fsrDownload.path), compiles it for this Mac and builds a second Metal bridge. Quit the game first. Keep WinMac open.")
+        }
+    }
+
+    @ViewBuilder var setup: some View {
         let files = s.checks
         let missing = files.contains { !$0.1 }
         let source = fm.isReadableFile(atPath: root.appendingPathComponent("setup.sh").path)

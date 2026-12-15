@@ -148,6 +148,12 @@ if [[ ! -f $bridge || tools/macos/metal-bridge.sh -nt $bridge ]]; then
   [[ -x $mingw_cc ]] || die "no $mingw_cc: brew install mingw-w64 and run ./setup.sh again"
   sh tools/macos/metal-bridge.sh target/metal "$mingw_cc" || die "the Metal bridge failed to build"
 fi
+# The optional FSR 4 bridge (tools/macos/fsr4/install.sh), where it is installed: built again with the same rule.
+fsr_bridge=target/metal-fsr4/x86_64-windows/winmac_metal.dll
+if [[ -f $fsr_bridge && ( tools/macos/metal-bridge.sh -nt $fsr_bridge || tools/macos/fsr4/build.sh -nt $fsr_bridge ) ]]; then
+  say "building the FSR 4 Metal bridge"
+  sh tools/macos/fsr4/install.sh || echo "the FSR 4 bridge failed to build; MetalFX temporal upscales until sh tools/macos/fsr4/install.sh succeeds" >&2
+fi
 
 # Leave the running app intact when the player starts setup from its System page.
 if [[ ${WINMAC_SKIP_LAUNCHER_BUILD:-0} != 1 ]]; then

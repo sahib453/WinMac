@@ -3,9 +3,11 @@ import SwiftUI
 @main
 struct WinMacApp: App {
     @StateObject private var session = Session()
+    @StateObject private var updater = Updater()
     var body: some Scene {
         Window("WinMac", id: "main") {
-            Launcher(s: session)
+            Launcher(s: session, updater: updater)
+                .onAppear { updater.check() }
                 .frame(minWidth: 870, minHeight: 640)
                 .preferredColorScheme(.dark).tint(mint)
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in session.cleanUp() }
@@ -13,12 +15,20 @@ struct WinMacApp: App {
         .defaultSize(width: 980, height: 750)
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentMinSize)
+        .commands {
+            CommandGroup(after: .appInfo) {
+                Button(updater.checking ? "Checking for Updates…" : "Check for Updates…") {
+                    updater.check(manual: true)
+                    NSApp.windows.first { $0.title == "WinMac" }?.makeKeyAndOrderFront(nil)
+                }.disabled(updater.checking || updater.installing)
+            }
+        }
     }
 }
 
 enum Page: String, CaseIterable {
     case play = "Play", graphics = "Graphics", controls = "Controls", performance = "Performance"
-    case system = "System", session = "Session", advanced = "Advanced", support = "Support"
+    case system = "System", session = "Session", advanced = "Advanced", support = "Help"
     var icon: String {
         switch self {
         case .play: "play.fill"
@@ -28,13 +38,14 @@ enum Page: String, CaseIterable {
         case .system: "macwindow"
         case .session: "text.alignleft"
         case .advanced: "slider.horizontal.3"
-        case .support: "heart"
+        case .support: "questionmark.circle"
         }
     }
 }
 
 struct Launcher: View {
     @ObservedObject var s: Session
+    @ObservedObject var updater: Updater
     @State private var page = Page.play
     @State private var warn = false
     @State private var reset = false
@@ -64,6 +75,32 @@ struct Launcher: View {
                             .background(item == page ? mint.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 10))
                     }.buttonStyle(.plain).foregroundStyle(item == page ? mint : .white.opacity(0.78))
                 }
+                // Links, not pages: the website, then Support with its two ways to give attached under it.
+                Link(destination: URL(string: "https://sahib.win")!) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "globe").frame(width: 22)
+                        Text("Website")
+                        Spacer()
+                        Image(systemName: "arrow.up.right").font(.caption)
+                    }.padding(12).contentShape(Rectangle())
+                }.buttonStyle(.plain).foregroundStyle(.white.opacity(0.78))
+                Divider().padding(.vertical, 8)
+                HStack(spacing: 10) {
+                    Image(systemName: "heart.fill").foregroundStyle(.red).frame(width: 22)
+                    Text("Support").bold()
+                }.padding(.horizontal, 12).padding(.bottom, 4)
+                VStack(spacing: 6) {
+                    Link(destination: URL(string: "https://ko-fi.com/sahib453")!) {
+                        Label("Ko-fi", systemImage: "cup.and.saucer.fill").font(.headline).foregroundStyle(.white)
+                            .frame(maxWidth: .infinity).frame(height: 44)
+                            .background(.red, in: RoundedRectangle(cornerRadius: 10))
+                    }.buttonStyle(.plain).help("Support WinMac on Ko-fi")
+                    Link(destination: URL(string: "https://github.com/sponsors/sahib453")!) {
+                        Label("GitHub Sponsors", systemImage: "heart").font(.callout)
+                            .frame(maxWidth: .infinity).frame(height: 32)
+                            .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                    }.buttonStyle(.plain).foregroundStyle(.white.opacity(0.85)).help("Sponsor the project on GitHub")
+                }.padding(.leading, 12)
                 Divider().padding(.vertical, 12)
                 HStack {
                     Label(s.status, systemImage: "circle.fill").foregroundStyle(s.running ? mint : .secondary)
@@ -84,6 +121,24 @@ struct Launcher: View {
                         Button("Reset launch options") { reset = true }.buttonStyle(.link)
                     }
                 }.padding(.top, 36).padding(.horizontal, 32).padding(.bottom, 18)
+                if let release = updater.available {
+                    HStack {
+                        if updater.installing {
+                            ProgressView().controlSize(.small)
+                            Text("Installing \(release.tag_name)… Keep WinMac open.")
+                        } else {
+                            Text("WinMac \(release.tag_name) is available.").bold()
+                            Spacer()
+                            Link("Release notes", destination: URL(string: "https://github.com/sahib453/WinMac/releases/latest")!)
+                            Button("Later") { updater.available = nil }
+                            Button("Update & Restart") { updater.install() }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(s.running || updater.checking)
+                                .help("Finish setup or stop the game before updating.")
+                        }
+                    }.padding(12).background(mint.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                        .padding(.horizontal, 32).padding(.bottom, 12)
+                }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         switch page {
@@ -99,8 +154,8 @@ struct Launcher: View {
                             heading("World detail")
                             options(world)
                         case .controls:
-                            options(inputOptions)
-                            Panel { Text("Click the game window to capture the mouse. F8 or Option + Esc releases it. Left and right clicks act as triggers. Open settings with F10 or the controller’s View and Menu buttons together.") }
+                            Controls(settings: s.settings)
+                            options(inputOptions.filter { opt in s.settings.active.contains { $0.id == opt.id } })
                         case .performance: options(memoryOptions)
                         case .system: system
                         case .session: session
@@ -115,6 +170,10 @@ struct Launcher: View {
             if firstVisit && s.needsSetup { page = .system }
             firstVisit = false
         }
+        .disabled(updater.installing)
+        .alert("WinMac Updates", isPresented: Binding(get: { updater.notice != nil }, set: { if !$0 { updater.notice = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: { Text(updater.notice ?? "") }
         .alert("Shader warm-up", isPresented: $warn) {
             Button("Cancel", role: .cancel) {}
             Button("Start game") { s.start() }
@@ -143,7 +202,8 @@ struct Launcher: View {
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(opt.name).fontWeight(.medium)
-                        let hint = opt.id == "RAYS" ? s.settings.lightingHint : opt.hint
+                        let hint = opt.id == "RAYS" ? s.settings.lightingHint
+                            : opt.id == upscaler.id ? s.settings.upscalerHint(fsrInstalled: s.fsrInstalled) : opt.hint
                         if !hint.isEmpty { Text(hint).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
                     }
                     Spacer()
@@ -155,9 +215,12 @@ struct Launcher: View {
                             }
                         }
                     )) {
-                        Text(opt.defaultLabel).tag(nil as String?)
-                        ForEach(opt.choices, id: \.0) { value, label in
-                            Text(label).tag(Optional(value)).disabled(opt.id == "WINMAC_OUTPUT" && !s.settings.supportsOutput(value))
+                        let fsr = opt.id != upscaler.id || s.fsrInstalled
+                        Text(opt.id == upscaler.id ? s.settings.upscalerDefault(fsrInstalled: fsr) : opt.defaultLabel).tag(nil as String?)
+                        ForEach(opt.id == upscaler.id ? s.settings.upscalerChoices : opt.choices, id: \.0) { value, label in
+                            Text(s.settings.upscalerLabel(value, label, fsrInstalled: fsr)).tag(Optional(value))
+                                .disabled((opt.id == "WINMAC_OUTPUT" && !s.settings.supportsOutput(value))
+                                          || (!fsr && value.hasPrefix("fsr4-")))
                         }
                     }.labelsHidden().frame(width: 175).disabled(!active.contains(opt.id))
                 }.help(opt.id)
@@ -300,17 +363,6 @@ struct Launcher: View {
 
     var support: some View {
         Group {
-            Panel {
-                Label("Support WinMac", systemImage: "heart.fill").font(.title2.bold()).foregroundStyle(mint)
-                Text("If WinMac helps you play on your Mac, you can support Sahib’s work on the launcher and compatibility layer.")
-                Link(destination: URL(string: "https://ko-fi.com/sahib453")!) {
-                    Label("Support on Ko-fi", systemImage: "cup.and.saucer.fill")
-                }.buttonStyle(Primary())
-                Divider()
-                Link(destination: URL(string: "https://github.com/sahib453/WinMac")!) {
-                    Label("WinMac on GitHub · Sponsor the project ↗", systemImage: "chevron.left.forwardslash.chevron.right")
-                }
-            }
             heading("First start")
             Panel { Text(shaderAdvice).lineSpacing(3).fixedSize(horizontal: false, vertical: true) }
             heading("Troubleshooting")

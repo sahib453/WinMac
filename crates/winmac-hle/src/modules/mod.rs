@@ -13,8 +13,10 @@ pub mod audio;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;
+pub(crate) mod dscache;
 #[cfg(windows)]
 pub mod dstorage;
+pub(crate) mod dstorage_zlib;
 #[cfg(windows)]
 pub mod fidelityfx;
 #[cfg(windows)]
@@ -29,10 +31,12 @@ pub mod media;
 pub mod net;
 #[cfg(windows)]
 pub mod frame_waits;
+pub mod sleep_direct;
 pub mod read_stats;
 pub mod rpcrt4;
 pub mod speech;
 pub mod storage;
+pub mod title_controls;
 pub mod xasync;
 pub mod xg;
 pub mod xgame;
@@ -95,6 +99,9 @@ pub(crate) fn all() -> Vec<HleModule> {
     #[cfg(windows)]
     if frame_waits::on() {
         all.push(frame_waits::module());
+    } else if sleep_direct::on() {
+        // macOS port: the title's Sleep without Wine's yield (the counting module passes its own on).
+        all.push(sleep_direct::module());
     }
     all
 }

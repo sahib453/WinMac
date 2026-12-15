@@ -20,7 +20,10 @@
 // The readers are Windows and test code (`super::view_at`, the heap sync).
 #![cfg_attr(not(any(windows, test)), allow(dead_code))]
 
-use super::View;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{LazyLock, OnceLock, RwLock};
+
+use super::{FxBuildHasher, FxHashMap, View, fx_hash};
 
 /// Where the kind sits in a record's `generation` word.
 pub(super) const KIND_SHIFT: u32 = 30;
@@ -50,16 +53,64 @@ const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 /// hold the address (10 and 11).
 type Shape = (bool, [u32; 14], [u32; 14]);
 
-/// The shapes of placed views named whole, and where each is. A lock of its
-/// own: nearly every placed view has a shape seen before, so it is taken
-/// shared, apart from the table's.
-struct Shapes {
-    list: Vec<Shape>,
-    index: std::collections::BTreeMap<Shape, u32>,
+/// Lock-free append-only slab storage for placed view shapes: 1,024 shapes
+/// per slab (4,096 slabs = `SHAPES`), allocated on demand so `view_of` and
+/// `current` never take a lock.
+const SHAPE_SLAB_SHIFT: usize = 10;
+const SHAPE_SLAB_SIZE: usize = 1 << SHAPE_SLAB_SHIFT;
+const SHAPE_SLAB_MASK: usize = SHAPE_SLAB_SIZE - 1;
+const SHAPE_SLAB_COUNT: usize = SHAPES >> SHAPE_SLAB_SHIFT;
+
+static SHAPE_SLABS: [OnceLock<Box<[OnceLock<Shape>]>>; SHAPE_SLAB_COUNT] =
+    [const { OnceLock::new() }; SHAPE_SLAB_COUNT];
+static SHAPE_NEXT_ID: AtomicU32 = AtomicU32::new(0);
+
+const SHAPE_SHARD_COUNT: usize = 64;
+
+#[repr(align(64))]
+struct ShapeShard(RwLock<FxHashMap<Shape, u32>>);
+
+static SHAPE_SHARDS: LazyLock<Box<[ShapeShard]>> = LazyLock::new(|| {
+    (0..SHAPE_SHARD_COUNT)
+        .map(|_| ShapeShard(RwLock::new(FxHashMap::with_hasher(FxBuildHasher))))
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
+});
+
+#[inline]
+fn shape_shard(shape: &Shape) -> &'static ShapeShard {
+    let h = fx_hash(shape);
+    &SHAPE_SHARDS[((h ^ (h >> 32)) as usize) & (SHAPE_SHARD_COUNT - 1)]
 }
 
-static SHAPE_TABLE: std::sync::RwLock<Shapes> =
-    std::sync::RwLock::new(Shapes { list: Vec::new(), index: std::collections::BTreeMap::new() });
+#[inline]
+fn shape_get(id: usize) -> Option<&'static Shape> {
+    if id >= SHAPES {
+        return None;
+    }
+    SHAPE_SLABS[id >> SHAPE_SLAB_SHIFT]
+        .get()?
+        .get(id & SHAPE_SLAB_MASK)?
+        .get()
+}
+
+fn claim_shape_id() -> Option<u32> {
+    let mut cur = SHAPE_NEXT_ID.load(Ordering::Relaxed);
+    loop {
+        if cur as usize >= SHAPES {
+            return None;
+        }
+        match SHAPE_NEXT_ID.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(cur),
+            Err(next) => cur = next,
+        }
+    }
+}
 
 /// The kind a record's `generation` word says (0: a table entry).
 pub(super) fn kind(generation: u32) -> u32 {
@@ -143,23 +194,28 @@ fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, 
 /// The number of `shape`, a new one if it is not there yet; `None` when the
 /// shapes are full (the view is then a table entry).
 fn shape_number(shape: Shape) -> Option<u32> {
-    if let Some(&at) = SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner()).index.get(&shape) {
+    let shard = shape_shard(&shape);
+    if let Some(&at) = shard.0.read().unwrap_or_else(|e| e.into_inner()).get(&shape) {
         return Some(at);
     }
-    let mut shapes = SHAPE_TABLE.write().unwrap_or_else(|e| e.into_inner());
-    if let Some(&at) = shapes.index.get(&shape) {
+    let mut map = shard.0.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(&at) = map.get(&shape) {
         return Some(at);
     }
-    if shapes.list.len() >= SHAPES {
-        return None;
-    }
-    let at = shapes.list.len() as u32;
+    let at = claim_shape_id()?;
     // `WINMAC_HEAP_PROFILE`: what a new shape is, at each doubling of their number.
     if crate::heapprof::on() && at >= 1024 && at.is_power_of_two() {
         tracing::info!("heap profile: placed shape {at}: unordered {}, resource {:x?}, view {:x?}", shape.0, shape.1, shape.2);
     }
-    shapes.list.push(shape);
-    shapes.index.insert(shape, at);
+    let id = at as usize;
+    let slab = SHAPE_SLABS[id >> SHAPE_SLAB_SHIFT].get_or_init(|| {
+        (0..SHAPE_SLAB_SIZE)
+            .map(|_| OnceLock::new())
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    });
+    let _ = slab[id & SHAPE_SLAB_MASK].set(shape);
+    map.insert(shape, at);
     Some(at)
 }
 
@@ -195,8 +251,7 @@ pub(super) fn view_of(i: u32, generation: u32) -> Option<View> {
             let payload = payload(i, generation);
             let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
             let address = if kind == MIP { crate::mips::from_record(address) } else { address };
-            let shapes = SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner());
-            let &(unordered, resource, rest) = shapes.list.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
+            let &(unordered, resource, rest) = shape_get((payload >> PLACED_ADDRESS_BITS) as usize)?;
             let mut desc = [0u32; 16];
             desc[..10].copy_from_slice(&rest[..10]);
             (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
@@ -215,7 +270,7 @@ pub(super) fn current(i: u32, generation: u32) -> bool {
         CONSTANT => true,
         PLACED | MIP => {
             let shape = (payload(i, generation) >> PLACED_ADDRESS_BITS) as usize;
-            shape < SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner()).list.len()
+            shape_get(shape).is_some()
         }
         _ => false,
     }
@@ -224,7 +279,7 @@ pub(super) fn current(i: u32, generation: u32) -> bool {
 /// The shapes of placed views kept (for the views line).
 #[cfg(windows)]
 pub(super) fn shapes() -> usize {
-    SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner()).list.len()
+    SHAPE_NEXT_ID.load(Ordering::Relaxed) as usize
 }
 
 #[cfg(test)]
@@ -353,5 +408,48 @@ mod tests {
         let (a, _) = shape(false, plain_resource, texture);
         texture[9] = 7;
         assert_ne!(shape(false, plain_resource, texture).0, a);
+    }
+
+    #[test]
+    fn shapes_span_multiple_slabs() {
+        let count = SHAPE_SLAB_SIZE + 128;
+        let mut records = Vec::with_capacity(count);
+        for n in 0..count {
+            let mut resource: [u32; 14] = [1, 0, 0, 0, 0x5ee4_0000 + n as u32, 0, 1, 1, 0, 1, 0, 1, 0, 0];
+            let mut desc: [u32; 16] = [0x27, 1, 0x1688, 0, 0, 0, 0x11, 0, 1, 0, 0x4960_0000, 0xd, 0, 0, 0, 0];
+            (resource[1], resource[13], desc[3], desc[9]) = (0, 0, 0, 0);
+            let view = View::Placed(false, resource, desc);
+            let [i, generation] = words(&view, true).expect("fits");
+            records.push((i, generation, view));
+        }
+        for (i, generation, view) in records {
+            assert!(current(i, generation));
+            assert_eq!(view_of(i, generation), Some(view));
+        }
+    }
+
+    #[test]
+    fn concurrent_shape_registration_returns_consistent_ids() {
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    let mut ids = Vec::new();
+                    for k in 0..64u32 {
+                        let resource: [u32; 14] = [1, 0, 0, 0, 0x5ee5_0000 + k, 0, 1, 1, 0, 1, 0, 1, 0, 0];
+                        let desc: [u32; 16] = [0x27, 1, 0x1688, 0, 0, 0, 0x11, 0, 1, 0, 0x4970_0000 + t * 0x1000, 0xd, 0, 0, 0, 0];
+                        let view = View::Placed(false, resource, desc);
+                        let [i, generation] = words(&view, true).expect("fits");
+                        assert!(current(i, generation));
+                        assert_eq!(view_of(i, generation), Some(view));
+                        ids.push(payload(i, generation) >> PLACED_ADDRESS_BITS);
+                    }
+                    ids
+                })
+            })
+            .collect();
+        let results: Vec<Vec<u64>> = threads.into_iter().map(|h| h.join().unwrap()).collect();
+        for other in &results[1..] {
+            assert_eq!(other, &results[0]);
+        }
     }
 }

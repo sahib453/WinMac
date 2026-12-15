@@ -131,6 +131,8 @@ mod native_write_dests;
 pub(crate) mod metal;
 #[cfg(windows)]
 pub use metal::use_cache as use_metal_cache;
+#[cfg(any(windows, test))]
+mod metal_pass_samples;
 // Native builds still exercise mip handles and their layouts, without the Wine bridge.
 #[cfg(not(windows))]
 mod metal {

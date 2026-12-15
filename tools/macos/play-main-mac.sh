@@ -31,15 +31,24 @@ if ls "$(dirname "$0")/../../shaders/replace/"*.compute.views > /dev/null 2>&1 |
 fi
 if [ "${WINMAC_GPU:-}" = metal ]; then
   case "${RAYS:-$rays_default}" in
-    0) ;;
-    compute) . "$(dirname "$0")/rays-compute.sh" ;;
+    0)
+      lighting="stand-in (RAYS=0)"
+      if [ -z "${RAYS:-}" ]; then
+        lighting="stand-in (default). Use RAYS=1 for bundled hardware rays."
+      fi ;;
+    compute)
+      . "$(dirname "$0")/rays-compute.sh"
+      lighting="compute (RAYS=compute)" ;;
     *)
       . "$(dirname "$0")/rays.sh"
       if [ -z "${WINMAC_SHADER_REPLACE:-}" ]; then
         echo "play-main-mac.sh: hardware rays require tracing shaders. Use RAYS=compute or install the tracing pack." >&2
         exit 1
-      fi ;;
+      fi
+      lighting="hardware"
+      if [ "${RAYS:-}" = hybrid ]; then lighting="hybrid"; fi ;;
   esac
+  echo "play-main-mac.sh: selected lighting: $lighting" >&2
 fi
 d WINMAC_PATCH_MASKED all;        d WINMAC_FAULT_TRACKING 1
 d WINMAC_HALVES_LOCAL 1;          d WINMAC_HALVES_SHARED_LDS 1
@@ -78,9 +87,11 @@ d WINMAC_VIEW_INLINE all
 d WINMAC_HALVES_LDS_ROUNDS 1;     d WINMAC_PLACED_AT_ONCE keep
 d WINMAC_INPUT_LATCH 1;           d WINMAC_INPUT_REFOCUS 1
 # PC keyboard and mouse controls: click the window to capture the mouse for the camera, left / right click are the
-# triggers, F8 or Option+Esc gives the cursor back. The settings menu's Controls page (F10) sets the mouse speed.
-# WINMAC_KEYMAP=legacy turns the PC layout off.
+# triggers, F6 or Option+Esc gives the cursor back. The settings menu's Controls page (F10) sets the mouse speed.
+# WINMAC_KEYMAP=xbox restores the pre-PR #21 layout, including F8 and separate controller slots.
 d WINMAC_KEYMAP pc
+# Keep keyboard and mouse available when a controller connects.
+if [ "$WINMAC_KEYMAP" = xbox ]; then d WINMAC_ONE_PAD 0; else d WINMAC_ONE_PAD 1; fi
 d WINMAC_INPUT_WATCH 1;           d WINMAC_STICK_DEADZONE 0.15
 d WINMAC_TIME_STEP_MAX 0.25;     d WINMAC_DESCRIPTOR_AS_DATA 1
 d WINMAC_PAD_REARM 1;            d WINMAC_PAD_RUMBLE 0
@@ -100,6 +111,16 @@ case " $* " in *series-s*) d WINMAC_PRESENT_PLANE 0; d WINMAC_PRESENT_COMPOSITE 
 if [ "${WINMAC_GPU:-}" = metal ]; then
   # Wine can wake the spatial mixer before a full period fits in its buffer.
   d WINMAC_AUDIO_STEADY 1
+  # The title's mixer and the audio decoders ahead of other threads, and the process above other programs. With
+  # other programs busy on every core (60 busy processes on a 15-core M5 Pro) the mixer made 90 to 150 of its
+  # 187.5 blocks a second, heard as stutter, with either switch alone 95 to 165; with both it kept 186 to 188, and
+  # the frame rate under that load was 25 against 14. Standing in the city with nothing else running, the frame
+  # rate and GPU time were the same with and without them (27.9 fps, 35.1 ms). 0 turns each off.
+  d WINMAC_AUDIO_PRIORITY 1
+  d WINMAC_PROCESS_PRIORITY 1
+  # The title's Sleep without Wine's yield: with every core busy the yield held the mixer's pacing thread back for
+  # 10 ms at a time and the sound stuttered (docs/tuning.md). 0 gives Wine's own Sleep back.
+  d WINMAC_SLEEP_DIRECT 1
   # Merge larger batches under backlog and reuse unchanged encoder bindings.
   d WINMAC_PACKET_WINDOW 1
   d WINMAC_BIND_REUSE 1
@@ -199,6 +220,8 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # MetalFX frame interpolation: a frame made between every two the title presents, from the temporal upscale's depth and
   # motion vectors (macOS 26 or later; needs WINMAC_FIDELITYFX_METALFX=temporal). A fast pan shows streaks at the edge of
   # made frames, and the real frame is shown half a frame later. 0 turns it off.
+  # Only a caller-supplied switch takes precedence over settings.ini.
+  export WINMAC_METALFX_FG_EXPLICIT="${WINMAC_METALFX_FG:+1}"
   d WINMAC_METALFX_FG 1
   # A wrap that overlaps no other is added without the lock that every heap slot built on a recording thread reads
   # (recording threads stood 7 ms of a 49 ms frame on it; 2 to 4 ms shorter frames at like load). 0 turns it off.
@@ -213,6 +236,8 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   d WINMAC_METAL_TARGET_EVICT 1
   # Repair invalid motion with the title's camera, keeping valid vectors at depth edges.
   # The guard corrects outliers in generated frames when both rendered frames agree.
+  # Only a caller-supplied switch takes precedence over settings.ini.
+  export WINMAC_METALFX_FG_CLEAN_EXPLICIT="${WINMAC_METALFX_FG_CLEAN:+1}"
   d WINMAC_METALFX_FG_CLEAN 1
   d WINMAC_METALFX_FG_PRESERVE 1
   d WINMAC_METALFX_FG_GUARD 1
@@ -250,8 +275,8 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   d WINMAC_METAL_AMORTIZE_VIEW_PRUNE 1
   d WINMAC_METAL_CLEAN_VERIFY 1
   # Left off: WINMAC_METAL_VIEWED_SCAN and WINMAC_METAL_LATE_ENTRIES (with the view cache together, coloured blocks over
-  # skin in one run); WINMAC_APU_ASYNC, WINMAC_DSP_ASYNC, WINMAC_DSP_RAMP, WINMAC_AUDIO_PRIORITY and
-  # WINMAC_PROCESS_PRIORITY (together 1 to 2 fps slower).
+  # skin in one run); WINMAC_APU_ASYNC, WINMAC_DSP_ASYNC and WINMAC_DSP_RAMP (with WINMAC_AUDIO_PRIORITY
+  # and WINMAC_PROCESS_PRIORITY, which are on above, together 1 to 2 fps slower).
   # Left off: WINMAC_BCPACK_FAST (under Rosetta 1.2 to 1.3 times faster for 256 KiB of output or more, 8 to 10 % slower
   # for smaller BC7 and BC6H textures).
 fi

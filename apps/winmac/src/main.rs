@@ -23,6 +23,7 @@ mod subrender;
 mod tables;
 #[cfg(windows)]
 mod translate;
+mod title_fixes;
 #[cfg(any(windows, target_os = "macos"))]
 mod warm;
 

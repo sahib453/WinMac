@@ -34,6 +34,7 @@ use crate::hold::ValueWait;
 use crate::metal::stream::{Attachment, RenderStage};
 use crate::metal::texture::MetalTexture;
 use crate::metal::{Handle, Stream, format};
+use crate::metal_pass_samples::render_pass_samples;
 use crate::object::This;
 use crate::queue::Written;
 use winmac_shader::emit::root::{ParamKind, Visibility};
@@ -400,6 +401,8 @@ pub(crate) struct Recording {
     pending_clears: Vec<PendingClear>,
     /// Render state already emitted in the open pass (reset when a pass opens/ends).
     pass_rpipe: Option<(Handle, Handle)>,
+    /// The Metal formats of the open pass's colour attachments (0: none).
+    pass_formats: [u64; 8],
     pass_raster: Option<(u64, u64, u64, [u32; 3], u64)>,
     pass_vp_dirty: bool,
     pass_sc_dirty: bool,
@@ -576,13 +579,14 @@ impl Recording {
         }
         let mut a = c.a;
         let first = a.slice;
+        let samples = c.tex.samples;
         let layered = c.slice_count > 1 && c.tex.kind != crate::metal::texture::kind::THREE;
         if c.depth {
             let has_stencil = format::has_stencil(c.tex.format);
             let emit = |stream: &mut crate::metal::Stream, base: Attachment, layers: u32| {
                 let d = Attachment { load: if c.flags & 1 != 0 { 1 } else { 0 }, ..base };
                 let s = Attachment { load: if c.flags & 2 != 0 { 1 } else { 0 }, ..base };
-                stream.pass(&[], Some((d, c.dval)), has_stencil.then_some((s, c.sval)), c.size, 1, layers);
+                stream.pass(&[], Some((d, c.dval)), has_stencil.then_some((s, c.sval)), c.size, samples, layers);
                 stream.end_pass();
             };
             if layered && first == 0 {
@@ -602,19 +606,19 @@ impl Recording {
         } else {
             a.load = 1;
             if layered && first == 0 {
-                self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, c.slice_count);
+                self.current.stream.pass(&[(a, c.color)], None, None, c.size, samples, c.slice_count);
                 self.current.stream.end_pass();
             } else if layered
                 && let Some(v) = c.tex.view((c.view_format, c.tex.kind, 0, c.tex.mips, u32::from(first), c.slice_count, 0))
             {
                 a.texture = v.handle;
                 a.slice = 0;
-                self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, c.slice_count);
+                self.current.stream.pass(&[(a, c.color)], None, None, c.size, samples, c.slice_count);
                 self.current.stream.end_pass();
             } else {
                 for s in 0..c.slice_count {
                     a.slice = first + s as u16;
-                    self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, 1);
+                    self.current.stream.pass(&[(a, c.color)], None, None, c.size, samples, 1);
                     self.current.stream.end_pass();
                 }
             }
@@ -1227,7 +1231,11 @@ impl Recording {
             no_target_size,
         };
         if self.pass == Some(key) {
-            return true;
+            self.apply_pending_twin_uses();
+            // A twin sync can end the open pass.
+            if self.pass == Some(key) {
+                return true;
+            }
         }
         self.end_pass();
         let mut color_meta: Vec<Option<(Attachment, Arc<MetalTexture>, u32, u64)>> = Vec::with_capacity(self.colors.len());
@@ -1242,8 +1250,6 @@ impl Recording {
                     size = smallest(size, dims);
                     let eff_layers = if t.kind == crate::metal::texture::kind::THREE && a.slice > 0 { 1 } else { slice_count };
                     layers = layers.min(eff_layers);
-                    t.written.store(crate::frame::current(), Ordering::Relaxed);
-                    crate::metal::texture::note_target(&t);
                     if crate::texback::wanted(res) {
                         back_colors.push(res);
                     }
@@ -1252,9 +1258,6 @@ impl Recording {
                 None => color_meta.push(None),
             }
         }
-        for res in back_colors {
-            self.note_texback(res);
-        }
         let depth = self.depth.and_then(|r| {
             let (_, words) = r.key();
             let (a, t, dims, slice_count, view_format) = attachment(&r, true)?;
@@ -1262,6 +1265,28 @@ impl Recording {
             let read_only = words[0] != 0 && (words[3] & 1 != 0) && (!has_stencil || (words[3] & 2 != 0));
             Some((a, t, dims, slice_count, view_format, has_stencil, !read_only))
         });
+        let color_samples = color_meta.iter().flatten().map(|(_, t, _, _)| t.samples);
+        let depth_samples = depth.as_ref().map(|(_, t, _, _, _, _, _)| t.samples);
+        // Stencil uses the same texture as depth, including for layered views.
+        let samples = match render_pass_samples(color_samples, depth_samples) {
+            Ok(samples) => samples,
+            Err((expected, found)) => {
+                static N: AtomicU64 = AtomicU64::new(0);
+                if N.fetch_add(1, Ordering::Relaxed) < 8 {
+                    tracing::warn!(expected, found, "metal: a draw with mixed attachment sample counts was dropped");
+                }
+                self.pending_twin_uses.clear();
+                return false;
+            }
+        };
+        self.apply_pending_twin_uses();
+        for (_, t, _, _) in color_meta.iter().flatten() {
+            t.written.store(crate::frame::current(), Ordering::Relaxed);
+            crate::metal::texture::note_target(t);
+        }
+        for res in back_colors {
+            self.note_texback(res);
+        }
         if let Some((_, ref t, _, _, _, _, writes)) = depth {
             self.use_depth_twin(t, crate::metal::texture::DEPTH, writes);
         }
@@ -1275,7 +1300,11 @@ impl Recording {
             layers = 1;
         }
         let mut colors = Vec::with_capacity(color_meta.len());
-        for entry in color_meta {
+        let mut formats = [0u64; 8];
+        for (i, entry) in color_meta.into_iter().enumerate() {
+            if let (Some((_, _, _, view_format)), Some(f)) = (&entry, formats.get_mut(i)) {
+                *f = *view_format;
+            }
             let (a, clear_color) = match entry {
                 Some((mut a, t, slice_count, view_format)) => {
                     let orig_tex = a.texture;
@@ -1308,6 +1337,7 @@ impl Recording {
             };
             colors.push((a, clear_color));
         }
+        self.pass_formats = formats;
         let depth = depth.take().map(|(mut a, t, view_format, stencil)| {
             let orig_tex = a.texture;
             let orig_slice = a.slice;
@@ -1365,7 +1395,7 @@ impl Recording {
             depth.as_ref().map(|&(d, dval, _)| (d, dval)),
             depth.as_ref().and_then(|&(_, _, s)| s),
             size,
-            1,
+            samples,
             layers,
         );
         self.pass = Some(key);
@@ -1411,7 +1441,6 @@ impl Recording {
             self.stage_args = stages;
             return None;
         }
-        self.apply_pending_twin_uses();
         if !self.pass() {
             self.stage_args = stages;
             return None;
@@ -1450,9 +1479,10 @@ impl Recording {
             }
         }
         let s = &mut self.current.stream;
-        if self.pass_rpipe != Some((p.handle, p.depth)) {
-            s.render_pipeline(p.handle, p.depth);
-            self.pass_rpipe = Some((p.handle, p.depth));
+        let rpipe = p.handle_for(&self.pass_formats);
+        if self.pass_rpipe != Some((rpipe, p.depth)) {
+            s.render_pipeline(rpipe, p.depth);
+            self.pass_rpipe = Some((rpipe, p.depth));
         }
         let r = p.raster;
         let rkey = (r.cull, r.winding, r.fill, r.bias.map(f32::to_bits), r.clip);
@@ -1771,6 +1801,9 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
         arg_places.clear();
         *r = Recording { pipeline: pipeline as usize, arg_buf, arg_places, stage_args, ..Default::default() };
     });
+    if crate::mask_count::on() {
+        crate::mask_count::reset(this, pipeline);
+    }
     drop(old);
     crate::object::S_OK
 }
@@ -1781,6 +1814,9 @@ extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: 
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     with_state(this, |r| r.pipeline = pipeline as usize);
+    if crate::mask_count::on() {
+        crate::mask_count::pipeline(this, pipeline);
+    }
 }
 
 extern "system" fn topology(this: This, topology: u32) {
@@ -1982,6 +2018,7 @@ impl Recording {
 
 extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
     super::count_draw();
+    super::count_masked(this);
     with(this, |r| {
         if r.topology == RECTANGLE_LIST
             && crate::pipeline::metal_pipeline(r.pipeline as This).is_some_and(|p| !p.rect_inputs.is_empty())
@@ -2009,6 +2046,7 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
 
 extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
     super::count_draw();
+    super::count_masked(this);
     with(this, |r| {
         let Ok(geometry) = r.geometry_draw() else {
             return;
@@ -2043,6 +2081,7 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
 
 extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
     super::count_draw();
+    super::count_masked(this);
     with(this, |r| {
         if let Some(p) = r.bind_draw().filter(|p| p.mesh) {
             r.current.stream.draw_mesh([x, y, z], p.threads);
@@ -2854,7 +2893,9 @@ impl Recording {
     /// (`metal-bridge.sh`, as `crate::indirect` clamps them). False if it
     /// cannot run (counted as an indirect call dropped): other signatures,
     /// records or a count outside the wraps, geometry pipelines.
-    fn indirect(&mut self, signature: This, max: u32, records: This, offset: u64, count: This, count_offset: u64) -> bool {
+    fn indirect(
+        &mut self, list: This, signature: This, max: u32, (records, offset): (This, u64), (count, count_offset): (This, u64),
+    ) -> bool {
         use crate::metal::stream::Indirect;
         static WHY_LOG: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
         let topo = self.topology;
@@ -2876,6 +2917,10 @@ impl Recording {
             10 => 3,
             _ => return why(1, "unknown kind"),
         };
+        // One recorded graphics call, regardless of how many GPU records run.
+        if kind != 2 {
+            super::count_masked(list);
+        }
         if max == 0 {
             return true;
         }
@@ -3079,7 +3124,7 @@ impl Recording {
 extern "system" fn execute_indirect(this: This, signature: This, max: u32, records: This, offset: u64, count: This, count_offset: u64) {
     super::count_draw();
     with(this, |r| {
-        let _ = r.indirect(signature, max, records, offset, count, count_offset);
+        let _ = r.indirect(this, signature, max, (records, offset), (count, count_offset));
     });
 }
 

@@ -46,9 +46,9 @@ const EFFECT_ROWS: usize = 2;
 pub(super) struct Menu {
     open: bool,
     page: usize,
-    /// Per page: the option the cursor is on and the first one shown.
-    cursor: [usize; PAGES.len()],
-    top: [usize; PAGES.len()],
+    /// Per page: the option the cursor is on and the first one shown (on the keys page, the first line shown).
+    cursor: [usize; ALL_PAGES],
+    top: [usize; ALL_PAGES],
     /// While a value is being chosen: its index in the option's picks
     /// (0 the default).
     edit: Option<usize>,
@@ -64,21 +64,82 @@ pub(super) struct Menu {
 
 // Every per-page array is sized by this list (the cursor and the first row shown), so a page added here has its slots.
 const PAGES: [Page; 2] = [Page::Picture, Page::Controls];
+/// The pages with options, then the keys page (a list to read, after them).
+const ALL_PAGES: usize = PAGES.len() + 1;
+const KEYS_PAGE: usize = PAGES.len();
+
+/// The line every page shows under its own: the title's own menus would undo or fight what WinMac sets.
+const DONT_TOUCH: &str = "Please do not touch any graphics or control settings in the game's menus.";
+
+/// The keys page: each key (the keyboard and mouse keymap's defaults, `controls.ini` changes them) and what it does.
+const KEY_LINES: &[(&str, &str)] = &[
+    ("W A S D", "move; in a car W / S gas and brake, A / D steer"),
+    ("Mouse", "look and aim; in a car the camera"),
+    ("Left mouse", "shoot; with fists: punch, smash a window (as B)"),
+    ("Right mouse / Z", "aim"),
+    ("Space", "jump; in a car the handbrake"),
+    ("B", "melee, climb, smash a window"),
+    ("Shift", "sprint"),
+    ("Ctrl", "crouch / reload on foot"),
+    ("F / E", "get in or out of a vehicle"),
+    ("Q / Middle mouse", "take cover"),
+    ("Tab / 1-9", "weapon wheel"),
+    ("Scroll wheel", "next or last weapon"),
+    ("N", "look behind"),
+    ("X / Caps Lock", "both sticks in (the prompts' Shift + N)"),
+    ("V, held", "hotwire: both sticks pushed together"),
+    ("M", "the map"),
+    ("T / Up arrow", "the phone"),
+    ("U O Y / arrows", "the d-pad's other ways"),
+    ("G", "walk; in a car the horn"),
+    ("H", "headlights"),
+    ("Z / Q in a car", "radio wheel"),
+    ("Arrows in a car", "navigate the phone while WASD drives"),
+    ("Alt, held", "the mouse moves the right stick"),
+    ("Esc", "pause; back in menus and on the map"),
+    ("Backspace", "pad B in play, on the phone, in menus and on the map"),
+    ("Enter", "confirm"),
+    ("Map: left drag", "move the map; a click picks"),
+    ("Map: right click", "set the waypoint"),
+    ("Map: scroll", "zoom in and out"),
+    ("F10", "this menu"),
+];
+const XBOX_KEYS: &[(&str, &str)] = &[
+    ("W A S D", "left stick, hold Left Alt to walk"),
+    ("Mouse / I J K L", "right stick"),
+    ("Left / right click", "RT / LT"),
+    ("Shift / Enter", "A"),
+    ("R / Backspace", "B"),
+    ("Space / F", "X / Y"),
+    ("Tab / Q or E", "LB / RB"),
+    ("Scroll up / down", "LB / RB"),
+    ("Left Ctrl / C", "left stick click"),
+    ("Z / Middle mouse", "right stick click"),
+    ("Arrows", "D-pad"),
+    ("V / Esc or P", "View / Menu"),
+    ("F8 / Option+Esc", "release mouse"),
+    ("F10", "this menu"),
+];
+
+fn key_lines() -> &'static [(&'static str, &'static str)] {
+    if crate::modules::gameinput::xbox_layout() { XBOX_KEYS } else { KEY_LINES }
+}
+
+const KEY_WHAT_AT: u16 = 22;
 
 /// A page's name in the menu's title row.
-fn page_name(page: Page) -> &'static str {
-    match page {
-        Page::Picture => "Picture",
-        Page::Controls => "Controls",
+fn page_name(page: usize) -> &'static str {
+    match PAGES.get(page) {
+        Some(Page::Picture) => "Picture",
+        Some(Page::Controls) => "Controls",
+        None => "Keys (defaults)",
     }
 }
 
 /// The title row's tabs: each page's name, the one shown in brackets, from `column` on.
 fn tabs(page: usize) -> Vec<(u16, String, bool)> {
-    let texts: Vec<(String, bool)> = PAGES
-        .iter()
-        .enumerate()
-        .map(|(i, p)| if i == page { (format!("[{}]", page_name(*p)), true) } else { (format!(" {} ", page_name(*p)), false) })
+    let texts: Vec<(String, bool)> = (0..ALL_PAGES)
+        .map(|i| if i == page { (format!("[{}]", page_name(i)), true) } else { (format!(" {} ", page_name(i)), false) })
         .collect();
     // Right-aligned in the panel; each tab takes its text and 2 columns.
     let width: u16 = texts.iter().map(|(t, _)| t.len() as u16 + 2).sum();
@@ -95,9 +156,8 @@ fn tabs(page: usize) -> Vec<(u16, String, bool)> {
 
 /// The options of page `page`, by index into the state's.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
-    (0..s.opts.len())
-        .filter(|&i| s.opts[i].def.page == PAGES[page])
-        .collect()
+    let Some(&page) = PAGES.get(page) else { return Vec::new() };
+    (0..s.opts.len()).filter(|&i| s.opts[i].def.page == page).collect()
 }
 
 /// Where `pick` stands in an option's picks: the default first.
@@ -174,6 +234,22 @@ fn close(s: &mut State) {
 
 fn act_on(s: &mut State, act: u32) {
     let page = s.menu.page;
+    if page == KEYS_PAGE {
+        let last_top = key_lines().len().saturating_sub(VISIBLE);
+        let top = &mut s.menu.top[page];
+        if act & UP != 0 {
+            *top = top.saturating_sub(1);
+        } else if act & DOWN != 0 {
+            *top = (*top + 1).min(last_top);
+        } else if act & (LEFT | PREV_PAGE) != 0 {
+            s.menu.page = (page + ALL_PAGES - 1) % ALL_PAGES;
+        } else if act & (RIGHT | NEXT_PAGE) != 0 {
+            s.menu.page = (page + 1) % ALL_PAGES;
+        } else if act & BACK != 0 {
+            close(s);
+        }
+        return;
+    }
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let Some(&o) = list.get(at) else { return };
@@ -197,9 +273,9 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.cursor[page] = (at + 1) % list.len();
     } else if act & (LEFT | PREV_PAGE) != 0 {
-        s.menu.page = (page + PAGES.len() - 1) % PAGES.len();
+        s.menu.page = (page + ALL_PAGES - 1) % ALL_PAGES;
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
-        s.menu.page = (page + 1) % PAGES.len();
+        s.menu.page = (page + 1) % ALL_PAGES;
     } else if act & CONFIRM != 0 {
         s.menu.edit = Some(index(s.opts[o].wanted));
     } else if act & BACK != 0 {
@@ -208,6 +284,9 @@ fn act_on(s: &mut State, act: u32) {
     }
     // The cursor's row stays in view.
     let page = s.menu.page;
+    if page == KEYS_PAGE {
+        return;
+    }
     let at = s.menu.cursor[page];
     let top = &mut s.menu.top[page];
     if at < *top {
@@ -219,7 +298,7 @@ fn act_on(s: &mut State, act: u32) {
 
 /// The file's value of option `o` becomes `to`: written to the file and
 /// given to the layer at once.
-fn change(s: &mut State, o: usize, to: Pick) {
+pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     let opt = &mut s.opts[o];
     if opt.wanted == to {
         return;
@@ -287,18 +366,35 @@ fn show(s: &State) {
         title.push(span(column, text, if on { Tone::Value } else { Tone::Dim }));
     }
     rows.push(row(Band::Title, title));
-    let about_page = match PAGES[page] {
-        Page::Picture => "The native Metal backend's picture; changes take effect at once.",
-        Page::Controls => "The mouse; changes take effect at once.",
+    let about_page = match PAGES.get(page) {
+        Some(Page::Picture) => "The native Metal backend's picture; changes take effect at once.",
+        Some(Page::Controls) => "The mouse; changes take effect at once.",
+        None => "Every key; controls.ini in the save folder changes them.",
     };
-    rows.push(row(
-        Band::Plain,
-        vec![
-            span(1, about_page, Tone::Dim),
-            span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
-        ],
-    ));
+    let count = if page == KEYS_PAGE {
+        format!("{}/{}", (top + VISIBLE).min(key_lines().len()), key_lines().len())
+    } else {
+        format!("{}/{}", at + 1, list.len())
+    };
+    rows.push(row(Band::Plain, vec![span(1, about_page, Tone::Dim), span(WHEN_AT + 6, count, Tone::Dim)]));
+    rows.push(row(Band::Plain, vec![span(1, DONT_TOUCH, Tone::Later)]));
     rows.push(rule());
+    if page == KEYS_PAGE {
+        for slot in 0..VISIBLE {
+            let spans = key_lines().get(top + slot).map_or_else(Vec::new, |(key, what)| {
+                vec![span(LABEL_AT, *key, Tone::Value), span(KEY_WHAT_AT, *what, Tone::Text)]
+            });
+            rows.push(row(Band::Plain, spans));
+        }
+        rows.push(rule());
+        for _ in 0..ABOUT_ROWS + EFFECT_ROWS + 1 {
+            rows.push(row(Band::Plain, Vec::new()));
+        }
+        rows.push(rule());
+        rows.push(row(Band::Plain, vec![span(1, "Up/Down scroll   Left/Right page   B/Esc close   F10 hide", Tone::Dim)]));
+        overlay::show(Panel { columns: COLUMNS, rows });
+        return;
+    }
     for slot in 0..VISIBLE {
         let Some(&o) = list.get(top + slot) else {
             rows.push(row(Band::Plain, Vec::new()));
@@ -362,18 +458,27 @@ mod page_tests {
     #[test]
     fn every_page_has_its_tab_and_its_slots() {
         let menu = Menu::default();
-        assert_eq!(menu.cursor.len(), PAGES.len());
-        assert_eq!(menu.top.len(), PAGES.len());
-        for page in 0..PAGES.len() {
+        assert_eq!(menu.cursor.len(), ALL_PAGES);
+        assert_eq!(menu.top.len(), ALL_PAGES);
+        for page in 0..ALL_PAGES {
             let tabs = tabs(page);
-            assert_eq!(tabs.len(), PAGES.len());
+            assert_eq!(tabs.len(), ALL_PAGES);
             // The bracketed tab is the page shown, by its own name.
             let (_, text, on) = &tabs[page];
-            assert!(*on && text.contains(page_name(PAGES[page])), "page {page}: {text}");
+            assert!(*on && text.contains(page_name(page)), "page {page}: {text}");
             assert_eq!(tabs.iter().filter(|t| t.2).count(), 1);
             // The row fits the panel, after "Settings".
             let (at, text, _) = tabs.last().unwrap();
             assert!(at + text.len() as u16 <= COLUMNS && tabs[0].0 > 10);
+        }
+    }
+
+    #[test]
+    fn the_keys_page_fits_the_panel() {
+        assert!(DONT_TOUCH.len() + 1 <= COLUMNS as usize);
+        for (key, what) in KEY_LINES.iter().chain(XBOX_KEYS) {
+            assert!(LABEL_AT as usize + key.len() < KEY_WHAT_AT as usize, "{key}");
+            assert!(KEY_WHAT_AT as usize + what.len() <= COLUMNS as usize, "{what}");
         }
     }
 }

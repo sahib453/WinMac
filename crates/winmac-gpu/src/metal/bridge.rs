@@ -130,7 +130,7 @@ pub(crate) struct PanelArgs {
 /// whether the pools are counted too. Out: what the device has allocated,
 /// the working set macOS recommends, the bytes of empty heaps given back
 /// since the start and, with `detail`, each pool's size and use (texture,
-/// render-target and buffer heaps).
+/// render-target and buffer heaps) and the residency set's allocated size.
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
 pub(crate) struct MemoryArgs {
@@ -145,6 +145,7 @@ pub(crate) struct MemoryArgs {
     pub(crate) rt_used: u64,
     pub(crate) buf: u64,
     pub(crate) buf_used: u64,
+    pub(crate) resident: u64,
 }
 
 /// `placed`'s: the title's alias pool as a placement heap
