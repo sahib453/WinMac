@@ -653,6 +653,22 @@ fn hitch_ms() -> u64 {
     *MS.get_or_init(|| std::env::var("WINMAC_METAL_HITCH_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
+static PIPELINE_WAITS: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, 0));
+
+pub(crate) fn record_pipeline_wait(micros: u64) {
+    if hitch_ms() != 0 && on() {
+        let mut waits = PIPELINE_WAITS.lock().unwrap_or_else(|err| err.into_inner());
+        waits.0 += micros;
+        waits.1 = waits.1.max(micros);
+        waits.2 += 1;
+    }
+}
+
+fn take_pipeline_waits() -> (u64, u64, u64) {
+    let mut waits = PIPELINE_WAITS.lock().unwrap_or_else(|err| err.into_inner());
+    std::mem::take(&mut *waits)
+}
+
 /// How often the frame line is written.
 const REPORT: Duration = Duration::from_secs(5);
 /// Frames between checks that the drawable still has the window's size.
@@ -798,10 +814,15 @@ impl Metal {
         p.frames += 1;
         p.cpu_ns += args.cpu_ns;
         p.fast_verify_frames += u64::from(texture::advance_verify_mode(now).unwrap_or(false));
+        let limit = hitch_ms();
+        let (pso_us, pso_max_us, pso_waits) = if limit != 0 {
+            take_pipeline_waits()
+        } else {
+            (0, 0, 0)
+        };
         if let Some(last) = p.last.replace(now) {
             let took = (now - last).as_nanos() as u64;
             p.worst_ns = p.worst_ns.max(took);
-            let limit = hitch_ms();
             if limit != 0 {
                 let made = crate::pipeline::metal::made();
                 let wraps = memory::counts().1;
@@ -827,6 +848,9 @@ impl Metal {
                         submit_ms = format_args!("{:.0}", ms(1)),
                         gpu_ms = format_args!("{:.0}", ms(2)),
                         upload_ms = format_args!("{:.0}", ms(3)),
+                        pso_us,
+                        pso_max_us,
+                        pso_waits,
                         new_pipelines = ?new,
                         new_wraps = wraps as i64 - p.before.1 as i64,
                         "metal hitch: a frame longer than WINMAC_METAL_HITCH_MS"

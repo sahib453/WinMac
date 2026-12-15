@@ -338,3 +338,48 @@ A value the option does not take is reported in the log and ignored. Keys from o
 | A pad is not seen | [macos.md](macos.md), game controllers |
 
 More switches, and the problems they solve: [macos.md](macos.md).
+
+## Metal frame pacing diagnostics
+
+Set `WINMAC_PACE_32=1` before launch with a rebuilt Metal bridge. Save
+stderr and the application's timestamped log together for one session.
+Unset the variable and restart to disable the extra logging. Per-frame
+logging and callbacks add overhead, so use this mode for diagnosis.
+
+```sh
+python3 tools/macos/frame-pace.py session.log > report.json
+python3 tools/macos/frame-pace.py session.log --span 100:300 --span 300:500
+```
+
+Use actual `metal frame summary` frame numbers as endpoints. The first
+endpoint is excluded and the second included. Without `--span`, the tool
+uses the first and last summaries. At least two are required. Older logs
+without `pace32` ticks still provide summary statistics. Times use UTC.
+
+`interval_ms` measures consecutive bridge ticks. `display_ms` uses sorted
+positive presentation timestamps, including generated frames. Missing
+callbacks or zero timestamps alone do not prove dropped frames. `longest`
+lists up to ten tick intervals with available hitch information. Sample
+percentiles use the zero-based index `floor((n-1)*p)`.
+
+`fg_us` and `real_us` measure drawable acquisition. `cb_us`, `rc_us` and
+`free_us` accumulate CPU time for command buffer commits, residency commits
+and handle releases. Concurrent operations can overlap and counters may
+straddle a tick boundary. `pending` and `peak` track outstanding timed
+command buffers. Shader translation overlap is elapsed wall time, not a
+measurement of time blocked on compilation.
+
+### Pipeline waits during long frames
+
+Set `WINMAC_METAL_HITCH_MS=50` to log Metal frame intervals of at least
+50 ms. Each `metal hitch` line includes `pso_waits` (completed wait calls),
+`pso_us` (their total duration in microseconds) and `pso_max_us` (the
+longest single wait). Both ordinary and screen-pass waits count, including
+timeouts. Calls that have no budget left and return before waiting are
+excluded. The counters reset at every presentation, including short frames.
+
+Enable `WINMAC_PACE_32=1` as well to see distributions in the analyzer's
+`detail.metrics`. These distributions cover only frames with a hitch
+record and a matching tick. Missing fields in older logs are omitted from
+sample counts. A wait spanning presentations counts when it finishes.
+Threads can wait concurrently, so total wait time can exceed frame time.

@@ -456,7 +456,10 @@ fn wait(p: &Pending, frame: u64) {
             .unwrap_or_else(|e| e.into_inner())
             .0;
     }
-    WAITED_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let micros = started.elapsed().as_micros() as u64;
+    WAITED_US.fetch_add(micros, Ordering::Relaxed);
+    drop(held);
+    crate::metal::record_pipeline_wait(micros);
 }
 
 /// A screen pass's own wait (see [`screen`]): for `p`, to the end of the
@@ -481,6 +484,7 @@ fn wait_long(p: &Pending) -> bool {
     }
     drop(held);
     let made = p.made.get().is_some();
+    crate::metal::record_pipeline_wait(started.elapsed().as_micros() as u64);
     if !made {
         screen::ran_out();
     }
