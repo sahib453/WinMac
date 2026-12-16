@@ -4,15 +4,15 @@
 set -eu
 cd "$(dirname "$0")/../../.."
 case "${1:-gather}" in
-    gather|shade|both|groups|unroll) export AMBIENT_TEST="${1:-gather}" ;;
-    *) echo "usage: $0 [gather|shade|both|groups|unroll]" >&2; exit 1 ;;
+    gather|shade|both|groups|unroll|cached) export AMBIENT_TEST="${1:-gather}" ;;
+    *) echo "usage: $0 [gather|shade|both|groups|unroll|cached]" >&2; exit 1 ;;
 esac
 mkdir -p target/metal
 {
     echo '#import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <math.h>'
-    sed -n '/^static const char \*AMBIENT_SOURCE =/,/^static id<MTLComputePipelineState> ambient_pipeline/{
+    sed -n '/^static MTLSize ambient_cached_group(/,/^static id<MTLComputePipelineState> ambient_pipeline/{
         /^static id<MTLComputePipelineState>/!p
     }' tools/macos/metal-bridge.sh
     cat <<'OBJC'
@@ -48,16 +48,19 @@ int main(void) {
         id<MTLComputePipelineState> gather[2], raise[2];
         const char *test = getenv("AMBIENT_TEST");
         BOOL groups = strcmp(test, "groups") == 0;
+        BOOL cached = strcmp(test, "cached") == 0;
         BOOL unroll = strcmp(test, "unroll") == 0;
-        if (unroll) puts("Testing compiler default vs six-way gather unrolling with both reciprocal paths enabled");
+        if (cached) puts("Testing cached shading with 16x48 vs 8x116 groups");
+        else if (unroll) puts("Testing compiler default vs six-way gather unrolling with both reciprocal paths enabled");
         else if (groups) puts("Testing 8x8 vs 32x32 shading with both reciprocal paths enabled");
         else printf("Testing %s against original arithmetic\n", test);
         for (int mode = 0; mode < 2; mode++) {
             NSError *err = nil;
             MTLCompileOptions *co = [MTLCompileOptions new];
             co.mathMode = MTLMathModeSafe;
-            if (mode || groups || unroll) co.preprocessorMacros = @{
-                @"AMBIENT_UNROLL": @(unroll && mode ? 1 : 0),
+            if (mode || groups || unroll || cached) co.preprocessorMacros = @{
+                @"AMBIENT_DEPTH_CACHE": @(cached),
+                @"AMBIENT_UNROLL": @(cached || (unroll && mode)),
                 @"AMBIENT_RECIP": @(strcmp(test, "shade") != 0 ? 1 : 0),
                 @"AMBIENT_SHADE": @(strcmp(test, "gather") != 0 ? 1 : 0)
             };
@@ -71,6 +74,26 @@ int main(void) {
             fprintf(stderr, "32x32 exceeds the shading pipeline limit on this device\n");
             return 4;
         }
+        MTLSize shapes[2];
+        if (cached) {
+            MTLSize limit = MTLSizeMake(1024, 1024, 64);
+            if (ambient_cached_group(NULL, limit, 1024).width ||
+                ambient_cached_group("0", limit, 1024).width ||
+                ambient_cached_group("1", limit, 1024).height != 48 ||
+                ambient_cached_group("8x116", limit, 928).height != 116 ||
+                ambient_cached_group("8x116", limit, 927).height != 48 ||
+                ambient_cached_group("8x116", MTLSizeMake(1024, 115, 1), 1024).height != 48 ||
+                ambient_cached_group("8x116", limit, 767).height != 8) return 5;
+            for (int mode = 0; mode < 2; mode++)
+                shapes[mode] = ambient_cached_group(mode ? "8x116" : "1", dev.maxThreadsPerThreadgroup,
+                                                    raise[mode].maxTotalThreadsPerThreadgroup);
+            if (shapes[0].height != 48 || shapes[1].height != 116) {
+                fprintf(stderr, "Cached shading comparison requires 16x48 and 8x116 support\n");
+                return 4;
+            }
+        }
+        id<MTLBuffer> sample_z = cached ? [dev newBufferWithLength:160*90*4 options:MTLResourceStorageModePrivate] : nil;
+        if (cached && !sample_z) return 1;
         id<MTLBuffer> cells = [dev newBufferWithLength:(2*CELLS+2)*16 options:MTLResourceStorageModeShared];
         id<MTLBuffer> points = [dev newBufferWithLength:POINT_FLOATS*4 options:MTLResourceStorageModeShared];
         id<MTLTexture> depth = texture(dev, MTLPixelFormatR32Float);
@@ -107,6 +130,7 @@ int main(void) {
                 id<MTLCommandBuffer> cmd = [queue commandBuffer];
                 id<MTLComputeCommandEncoder> e = [cmd computeCommandEncoder];
                 [e setComputePipelineState:gather[m]];
+                if (cached) [e setBuffer:sample_z offset:0 atIndex:3];
                 [e setBuffer:cells offset:0 atIndex:0];
                 [e setBuffer:points offset:0 atIndex:1];
                 [e setBytes:s length:sizeof s atIndex:2];
@@ -130,14 +154,16 @@ int main(void) {
                 cmd = [queue commandBuffer];
                 e = [cmd computeCommandEncoder];
                 [e setComputePipelineState:raise[m]];
+                if (cached) [e setBuffer:sample_z offset:0 atIndex:3];
                 [e setBuffer:cells offset:0 atIndex:0];
                 [e setBuffer:points offset:0 atIndex:1];
                 [e setBytes:s length:sizeof s atIndex:2];
                 [e setTexture:light atIndex:0];
                 [e setTexture:depth atIndex:1];
                 int side = groups && m ? 32 : 8;
-                [e dispatchThreadgroups:MTLSizeMake((W+side-1)/side,(H+side-1)/side,1)
-                    threadsPerThreadgroup:MTLSizeMake(side,side,1)];
+                MTLSize shape = cached ? shapes[m] : MTLSizeMake(side,side,1);
+                [e dispatchThreadgroups:MTLSizeMake((W+shape.width-1)/shape.width,(H+shape.height-1)/shape.height,1)
+                    threadsPerThreadgroup:shape];
                 [e endEncoding];
                 double us = finish(cmd);
                 if (j >= 0) { shade[m][j] = us; continue; }
@@ -164,7 +190,7 @@ int main(void) {
             printf("shade median %.1f -> %.1f us  ", shade[0][SAMPLES/2], shade[1][SAMPLES/2]);
             printf("scene %d  gather median %.1f -> %.1f us  max point error %.8g  changed RGB9E5 %d/%d  max steps %g\n",
                    scene, times[0][SAMPLES/2], times[1][SAMPLES/2], maxError, changed, W*H, maxSteps);
-            if ((groups || unroll) && (changed || maxError != 0)) return 3;
+            if ((groups || unroll || cached) && (changed || maxError != 0)) return 3;
             if (!lit || maxSteps > 1 || maxError > 1e-4 || changed > W*H/1000) return 3;
         }
     }

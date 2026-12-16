@@ -5149,6 +5149,17 @@ static id<MTLComputePipelineState> expand_rects_pipeline(int rewrite)
     return made[rewrite ? 1 : 0];
 }
 
+static MTLSize ambient_cached_group(const char *setting, MTLSize limit, NSUInteger capacity)
+{
+    BOOL tall = setting && !strcmp(setting, "8x116");
+    if (!tall && (!setting || strcmp(setting, "1"))) return MTLSizeMake(0, 0, 0);
+    if (tall && limit.width >= 8 && limit.height >= 116 && capacity >= 928)
+        return MTLSizeMake(8, 116, 1);
+    if (limit.width >= 16 && limit.height >= 48 && capacity >= 768)
+        return MTLSizeMake(16, 48, 1);
+    return MTLSizeMake(8, 8, 1);
+}
+
 // Compute kernels for WINMAC_AMBIENT=estimate (MSL port of ambient_estimate_set.rs::SOURCE).
 static const char *AMBIENT_SOURCE =
     "#include <metal_stdlib>\n"
@@ -5467,11 +5478,9 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
                 cached_gather = [device newComputePipelineStateWithFunction:gather error:&e];
                 cached_raise = [device newComputePipelineStateWithFunction:raise error:&e];
                 const char *wide = getenv("WINMAC_METAL_AMBIENT_CACHED_GROUPS");
-                if (cached_raise && wide && !strcmp(wide, "1")) {
-                    MTLSize limit = device.maxThreadsPerThreadgroup;
-                    BOOL supported = limit.width >= 16 && limit.height >= 48 && cached_raise.maxTotalThreadsPerThreadgroup >= 768;
-                    cached_raise_threads = supported ? MTLSizeMake(16, 48, 1) : MTLSizeMake(8, 8, 1);
-                }
+                if (cached_raise)
+                    cached_raise_threads = ambient_cached_group(wide, device.maxThreadsPerThreadgroup,
+                                                               cached_raise.maxTotalThreadsPerThreadgroup);
                 if (cached_gather && cached_raise &&
                     (cached_raise_threads.width || !ambient_large_groups || cached_raise.maxTotalThreadsPerThreadgroup >= 1024))
                     ambient_depth = [device newBufferWithLength:160 * 90 * sizeof(float) options:MTLResourceStorageModePrivate];
