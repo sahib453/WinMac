@@ -195,6 +195,7 @@ static id<MTLBuffer> ambient_depth;
 static id<MTLComputePipelineState> cached_gather, cached_raise;
 static MTLSize cached_raise_threads;
 static BOOL ambient_large_groups; // initialized by ambient_pipeline's dispatch_once
+static id<MTLComputePipelineState> ambient_simd_gather;
 
 // More batch files than this at the start: they are all removed and the archive starts again (macOS keeps compiled
 // functions in a cache of its own, so the pipelines come back quickly). About one file a minute of a first run.
@@ -5263,7 +5264,11 @@ static const char *AMBIENT_SOURCE =
     "                           device float *sample_z [[buffer(3)]],\n"
     "#endif\n"
     "                           constant AmbientSet &s [[buffer(2)]], texture2d<float, access::read> depth [[texture(1)]],\n"
+    "#if AMBIENT_SIMD_GATHER\n"
+    "                           uint2 at [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {\n"
+    "#else\n"
     "                           uint2 at [[thread_position_in_grid]]) {\n"
+    "#endif\n"
     "    if (at.x >= PX || at.y >= PY) return;\n"
     "    float2 size = float2(s.width, s.height);\n"
     "    float3 p = seen(depth, int2((float2(at) + 0.5f) * size / float2(PX, PY)), size, s.near_z, s.tan_y);\n"
@@ -5273,11 +5278,14 @@ static const char *AMBIENT_SOURCE =
     "    float r2 = 0.25f + 0.0025f * p.z * p.z;\n"
     "    float whole = 0.0f;\n"
     "    float3 toward = float3(0.0f), light = float3(0.0f), red = float3(0.0f), green = float3(0.0f), blue = float3(0.0f);\n"
-    // Six divides the 2,304 cells exactly. Keep every sample and the accumulation order.
+    "#if AMBIENT_SIMD_GATHER\n"
+    "    for (uint i = lane; i < CELLS; i += 32u) {\n"
+    "#else\n"
     "#if AMBIENT_UNROLL\n"
     "#pragma clang loop unroll_count(6)\n"
     "#endif\n"
     "    for (uint i = 0; i < CELLS; i++) {\n"
+    "#endif\n"
     "        float4 c = cells[CELLS + 1u + i];\n"
     "        float3 L = cells[i].xyz;\n"
     "        float3 d = c.xyz - p;\n"
@@ -5294,6 +5302,12 @@ static const char *AMBIENT_SOURCE =
     "        whole += w; toward += w * dir; light += w * L;\n"
     "        red += w * L.x * dir; green += w * L.y * dir; blue += w * L.z * dir;\n"
     "    }\n"
+    "#if AMBIENT_SIMD_GATHER\n"
+    "    whole = simd_sum(whole);\n"
+    "    toward = simd_sum(toward); light = simd_sum(light);\n"
+    "    red = simd_sum(red); green = simd_sum(green); blue = simd_sum(blue);\n"
+    "    if (lane != 0) return;\n"
+    "#endif\n"
     "    whole = max(whole, 1e-6f); light /= whole; toward /= whole;\n"
     "    uint at0 = (at.y * PX + at.x) * 3u;\n"
     "    points[at0]      = float4(red / whole - light.x * toward, light.x);\n"
@@ -5501,6 +5515,20 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
             if (!made[i]) fprintf(stderr, "winmac_metal: ambient[%d] failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
         }
         const char *large = getenv("WINMAC_METAL_AMBIENT_LARGE_GROUPS");
+        const char *simd = getenv("WINMAC_METAL_AMBIENT_SIMD_GATHER");
+        if (simd && !strcmp(simd, "1") && made[3]) {
+            MTLCompileOptions *options = [co copy];
+            NSMutableDictionary *macros = [co.preprocessorMacros mutableCopy];
+            macros[@"AMBIENT_SIMD_GATHER"] = @1;
+            options.preprocessorMacros = macros;
+            id<MTLLibrary> library = [device newLibraryWithSource:@(AMBIENT_SOURCE) options:options error:&e];
+            id<MTLFunction> gather = [library newFunctionWithName:names[3]];
+            id<MTLComputePipelineState> state = gather ? [device newComputePipelineStateWithFunction:gather error:&e] : nil;
+            if (state.threadExecutionWidth == 32 && state.maxTotalThreadsPerThreadgroup >= 32)
+                ambient_simd_gather = state;
+            else
+                fprintf(stderr, "winmac_metal: SIMD ambient gather unavailable, keeping the original gather\n");
+        }
         if (large && !strcmp(large, "1") && made[4]) {
             ambient_large_groups = made[4].maxTotalThreadsPerThreadgroup >= 1024;
             fprintf(stderr, "winmac_metal: ambient shading groups %s (pipeline limit %lu)\n",
@@ -7961,6 +7989,12 @@ static NTSTATUS submit(void *p)
                     groups.width = (groups.width + 3) / 4;
                     groups.height = (groups.height + 3) / 4;
                     threads = MTLSizeMake(32, 32, 1);
+                }
+                if (o[0] == 3 && ambient_simd_gather && ap == ambient_pipeline(3) &&
+                    o[4] == 20 && o[5] == 45 && o[6] == 1) {
+                    ap = ambient_simd_gather;
+                    groups = MTLSizeMake(160, 90, 1);
+                    threads = MTLSizeMake(32, 1, 1);
                 }
                 GT_OWN(GT_AMBIENT + o[0])
                 COMPUTE
