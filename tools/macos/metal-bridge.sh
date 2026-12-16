@@ -820,6 +820,10 @@ struct macdrv_functions {
 static struct macdrv_functions *macdrv;
 static CAMetalLayer *layer;
 static void *metal_view;
+// `WINMAC_METAL_DISPLAY_SYNC=0` turned the layer's display sync off.
+static int display_sync_off;
+// When the frame made in between was done, for the real frame's timer without display sync.
+static _Atomic u64 fg_interp_done_ns;
 
 // WINMAC_METAL_RETINA=1 (off unless set). The backing scale of the screen the layer's window
 // is on (2 on Retina displays). winemac leaves the Metal layer at its default scale of 1, so on a 2x display the drawable
@@ -1173,7 +1177,7 @@ static NTSTATUS make_layer(void *p)
                 // `WINMAC_METAL_DISPLAY_SYNC=0` presents without waiting for the display's refresh,
                 // lifting the cap at the display rate (tearing possible). Default: on, as before.
                 const char *ds = getenv("WINMAC_METAL_DISPLAY_SYNC");
-                if (ds && strcmp(ds, "0") == 0) layer.displaySyncEnabled = NO;
+                if (ds && strcmp(ds, "0") == 0) { layer.displaySyncEnabled = NO; display_sync_off = 1; }
                 install_mouse_monitor_main();
             });
         }
@@ -3022,6 +3026,11 @@ static NTSTATUS present(void *p)
                                 }
                                 if (before_fg) pace_display(drawable_interp, a->frame, 1);
                                 [cb_interp presentDrawable:drawable_interp];
+                                if (display_sync_off)
+                                    [cb_interp addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                                        (void)done;
+                                        atomic_store_explicit(&fg_interp_done_ns, now_ns(), memory_order_release);
+                                    }];
                                 commit_timed(cb_interp);
                                 fg_note_shown();
 
@@ -3175,8 +3184,24 @@ static NTSTATUS present(void *p)
             os_unfair_lock_unlock(&spacing_lock);
         }
         if (before_fg) pace_display(drawable, a->frame, 0);
-        if (fg_paced_real) [commands presentDrawable:drawable afterMinimumDuration:fg_pace_dt];
-        else [commands presentDrawable:drawable];
+        if (fg_paced_real && !display_sync_off) [commands presentDrawable:drawable afterMinimumDuration:fg_pace_dt];
+        else if (fg_paced_real) {
+            // Without display sync `afterMinimumDuration:` keeps the drawable from the screen and every
+            // `nextDrawable` then waits for its one-second time-out (about 1 fps). The real frame is shown
+            // by a timer instead, half a frame after the one made in between, whatever the refresh.
+            id<CAMetalDrawable> shown = drawable;
+            double after = fg_pace_dt;
+            [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                (void)done;
+                u64 made = atomic_load_explicit(&fg_interp_done_ns, memory_order_acquire), now = now_ns();
+                u64 due = made + (u64)(after * 1e9);
+                if (made && due > now && due - now < 50000000ull)
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(due - now)),
+                                   dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{ [shown present]; });
+                else
+                    [shown present];
+            }];
+        } else [commands presentDrawable:drawable];
         commit_timed(commands);
         if (lv_frame) cap_present(lv_next - 1);
         pthread_mutex_unlock(&submit_lock);
