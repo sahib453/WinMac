@@ -12,6 +12,7 @@ static BOOL fg_project_size(NSUInteger w, NSUInteger h, NSUInteger outW, NSUInte
 {
     // motionRank leaves 20 bits for the source pixel index.
     if (!w || !h || w > (1u << 20) / h) return NO;
+    if (outW == 1280 && outH == 720) return (w == 736 && h == 416) || (w == 853 && h == 480);
     if (outW == 1920 && outH == 1080) return (w == 1120 && h == 624) || (w == 1280 && h == 720);
     return outW == 2560 && outH == 1440 && w == 1280 && h == 720;
 }

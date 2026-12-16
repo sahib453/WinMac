@@ -254,7 +254,7 @@ If memory is tight or textures turn to coloured noise:
 | `WINMAC_METALFX_FG` | `1` | MetalFX frame generation; `0` off |
 | `WINMAC_METALFX_FG_SPACING` | off | Set to `1` to target half the smoothed render interval, with feedback from actual drawable presentation times. Feedback starts at 46 ms per rendered frame and stops below 42 ms. Requests stay within 4–35 ms. A longer delay may increase latency or expose interpolation artifacts. |
 | `WINMAC_METALFX_FG_FALLBACK` | off | Set `1` to use the first drawable for the rendered frame when the second request fails during frame generation. This skips interpolation for that pair and lets the normal single-frame path refresh history. It does not shorten the wait for the second drawable. |
-| `WINMAC_METALFX_FG_PROJECT` | `0` | [Experimental motion projection](#projected-frames) for the frame between two rendered pictures on Apple family 10. Requires frame generation. |
+| `WINMAC_METALFX_FG_PROJECT` | `0` | [Experimental motion projection](#projected-frames) for the frame between two rendered pictures on Apple family 8 at 720p and family 10 at 1080p or 1440p. Requires frame generation. |
 | `WINMAC_METALFX_FG_CLEAN` | `1` | Motion-vector clean-up for frame generation |
 | `WINMAC_METALFX_FG_TILED` | off | Set to `1` to share depth and motion validity across each 16×16 frame generation group. Helps when many vectors need repair. Can cost more when all are valid. Compare both paths with `swift tools/macos/tests/FrameMotion.swift --benchmark`. |
 | `WINMAC_METALFX_FG_SAFE_MATH` | off | `1` preserves non-finite checks in the frame generation depth and motion snapshot shaders. Motion cleanup still follows `WINMAC_METALFX_FG_CLEAN`. |
@@ -313,7 +313,7 @@ If memory is tight or textures turn to coloured noise:
 
 ### Projected frames
 
-On an Apple family 10 GPU with MetalFX frame generation available, run the launcher with both switches enabled.
+On an Apple family 8 or 10 GPU with MetalFX frame generation available, run the launcher with both switches enabled.
 
 ```bash
 WINMAC_METALFX_FG=1 WINMAC_METALFX_FG_PROJECT=1 tools/macos/repro-native.sh "/path/to/<title executable>.exe"
@@ -327,7 +327,8 @@ When the title supplies a separate overlay plane, the bridge projects the scene 
 
 For a single picture, the bridge looks for one final, blended six-vertex draw into the presented RGBA8 texture. It keeps a copy of the scene just before that draw and projects motion toward the middle of the frame interval. Nearer samples win overlaps. Where the final draw changed a pixel, the generated picture uses the current composite. A cut or a change between separated and combined pictures starts a new history.
 
-Eligible motion grids are 1120×624 and 1280×720 for 1920×1080 output, and 1280×720 for 2560×1440 output. Other sizes and unrecognized single-plane final passes use the regular MetalFX path. This switch does not select a resolution. The extra motion and depth history plus scratch buffers take about 14 MiB at 1280×720 with RG16F motion, or 18 MiB with RG32F.
+On family 8 (M2), select 1280×720 output. Projection accepts 736×416 and 853×480 motion grids at this size.
+On family 10, eligible motion grids are 1120×624 and 1280×720 for 1920×1080 output, and 1280×720 for 2560×1440 output. Other sizes and unrecognized single-plane final passes use the regular MetalFX path. This switch does not select a resolution. The extra motion and depth history plus scratch buffers take about 14 MiB at 1280×720 with RG16F motion, or 18 MiB with RG32F.
 
 The final draw is a heuristic. Earlier UI, transparent details, newly visible surfaces and quick changes of direction can still produce artifacts. The colour guard is skipped on separated pictures because comparing the two scenes can erase the HUD.
 

@@ -13,6 +13,21 @@ trap 'rm -f "$tmp/test"; rmdir "$tmp"' EXIT
 #define OP(kind, words) ((u64)(kind) | ((u64)(words) << 16))
 int main(void)
 {
+    assert(!fg_project_requested(NULL, 1008));
+    assert(!fg_project_requested("0", 1008));
+    assert(!fg_project_requested("1", 1009));
+    assert(fg_project_requested("1", 1008));
+    assert(fg_project_requested("1", 1010));
+    assert(fg_project_grid(1008, 736, 416, 1280, 720));
+    assert(fg_project_grid(1008, 853, 480, 1280, 720));
+    assert(!fg_project_grid(1008, 854, 480, 1280, 720));
+    assert(!fg_project_grid(1008, 736, 416, 1280, 721));
+    assert(!fg_project_grid(1008, 1280, 720, 1920, 1080));
+    assert(!fg_project_grid(1010, 736, 416, 1280, 720));
+    assert(fg_project_grid(1010, 1120, 624, 1920, 1080));
+    assert(fg_project_grid(1010, 1280, 720, 1920, 1080));
+    assert(fg_project_grid(1010, 1280, 720, 2560, 1440));
+
     struct graphics_args g = {
         .kind = 1, .samples = 1, .fragment = 1,
         .colors = {MTLPixelFormatRGBA8Unorm}, .blend = {0x78284143}

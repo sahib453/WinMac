@@ -116,6 +116,20 @@ static id<MTLFence> fence;
 static int mfx_fg_enabled;
 // Immutable after device setup. Pipeline creation can run on worker threads.
 static BOOL fg_project_enabled;
+
+static BOOL fg_project_requested(const char *opt, int family)
+{
+    return opt && !strcmp(opt, "1") && (family == 1008 || family == 1010);
+}
+
+// Apply the same grid check to a separate overlay and to a captured final draw.
+// Keep family 10's existing output sizes. Family 8 opts in at 720p only.
+static BOOL fg_project_grid(int family, NSUInteger w, NSUInteger h, NSUInteger outW, NSUInteger outH)
+{
+    if (!fg_project_size(w, h, outW, outH)) return NO;
+    return outW == 1280 && outH == 720 ? family == 1008 : family == 1010;
+}
+
 static char fg_composite_tag;
 #ifdef WINMAC_HAVE_FSR4
 // mac: WINMAC_FSR4=1 or 412 (in a bridge built with WINMAC_BUILD_FSR4=1): FSR 4.1.2 INT8 Lite upscales in MetalFX
@@ -744,7 +758,7 @@ static NTSTATUS init(void *p)
 #if WINMAC_HAVE_MFX_FG
             if (@available(macOS 26.0, *)) {
                 const char *opt = getenv("WINMAC_METALFX_FG_PROJECT");
-                fg_project_enabled = opt && !strcmp(opt, "1") && gpu_family == 1010;
+                fg_project_enabled = fg_project_requested(opt, gpu_family);
             }
 #endif
         }
@@ -2737,7 +2751,7 @@ static NTSTATUS present(void *p)
                         // the comparison texture leaves all scene pixels eligible for
                         // projection. The overlay is drawn once on each drawable below.
                         BOOL separate = fg_project_enabled && !fg_project_failed && a->overlay && overlay_pipeline
-                            && fg_project_size(in_w, in_h, out_w, out_h)
+                            && fg_project_grid(gpu_family, in_w, in_h, out_w, out_h)
                             && fg_project_match(src, MTLPixelFormatRGBA8Unorm, out_w, out_h, MTLTextureUsageShaderRead);
                         BOOL project = split || separate;
                         if (project) out_u |= MTLTextureUsageShaderWrite;
@@ -7227,7 +7241,7 @@ static NTSTATUS submit(void *p)
                     u64 pipe = fg_composite_pipeline(o, w, at + len, a->words);
                     if (pipe && objc_getAssociatedObject(OBJ(pipe), &fg_composite_tag)) {
                         id<MTLTexture> t = OBJ(o[0]);
-                        if (fg_project_size(fg_snap_w, fg_snap_h, t.width, t.height)
+                        if (fg_project_grid(gpu_family, fg_snap_w, fg_snap_h, t.width, t.height)
                             && fg_project_match(t, MTLPixelFormatRGBA8Unorm, t.width, t.height, MTLTextureUsageShaderRead)) {
                             if (!cb_retain) cb_retain = [NSMutableArray new];
                             id<MTLTexture> scene = mfx_ensure_private_tex(

@@ -13,7 +13,11 @@
 #include "projected.h"
 
 // Fixed sizes keep the reference calculation cheap under validation.
-#if defined(BALANCED)
+#if defined(HD_BALANCED)
+enum { W = 1280, H = 720, IW = 736, IH = 416 };
+#elif defined(HD_QUALITY)
+enum { W = 1280, H = 720, IW = 853, IH = 480 };
+#elif defined(BALANCED)
 enum { W = 1920, H = 1080, IW = 1120, IH = 624 };
 #elif defined(QUALITY)
 enum { W = 1920, H = 1080, IW = 1280, IH = 720 };
