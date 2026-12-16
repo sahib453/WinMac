@@ -72,6 +72,13 @@ if [ "${WINMAC_APPLE78:-0}" = 1 ] && [ "$WINMAC_GPU" = metal ]; then
         0|'') echo "WinMac: GPU family unavailable, skipping M1/M2 profile. Rebuild the Metal bridge." >&2 ;;
     esac
 fi
+# Frame generation spacing (play-main-mac.sh) was measured on Apple family 10 only. On an M4 Max (family 9) its frames
+# passed 46 ms and spacing held the rendered rate at 20.0 fps; with WINMAC_METALFX_FG_SPACING=0 the same build rendered
+# 25.6. Older families start with it off; 1 turns it on. An unavailable probe leaves the launcher default.
+if [ "$WINMAC_GPU" = metal ] && [ -z "${WINMAC_METALFX_FG_SPACING+x}" ]; then
+    [ -n "${family:-}" ] || family=$("$REPO/target/$BRIDGE_DIR/gpu-family" 2>/dev/null) || family=0
+    case "$family" in 100[1-9]) d WINMAC_METALFX_FG_SPACING 0 ;; esac
+fi
 d WINMAC_METAL_TEX_MIP_DROP 0
 cd "$REPO" || exit 1
 # WINMAC_CONSOLE=series-x plays the Series X profile (more memory and GPU load; not measured on 24 GB).
