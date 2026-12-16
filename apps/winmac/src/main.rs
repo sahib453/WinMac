@@ -24,6 +24,8 @@ mod tables;
 #[cfg(windows)]
 mod translate;
 mod title_fixes;
+#[cfg(any(windows, target_os = "macos"))]
+mod warm;
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -222,7 +224,12 @@ fn main() -> Result<()> {
             {
                 translate::warm(paths, jobs.map(NonZeroUsize::get), pipelines)
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            {
+                anyhow::ensure!(!pipelines, "pipeline preparation requires Wine");
+                warm::native(paths, jobs.map(NonZeroUsize::get))
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
             {
                 let _ = (paths, jobs, pipelines);
                 anyhow::bail!("translate needs a Windows host for now")
