@@ -789,10 +789,20 @@ pub(crate) fn metal_rt_sizes() -> bool {
 /// mac, `WINMAC_METAL_RT_REFIT=1` (off unless set; needs [`metal_rt`]; the roadmap's Stage 3): a
 /// build the title asks as an update of a bottom level where it stands, of a structure built
 /// to allow updates and with the same triangles a geometry, is a Metal refit. Unset, and for
-/// every other update, a full build.
+/// every other update, a full build (a bottom level that allows updates is built with
+/// `PreferFastBuild`, in place). Refits of the title's moving geometry slow its rays down by
+/// orders of magnitude (`crate::metal::rt`'s `usage`), so the launchers leave it off.
 pub(crate) fn metal_rt_refit() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     metal_rt_and(&ON, "WINMAC_METAL_RT_REFIT", "a bottom level's update where it stands is a Metal refit")
+}
+
+/// mac, `WINMAC_METAL_RT_FAST_TRACE=1` (off unless set; needs [`metal_rt`]; rays.sh sets it): top
+/// levels and bottom levels that do not allow updates are built for traversal speed
+/// (`PreferFastIntersection` on macOS 26) rather than with the `PreferFastBuild` the title may ask.
+pub(crate) fn metal_rt_fast_trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    metal_rt_and(&ON, "WINMAC_METAL_RT_FAST_TRACE", "top and static bottom levels are built for traversal speed")
 }
 
 /// mac, `WINMAC_METAL_RT_COPY=1` (off unless set; needs [`metal_rt`]; Stage 3): the title's copy of

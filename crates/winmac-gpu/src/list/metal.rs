@@ -872,6 +872,14 @@ impl Recording {
             crate::metal::rt::walk_dropped(&shader.hash);
             return false;
         }
+        // The stand-ins switched on live (`WINMAC_LIVE_RT`): a replacement that traces is dropped too, direct or
+        // indirect, also where its pass has no WINMAC_RAY_SKIP part to leave it out by.
+        if compute
+            && crate::live::hardware_rt() == Some(false)
+            && t.root_srvs.iter().any(|s| crate::shader_replace::structure_view(t, *s).is_some())
+        {
+            return false;
+        }
         let binding = &p.layout.stages[stage];
         let roots_i = usize::from(compute);
         if out.capacity() < 192 {
@@ -1698,7 +1706,8 @@ impl Recording {
     fn ambient(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
         use crate::descriptor::View;
         use winmac_shader::native::ResourceType;
-        if !crate::ambient_estimate::on() {
+        // Hardware rays switched on live (`WINMAC_LIVE_RT`) light the scene themselves.
+        if !crate::ambient_estimate::on() || crate::live::hardware_rt() == Some(true) {
             return;
         }
         let role = crate::pipeline::ambient_role(self.pipeline as This);
@@ -1766,7 +1775,7 @@ impl Recording {
     fn alpha_light(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
         use crate::descriptor::View;
         use winmac_shader::native::ResourceType;
-        if !crate::pipeline::alpha_light(self.pipeline as This) {
+        if !crate::pipeline::alpha_light(self.pipeline as This) || crate::live::hardware_rt() == Some(true) {
             return;
         }
         let Some(mode) = crate::alpha_light::mode() else { return };
@@ -2657,7 +2666,11 @@ fn barrier_apply(
                     if direct {
                         return true;
                     }
-                    let Some(th) = crate::metal::texture::texture(res).map(|t| t.handle) else {
+                    let Some(th) = crate::resource::is_resource(res)
+                        .then(|| crate::metal::texture::texture(res))
+                        .flatten()
+                        .map(|t| t.handle)
+                    else {
                         return false;
                     };
                     r.colors
@@ -2687,16 +2700,16 @@ fn barrier_apply(
     });
 }
 
-/// `WINMAC_METAL_BARRIER_GROUPS=1`: the title's barrier groups are read for the textures they name. Off unless
+/// `WINMAC_METAL_BARRIER_GROUPS=1`: the title's barrier groups are read for what they are about. Off unless
 /// set: a group call is then a barrier about everything, as before.
 ///
-/// The records' layout: the title
-/// records its orderings as groups only, PC `D3D12_BARRIER_GROUP`s of buffer and texture barriers. A D3D12 host
-/// would take them as they are; here they only say what a barrier is about. As a barrier about everything, each ran
-/// every waiting clear as a pass of its own. Each frame the title clears its back buffer, states a barrier on
-/// it (to a shader's read and back, in one call) and draws the frame into it with one quad: the clear was a
-/// pass that stored the target for the next to load. In the menus and on the loading screens the back buffer
-/// is 3840x2160, in the game 1280x720.
+/// The title records its orderings as groups only, PC `D3D12_BARRIER_GROUP`s of buffer and texture barriers.
+/// Read, a group call that only names textures and buffers is a barrier about them: a waiting full-target
+/// clear of a texture it names goes on waiting (and can merge into the next pass's `MTLLoadActionClear`),
+/// an open render pass is ended only when the call names one of its targets or a texture starts over
+/// (an UNDEFINED layout or COMMON access: possibly an aliasing hand-over), and a record that orders nothing
+/// on Metal (read to read, or no access and no sync on either side) is left out. A call made only of
+/// such records is no barrier at all.
 fn barrier_groups_read() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("WINMAC_METAL_BARRIER_GROUPS"))
@@ -2722,6 +2735,25 @@ const BUFFER_RECORD: (usize, usize) = (40, 16);
 const GROUPS_READ: u32 = 256;
 const RECORDS_READ: u32 = 4096;
 
+/// `D3D12_BARRIER_ACCESS` bits (`windows::Win32::Graphics::Direct3D12`).
+const BARRIER_ACCESS_COMMON: u32 = 0;
+const BARRIER_ACCESS_UAV: u32 = 16;
+const BARRIER_ACCESS_NO_ACCESS: u32 = 0x8000_0000;
+const BARRIER_ACCESS_READ_ONLY: u32 = 1 | 2 | 4 | 64 | 128 | 512 | 2048 | 8192 | 16384 | 65536;
+const BARRIER_LAYOUT_UNDEFINED: u32 = u32::MAX;
+
+/// Whether a single enhanced barrier record synchronizes no data hazard on Metal
+/// (Metal has no texture layouts and needs no read-to-read cache invalidation).
+fn barrier_record_noop(sync_before: u32, sync_after: u32, access_before: u32, access_after: u32) -> bool {
+    // A NO_ACCESS side is half of an aliasing hand-over: its other side carries the real wait on the
+    // memory's previous or next user, so only a record with no access and no sync on both sides is free.
+    if sync_before == 0 && sync_after == 0 && access_before == BARRIER_ACCESS_NO_ACCESS && access_after == BARRIER_ACCESS_NO_ACCESS {
+        return true;
+    }
+    let pure_read = |a: u32| a != BARRIER_ACCESS_COMMON && (a & !BARRIER_ACCESS_READ_ONLY) == 0;
+    pure_read(access_before) && pure_read(access_after)
+}
+
 /// Barrier group calls, those read as about named resources only, and their texture and buffer records.
 static GROUP_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
@@ -2730,15 +2762,26 @@ pub(crate) fn barrier_group_counts() -> [u64; 4] {
     std::array::from_fn(|i| GROUP_COUNTS[i].swap(0, Ordering::Relaxed))
 }
 
-/// The textures `groups` name, each once, and how many texture and buffer records there are. `Err` (why, for
-/// the log) for a call that may be about anything: a global group or a kind unknown here, a record with no
-/// resource, more than is read.
+struct ParsedGroups {
+    textures: Vec<This>,
+    syncs: Vec<(Arc<MetalTexture>, bool)>,
+    records: [u64; 2],
+    need_barrier: bool,
+    ends_pass: bool,
+}
+
+/// Parses `groups` into the non-noop texture resources, depth-twin syncs, record counts, and whether a
+/// stream barrier or conservative render-pass close is needed. `Err` (why, for the log) for a call that
+/// may be about anything: a global group or unknown kind, a record with no resource, or more than read.
 ///
 /// # Safety
 /// Each group's `records` is null or `count` records of its kind.
-unsafe fn group_textures(groups: &[BarrierGroup]) -> Result<(Vec<This>, [u64; 2]), &'static str> {
+unsafe fn group_textures(groups: &[BarrierGroup]) -> Result<ParsedGroups, &'static str> {
     let mut textures: Vec<This> = Vec::new();
+    let mut syncs: Vec<(Arc<MetalTexture>, bool)> = Vec::new();
     let mut records = [0u64; 2];
+    let mut need_barrier = false;
+    let mut ends_pass = false;
     for g in groups {
         let (len, at, which) = match g.kind {
             GROUP_TEXTURE => (TEXTURE_RECORD.0, TEXTURE_RECORD.1, 0),
@@ -2754,18 +2797,47 @@ unsafe fn group_textures(groups: &[BarrierGroup]) -> Result<(Vec<This>, [u64; 2]
         records[which] += u64::from(g.count);
         for i in 0..g.count as usize {
             // SAFETY: `g.count` records of `len` bytes, the resource pointer `at` bytes in.
-            let resource = unsafe { g.records.add(i * len + at).cast::<This>().read_unaligned() };
+            let base = unsafe { g.records.add(i * len) };
+            // SAFETY: as above.
+            let resource = unsafe { base.add(at).cast::<This>().read_unaligned() };
             if resource.is_null() {
                 return Err("barrier group: no resource");
             }
-            // A buffer is no target and has no clear waiting: only the order matters, which the barrier in
-            // the stream keeps.
-            if which == 0 && !textures.contains(&resource) {
-                textures.push(resource);
+            // SAFETY: the record's header: its sync and access words at 0..16 and, in a texture record,
+            // layout_before at 16, inside its `len` bytes.
+            let word = |off: usize| unsafe { base.add(off).cast::<u32>().read_unaligned() };
+            let (sync_before, sync_after, access_before, access_after) = (word(0), word(4), word(8), word(12));
+            if which == 0 {
+                // An UNDEFINED layout (an aliased placement starting over) ends the pass even when the
+                // record itself synchronizes nothing.
+                let layout_before = word(16);
+                if layout_before == BARRIER_LAYOUT_UNDEFINED || access_before == BARRIER_ACCESS_COMMON {
+                    ends_pass = true;
+                    need_barrier = true;
+                }
+            }
+            if barrier_record_noop(sync_before, sync_after, access_before, access_after) {
+                continue;
+            }
+            need_barrier = true;
+            if which == 0 {
+                if !textures.contains(&resource) {
+                    textures.push(resource);
+                }
+                let before_uav = access_before & BARRIER_ACCESS_UAV != 0;
+                let after_uav = access_after & BARRIER_ACCESS_UAV != 0;
+                if before_uav != after_uav
+                    && crate::resource::is_resource(resource)
+                    && let Some(t) = crate::metal::texture::texture(resource)
+                    && format::has_depth(t.format)
+                    && t.depth_twin().is_some()
+                {
+                    syncs.push((t, before_uav && !after_uav));
+                }
             }
         }
     }
-    Ok((textures, records))
+    Ok(ParsedGroups { textures, syncs, records, need_barrier, ends_pass })
 }
 
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
@@ -2783,16 +2855,19 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     };
     match read {
         Err(why) => barrier_apply(this, Some(why), true, &[], Vec::new(), false, false),
-        Ok((textures, records)) => {
+        Ok(parsed) => {
             GROUP_COUNTS[1].fetch_add(1, Ordering::Relaxed);
-            GROUP_COUNTS[2].fetch_add(records[0], Ordering::Relaxed);
-            GROUP_COUNTS[3].fetch_add(records[1], Ordering::Relaxed);
-            // The open pass ends as it did (keeping it open across calls that name none of its targets was
-            // measured: no fewer passes a frame). A clear waits for the next pass on its target, and no pass
-            // is open while one waits (a clear ends it): whatever reads the target runs the clear first, a
-            // pass that opens, a dispatch, a copy, the segment's end. A barrier reads nothing, so a clear of
-            // a texture it names goes on waiting.
-            barrier_apply(this, None, true, &textures, Vec::new(), true, true);
+            GROUP_COUNTS[2].fetch_add(parsed.records[0], Ordering::Relaxed);
+            GROUP_COUNTS[3].fetch_add(parsed.records[1], Ordering::Relaxed);
+            if !parsed.need_barrier && parsed.syncs.is_empty() {
+                return;
+            }
+            // A barrier reads nothing, so pending clears keep waiting for the next pass/dispatch/copy,
+            // unless a depth twin is synced: that copy reads the texture, so its clear runs first.
+            // An open render pass only ends when a barrier touches one of its targets (`hits_target`),
+            // or when a texture barrier transitions from UNDEFINED/COMMON (possible aliasing).
+            let clears_wait = parsed.syncs.is_empty();
+            barrier_apply(this, None, parsed.need_barrier, &parsed.textures, parsed.syncs, parsed.ends_pass, clears_wait);
         }
     }
 }
@@ -4179,41 +4254,91 @@ mod tests {
     }
 
     /// Barrier groups as the title builds them: the textures named, once each; a buffer record names no
-    /// texture; a global group or a record without a resource is about everything.
+    /// texture; read-to-read and no-sync NO_ACCESS-to-NO_ACCESS records are skipped; a global group or a record
+    /// without a resource is about everything.
     #[test]
     fn barrier_groups_name_their_textures() {
-        fn texture_record(resource: usize) -> [u8; 64] {
+        fn texture_record(resource: usize, sync: (u32, u32), access: (u32, u32), layout_before: u32) -> [u8; 64] {
             let mut r = [0u8; 64];
-            // Layout RENDER_TARGET to SHADER_RESOURCE, every subresource.
-            r[16..20].copy_from_slice(&2u32.to_le_bytes());
+            r[0..4].copy_from_slice(&sync.0.to_le_bytes());
+            r[4..8].copy_from_slice(&sync.1.to_le_bytes());
+            r[8..12].copy_from_slice(&access.0.to_le_bytes());
+            r[12..16].copy_from_slice(&access.1.to_le_bytes());
+            r[16..20].copy_from_slice(&layout_before.to_le_bytes());
             r[20..24].copy_from_slice(&6u32.to_le_bytes());
             r[24..32].copy_from_slice(&resource.to_le_bytes());
             r[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
             r
         }
-        fn buffer_record(resource: usize) -> [u8; 40] {
+        fn buffer_record(resource: usize, sync: (u32, u32), access: (u32, u32)) -> [u8; 40] {
             let mut r = [0u8; 40];
+            r[0..4].copy_from_slice(&sync.0.to_le_bytes());
+            r[4..8].copy_from_slice(&sync.1.to_le_bytes());
+            r[8..12].copy_from_slice(&access.0.to_le_bytes());
+            r[12..16].copy_from_slice(&access.1.to_le_bytes());
             r[16..24].copy_from_slice(&resource.to_le_bytes());
             r[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
             r
         }
-        let textures = [texture_record(0x1000), texture_record(0x2000), texture_record(0x1000)].concat();
-        let buffers = [buffer_record(0x3000)].concat();
+        // RENDER_TARGET (8) -> SHADER_RESOURCE (128), layout RENDER_TARGET (2).
+        let textures = [
+            texture_record(0x1000, (64, 16), (8, 128), 2),
+            texture_record(0x2000, (64, 16), (8, 128), 2),
+            texture_record(0x1000, (64, 16), (8, 128), 2),
+        ]
+        .concat();
+        // UAV (16) -> SHADER_RESOURCE (128).
+        let buffers = [buffer_record(0x3000, (128, 128), (16, 128))].concat();
         let groups = [
             BarrierGroup { kind: GROUP_TEXTURE, count: 3, records: textures.as_ptr() },
             BarrierGroup { kind: GROUP_BUFFER, count: 1, records: buffers.as_ptr() },
             BarrierGroup { kind: GROUP_TEXTURE, count: 0, records: std::ptr::null() },
         ];
         // SAFETY: the records above.
-        let (named, records) = unsafe { group_textures(&groups) }.unwrap();
-        assert_eq!(named, [0x1000 as This, 0x2000 as This]);
-        assert_eq!(records, [3, 1]);
+        let parsed = unsafe { group_textures(&groups) }.unwrap();
+        assert_eq!(parsed.textures, [0x1000 as This, 0x2000 as This]);
+        assert_eq!(parsed.records, [3, 1]);
+        assert!(parsed.need_barrier);
+        assert!(!parsed.ends_pass);
+
+        // Pure read-to-read and SYNC_NONE+NO_ACCESS-on-both-sides records produce no barrier.
+        let noop_tex = [
+            texture_record(0x4000, (16, 128), (128, 128), 6),
+            texture_record(0x5000, (0, 0), (BARRIER_ACCESS_NO_ACCESS, BARRIER_ACCESS_NO_ACCESS), 6),
+        ]
+        .concat();
+        let noop_buf = [buffer_record(0x6000, (128, 16), (128, 2))].concat();
+        let noop_groups = [
+            BarrierGroup { kind: GROUP_TEXTURE, count: 2, records: noop_tex.as_ptr() },
+            BarrierGroup { kind: GROUP_BUFFER, count: 1, records: noop_buf.as_ptr() },
+        ];
+        // SAFETY: the records above.
+        let parsed_noop = unsafe { group_textures(&noop_groups) }.unwrap();
+        assert!(!parsed_noop.need_barrier);
+        assert!(parsed_noop.textures.is_empty());
+        assert!(!parsed_noop.ends_pass);
+
+        // COMMON (0) and UNDEFINED-layout aliasing (SyncBefore != 0) are preserved and end open passes.
+        let alias_tex = [texture_record(0x7000, (64, 128), (BARRIER_ACCESS_NO_ACCESS, 16), BARRIER_LAYOUT_UNDEFINED)].concat();
+        let alias_groups = [BarrierGroup { kind: GROUP_TEXTURE, count: 1, records: alias_tex.as_ptr() }];
+        // SAFETY: the records above.
+        let parsed_alias = unsafe { group_textures(&alias_groups) }.unwrap();
+        assert!(parsed_alias.need_barrier);
+        assert!(parsed_alias.ends_pass);
+
+        // Half of an aliasing hand-over (NO_ACCESS before, a real access after) waits on the next user.
+        let handover_tex = [texture_record(0x8000, (0, 64), (BARRIER_ACCESS_NO_ACCESS, 8), 6)].concat();
+        let handover_groups = [BarrierGroup { kind: GROUP_TEXTURE, count: 1, records: handover_tex.as_ptr() }];
+        // SAFETY: the records above.
+        let parsed_handover = unsafe { group_textures(&handover_groups) }.unwrap();
+        assert!(parsed_handover.need_barrier);
+        assert_eq!(parsed_handover.textures, [0x8000 as This]);
 
         let globals = [0u8; 16];
         let global = [BarrierGroup { kind: 0, count: 1, records: globals.as_ptr() }];
         // SAFETY: as above.
         assert!(unsafe { group_textures(&global) }.is_err());
-        let unnamed = texture_record(0);
+        let unnamed = texture_record(0, (64, 16), (8, 128), 2);
         let no_resource = [BarrierGroup { kind: GROUP_TEXTURE, count: 1, records: unnamed.as_ptr() }];
         // SAFETY: as above.
         assert!(unsafe { group_textures(&no_resource) }.is_err());

@@ -20,6 +20,13 @@ fn a_windows_folder_is_named_to_the_library_by_its_host_path() {
     assert!(path.starts_with('/') && path.ends_with("/drive_c/windows"), "{path}");
 }
 
+/// The structure tests build through `rt::record_jobs`, whose counters and positions' pool are the
+/// process's: one at a time, so a test that counts its in-place builds counts only its own.
+fn structures_one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn bridge(test: &str) -> Option<&'static Metal> {
     let m = metal();
     if m.is_none() {
@@ -1985,6 +1992,7 @@ fn metal_structures_built_from_descriptions_trace_as_a_cpu_loop_does() {
     use crate::rt::{C_IN_PLACE, C_NULL, C_UNBUILT, Described, Geometry, Job};
     let name = "metal_structures_built_from_descriptions_trace_as_a_cpu_loop_does";
     let Some(m) = bridge(name) else { return };
+    let _one = structures_one_at_a_time();
     assert!(rt::positions_for_test(64), "the positions' pool");
     let memory = Memory::new(1 << 20);
     memory::wrap(memory.at as usize, memory.len);
@@ -2572,6 +2580,7 @@ fn a_bottom_level_of_decoded_inputs_traces_as_one_of_plain_inputs_does() {
     use crate::rt::{C_DECODED, C_POSITION_VERTICES, C_POSITIONS, C_REFUSED, Job, Refusal};
     let name = "a_bottom_level_of_decoded_inputs_traces_as_one_of_plain_inputs_does";
     let Some(m) = bridge(name) else { return };
+    let _one = structures_one_at_a_time();
     let memory = Memory::new(2 << 20);
     memory::wrap(memory.at as usize, memory.len);
     let base = memory.at as u64;
@@ -2780,6 +2789,7 @@ fn a_build_whose_title_memory_is_gone_at_submission_is_built_empty() {
     use crate::rt::{Described, Geometry, Job};
     let name = "a_build_whose_title_memory_is_gone_at_submission_is_built_empty";
     let Some(m) = bridge(name) else { return };
+    let _one = structures_one_at_a_time();
     let Some((scratch, scratch_gpu)) = pages::scratch() else {
         println!("SKIPPED {name}: no scratch buffer");
         return;
@@ -3031,7 +3041,10 @@ fn a_refit_moves_the_hits_a_compacted_copy_traces_the_same_and_an_end_in_flight_
     use crate::rt::{Described, Geometry, Job};
     let name = "a_refit_moves_the_hits_a_compacted_copy_traces_the_same_and_an_end_in_flight_is_safe";
     let Some(m) = bridge(name) else { return };
+    let _one = structures_one_at_a_time();
     rt::switches_for_test(7);
+    // The pool decides what a bottom level is built from: on for every build of this test.
+    assert!(rt::positions_for_test(64), "the positions' pool");
     let memory = Memory::new(1 << 20);
     memory::wrap(memory.at as usize, memory.len);
     let base = memory.at as u64;
@@ -3189,6 +3202,200 @@ fn a_refit_moves_the_hits_a_compacted_copy_traces_the_same_and_an_end_in_flight_
     m.release(counts.handle);
 }
 
+/// Without `WINMAC_METAL_RT_REFIT`, a bottom level that allows updates is built with
+/// `PreferFastBuild`, and the title's update of it after its vertices moved is a full build where
+/// it stands (no refit, the same object, the sizes of its first build), whose rays see the move.
+#[test]
+fn an_update_without_refits_is_a_full_build_in_place_that_sees_the_move() {
+    use crate::rt::{Described, Geometry, Job};
+    let name = "an_update_without_refits_is_a_full_build_in_place_that_sees_the_move";
+    let Some(m) = bridge(name) else { return };
+    let _one = structures_one_at_a_time();
+    // Copies and compaction, no refits; the top level built for traversal speed (WINMAC_METAL_RT_FAST_TRACE).
+    rt::switches_for_test(6 | 16);
+    // The pool decides what a bottom level is built from: on for every build of this test.
+    assert!(rt::positions_for_test(64), "the positions' pool");
+    let memory = Memory::new(1 << 20);
+    memory::wrap(memory.at as usize, memory.len);
+    let base = memory.at as u64;
+    const GRID: usize = 16;
+    let (vb, ib) = (0x1000usize, 0x8000usize);
+    let place = |side: f32| {
+        for j in 0..=GRID {
+            for i in 0..=GRID {
+                let at = vb / 4 + 3 * (j * (GRID + 1) + i);
+                for (k, c) in [side * i as f32 / GRID as f32, side * j as f32 / GRID as f32, 0.0].iter().enumerate() {
+                    memory.words()[at + k] = c.to_bits();
+                }
+            }
+        }
+    };
+    place(1.0);
+    let mut indices = Vec::new();
+    for j in 0..GRID {
+        for i in 0..GRID {
+            let a = (j * (GRID + 1) + i) as u16;
+            let row = (GRID + 1) as u16;
+            indices.extend([a, a + 1, a + row, a + 1, a + row + 1, a + row]);
+        }
+    }
+    for (k, i) in indices.iter().enumerate() {
+        memory.bytes()[ib + 2 * k..ib + 2 * k + 2].copy_from_slice(&i.to_le_bytes());
+    }
+    let vertices = ((GRID + 1) * (GRID + 1)) as u32;
+    let (bottom, top) = (base + 0xE_0000, base + 0xE_1000);
+    // D3D12's flags: 1 allows updates, 0x20 is an update.
+    let grid = |flags: u32| Job {
+        dest: bottom,
+        top: false,
+        flags,
+        count: 1,
+        geometries: vec![Geometry {
+            described: Described { flags: 1, index_format: 57, vertex_format: 6, transform: 0, indices: indices.len() as u32, vertices, ib: base + ib as u64, vb: base + vb as u64, stride: 12, swap: false },
+            vertex_len: 12 * u64::from(vertices),
+            index_len: 2 * indices.len() as u64,
+            transform: None,
+        }],
+        instances: Vec::new(),
+    };
+    let over = || {
+        let mut d = [0u32; 16];
+        for k in [0, 5, 10] {
+            d[k] = 1.0f32.to_bits();
+        }
+        d[12] = 0x77 | 0xFF << 24;
+        d[14] = bottom as u32;
+        d[15] = (bottom >> 32) as u32;
+        Job { dest: top, top: true, flags: 0, count: 1, geometries: Vec::new(), instances: vec![d] }
+    };
+    let counts = m.new_buffer(1 << 16).expect("a buffer");
+    // 256x256 rays straight down over the square from -0.5 to 1.5: a quarter meet the unit square.
+    let traced = |s: &mut Stream| -> u32 {
+        // SAFETY: the buffer's own first two dwords; no GPU work is on it.
+        unsafe { (counts.cpu as *mut u32).write_bytes(0, 2) };
+        s.rt_view(rt::structure(top).expect("a top level").object.handle, Some((counts.handle, 0)), [256, 256], [0.5, 0.5, 1.0, 10.0, -1.0, 1.0]);
+        let serial = m.submit(s).expect("submit");
+        assert!(m.wait(serial, Duration::from_secs(20)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0);
+        *s = Stream::default();
+        // SAFETY: as above; the GPU is done.
+        unsafe { (counts.cpu as *const u32).read_volatile() }
+    };
+    let near = |got: u32, want: u32| got.abs_diff(want) <= 600;
+    let before = rt::stage3();
+    let mut s = Stream::default();
+    let (mut kept, _pins) = memory::collecting(|| {
+        let mut kept = rt::record_jobs(m, &mut s, vec![grid(1)], false);
+        kept.extend(rt::record_jobs(m, &mut s, vec![over()], false));
+        kept
+    });
+    let whole = traced(&mut s);
+    assert!(near(whole, 65536 / 4), "the unit square: {whole} hits");
+    let first = rt::structure(bottom).expect("the bottom level");
+    assert_eq!(first.usage, 2, "PreferFastBuild, not a refittable structure");
+    let (handle, size) = (first.object.handle, first.object.size);
+    drop(first);
+    place(0.5);
+    let (more, _pins) = memory::collecting(|| {
+        let mut kept = rt::record_jobs(m, &mut s, vec![grid(1 | 0x20)], false);
+        kept.extend(rt::record_jobs(m, &mut s, vec![over()], false));
+        kept
+    });
+    kept.extend(more);
+    let moved = traced(&mut s);
+    assert!(near(moved, 65536 / 16), "the square at half its side after the update: {moved} hits");
+    // (Other tests' structures move the counters too.)
+    assert!(rt::stage3()[1] > before[1], "an update built in full");
+    let updated = rt::structure(bottom).expect("it");
+    assert_eq!((updated.object.handle, updated.object.size, updated.usage), (handle, size, 2), "where the structure stood, still not refittable");
+    println!("{name}: {whole} hits, {moved} after the update built in full");
+    drop(updated);
+    drop(kept);
+    rt::end_for_test(base + 0xE_0000, base + 0xE_2000);
+    rt::switches_for_test(0);
+    memory::unwrap(memory.at as usize, 0);
+    m.release(counts.handle);
+}
+
+/// A bottom level is built from its copy in the positions' pool, and a triangle that cannot be built
+/// (an index past the vertices, a corner that is not finite, a corner 2^24 or more from the origin)
+/// is written inactive there (nine quiet NaN words) and is never hit, while the other triangles keep
+/// their places and are copied and hit as before.
+#[test]
+fn triangles_that_cannot_be_built_are_inactive_in_the_copy_and_never_hit() {
+    use crate::rt::{Described, Geometry, Job};
+    let name = "triangles_that_cannot_be_built_are_inactive_in_the_copy_and_never_hit";
+    let Some(m) = bridge(name) else { return };
+    let _one = structures_one_at_a_time();
+    assert!(rt::positions_for_test(64), "the positions' pool");
+    let memory = Memory::new(1 << 20);
+    memory::wrap(memory.at as usize, memory.len);
+    let base = memory.at as u64;
+    let (vb, ib) = (0x1000usize, 0x2000usize);
+    // The unit square's corners, a corner that is not a number and one far out along y.
+    let vertices: [[f32; 3]; 6] = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [1., 1., 0.], [0.5, f32::NAN, 0.], [0.5, 1e8, 0.]];
+    for (k, v) in vertices.iter().flatten().enumerate() {
+        memory.words()[vb / 4 + k] = v.to_bits();
+    }
+    // The square's two triangles, then one with an index past the vertices, one with the NaN corner
+    // and one with the far corner (which, built, would cover the view above the square too).
+    let indices: [u16; 15] = [0, 1, 2, 1, 3, 2, 0, 1, 9, 0, 4, 1, 0, 5, 1];
+    for (k, i) in indices.iter().enumerate() {
+        memory.bytes()[ib + 2 * k..ib + 2 * k + 2].copy_from_slice(&i.to_le_bytes());
+    }
+    let (bottom, top) = (base + 0xF_0000, base + 0xF_1000);
+    let geometry = Geometry {
+        described: Described { flags: 1, index_format: 57, vertex_format: 6, transform: 0, indices: indices.len() as u32, vertices: vertices.len() as u32, ib: base + ib as u64, vb: base + vb as u64, stride: 12, swap: false },
+        vertex_len: 12 * vertices.len() as u64,
+        index_len: 2 * indices.len() as u64,
+        transform: None,
+    };
+    let mut d = [0u32; 16];
+    for k in [0, 5, 10] {
+        d[k] = 1.0f32.to_bits();
+    }
+    d[12] = 0x77 | 0xFF << 24;
+    d[14] = bottom as u32;
+    d[15] = (bottom >> 32) as u32;
+    let counts = m.new_buffer(1 << 16).expect("a buffer");
+    let mut s = Stream::default();
+    let (kept, _pins) = memory::collecting(|| {
+        let mut kept = rt::record_jobs(m, &mut s, vec![Job { dest: bottom, top: false, flags: 0, count: 1, geometries: vec![geometry], instances: Vec::new() }], false);
+        kept.extend(rt::record_jobs(m, &mut s, vec![Job { dest: top, top: true, flags: 0, count: 1, geometries: Vec::new(), instances: vec![d] }], false));
+        kept
+    });
+    // SAFETY: the buffer's own first two dwords; no GPU work is on it.
+    unsafe { (counts.cpu as *mut u32).write_bytes(0, 2) };
+    // 256x256 rays straight down over the square from -0.5 to 1.5: a quarter meet the unit square.
+    s.rt_view(rt::structure(top).expect("a top level").object.handle, Some((counts.handle, 0)), [256, 256], [0.5, 0.5, 1.0, 10.0, -1.0, 1.0]);
+    let serial = m.submit(&mut s).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(20)) >= serial, "the GPU did not finish");
+    assert_eq!(m.errors(), 0);
+    // SAFETY: as above; the GPU is done.
+    let hits = unsafe { (counts.cpu as *const u32).read_volatile() };
+    let built = rt::structure(bottom).expect("the bottom level");
+    let copy = built.positions.as_ref().expect("its copy").at();
+    assert_eq!(rt::positions_read(copy, 3), [1, 0, 5], "the copy's header: one geometry of five triangles");
+    let copied = rt::positions_read(copy + 12, 45);
+    for (t, corners) in indices.chunks(3).enumerate() {
+        for (c, &v) in corners.iter().enumerate() {
+            let got = &copied[9 * t + 3 * c..9 * t + 3 * c + 3];
+            if t < 2 {
+                assert_eq!(got, vertices[usize::from(v)].map(f32::to_bits), "triangle {t} corner {c}");
+            } else {
+                assert_eq!(got, [0x7fc0_0000; 3], "triangle {t} corner {c} is inactive");
+            }
+        }
+    }
+    println!("{name}: {hits} hits of 65536");
+    assert!(hits.abs_diff(65536 / 4) <= 600, "only the unit square is hit: {hits} hits");
+    drop(built);
+    drop(kept);
+    rt::end_for_test(base + 0xF_0000, base + 0xF_2000);
+    memory::unwrap(memory.at as usize, 0);
+    m.release(counts.handle);
+}
+
 /// replace-rt-test.hlsl: a program that traces as one of the tracing replacements does.
 #[cfg(winmac_dxc_metal)]
 const REPLACE_RT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-replace-rt.dxil"));
@@ -3211,6 +3418,7 @@ fn a_replacements_query_traces_the_top_level_its_structure_view_names() {
     use winmac_shader::emit::root::{Visibility, with_root_signature};
     let name = "a_replacements_query_traces_the_top_level_its_structure_view_names";
     let Some(m) = bridge(name) else { return };
+    let _one = structures_one_at_a_time();
     assert!(rt::positions_for_test(64), "the positions' pool");
     let translation = translation_for_replacement(vec![UserData { index: 4, slot: 0, root: RootType::Table, dword: 0 }]);
     let host = crate::shader_replace::replaced_with_views_for_test(&translation, REPLACE_RT, Some(5), "0 0 8 positions\n").expect("the loader takes it");

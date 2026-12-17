@@ -165,6 +165,11 @@ pub(crate) fn on() -> u8 {
 /// recording list's: side B leaves nothing out where A leaves something,
 /// else both, or `=<value>` by the rule.
 pub(crate) fn parts_at(b: bool) -> u8 {
+    // With both lighting paths prepared (`WINMAC_LIVE_RT`), hardware rays leave nothing out; the
+    // stand-ins leave out what the launcher's WINMAC_RAY_SKIP says.
+    if crate::live::hardware_rt() == Some(true) {
+        return 0;
+    }
     crate::ab::value_at(
         "WINMAC_RAY_SKIP",
         b,

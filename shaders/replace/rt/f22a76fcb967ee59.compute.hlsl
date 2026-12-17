@@ -37,6 +37,10 @@
 // A pass of the console's walk is a node visit and a pass of the loop a candidate, and a ray has no more
 // candidates than node visits: the host's stop never ends a ray the console's would not have ended, and may let
 // one go on that the console's would have ended.
+// WinMac 2026-12-16: each of these stops is at 512 candidates in place of the title's 0xFFFF (read from T5 +0x1c0 into _cap), as the loops
+// of 6d7fe774 and a1b20bc4 are bounded. A loop that reaches it leaves on its own capped path, as above. The
+// sampled screen-probe walks never reached 64 candidates, so this is a bound, not a budget: it ends only a
+// corrupt or runaway walk, before the GPU watchdog would.
 //
 // Optimised for the host, one kind of change at a time:
 // - Slots. Each table entry's slot is read from its list (t252) once, with its heap index and, for a raw view, its
@@ -607,7 +611,8 @@ void comp_main()
                 }
                 float _929 = _658 * _658;
                 // The walks' iteration cap s32 = T5 +0x1c0 byte 0x78 (`s_buffer_load_dword` at 0x608), which the title sets to 0xFFFF.
-                uint _cap = asuint(asfloat(uint3(_587, _587, heap_ByteAddressBuffer(view_T5_1c0).Load<uint>(((min((base_T5_1c0 + 112u), 2147483584u) >> 2u) + 2u) * 4 + 0))).z);
+                // Bounded at 512 candidates (as 6d7fe774's cb +0x1AC cap): every stop and the pair's count test read _cap.
+                uint _cap = min(asuint(asfloat(uint3(_587, _587, heap_ByteAddressBuffer(view_T5_1c0).Load<uint>(((min((base_T5_1c0 + 112u), 2147483584u) >> 2u) + 2u) * 4 + 0))).z), 512u);
                 uint _979 = 1992u + shift_T4_380;
                 float _987 = asfloat(heap_ByteAddressBuffer(view_T4_380).Load<uint>(_979));
                 uint _993 = (_659 >> 23u) & 255u;

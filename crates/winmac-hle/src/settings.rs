@@ -84,6 +84,8 @@ fn launcher_value(def: &options::Setting) -> Option<String> {
         Target::FrameGenerationClean => env("WINMAC_METALFX_FG_CLEAN")?,
         Target::PresentFilter => env("WINMAC_METAL_PRESENT_FILTER")?,
         Target::FrameCounter => env("WINMAC_METAL_FPS_OVERLAY")?,
+        Target::HardwareRt => env("WINMAC_LIVE_RT")?,
+        Target::RtRebuild => env("WINMAC_METAL_RT_REBUILD_EVERY").unwrap_or_else(|| "0".to_owned()),
         Target::Control(C::MouseSpeed) => env("WINMAC_MOUSE_SENS").unwrap_or_else(|| "1".to_owned()),
         Target::Control(control) => {
             let name = match control {
@@ -178,6 +180,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGenerationClean => live::ask(Live::FrameGenerationClean, number),
         Target::PresentFilter => live::ask(Live::PresentFilter, number),
         Target::FrameCounter => live::ask(Live::FrameCounter, number),
+        Target::HardwareRt => live::ask_hardware_rt(number.map(|n| n != 0)),
+        Target::RtRebuild => live::ask_rt_rebuild(number),
         Target::Control(control) => crate::modules::gameinput::controls::set(control, value),
         Target::DualSense(control) => {
             if std::env::var("WINMAC_DUALSENSE_FEEDBACK").as_deref() != Ok("0") {
@@ -210,6 +214,19 @@ fn ours_status(target: Target) -> String {
             Some((1, _)) => "Linear.".to_owned(),
             Some((_, _)) => "MetalFX spatial, where the window is larger than the picture.".to_owned(),
             None => String::new(),
+        },
+        Target::HardwareRt => match (live::hardware_rt_asked(), live::hardware_rt()) {
+            (None, _) => "Start with WINMAC_LIVE_RT=0 or 1 (and RAYS=1) to switch lighting while the title runs.".to_owned(),
+            (Some(asked), Some(now)) if asked != now => "Changes at the next frame.".to_owned(),
+            (Some(true), _) => "Running now: hardware rays.".to_owned(),
+            (Some(false), _) => "Running now: estimated lighting. Structures keep building.".to_owned(),
+        },
+        Target::RtRebuild if !live::rt_refits() => {
+            "Refits are off (WINMAC_METAL_RT_REFIT unset): every update is already a full build.".to_owned()
+        }
+        Target::RtRebuild => match live::rt_rebuild() {
+            0 => "Refitted bottom levels are not rebuilt.".to_owned(),
+            n => format!("Rebuilding each refitted bottom level every {n} eligible updates."),
         },
         Target::Control(control) => crate::modules::gameinput::controls::status(control),
         Target::DualSense(Pad::Resistance) if !Observer::Vehicle.ready() => {

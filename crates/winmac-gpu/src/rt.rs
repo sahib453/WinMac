@@ -459,9 +459,10 @@ pub(crate) fn built(list: usize, n: u32, descs: *const u8) {
         Vec::new()
     };
     for job in &mut jobs {
-        if job.flags & 0x20 != 0 && (job.top || !crate::metal::rt::refit_on()) {
-            // An update is built in full, but a bottom level's under `WINMAC_METAL_RT_REFIT`, which
-            // `crate::metal::rt` refits where it can.
+        if job.flags & 0x20 != 0 && job.top {
+            // A top level's update is built in full. A bottom level's stays an update:
+            // `crate::metal::rt` builds it in full where it stands with the sizes it had, or
+            // under `WINMAC_METAL_RT_REFIT` refits it where it can.
             count(C_UPDATES, 1);
             job.flags &= !0x20;
         }

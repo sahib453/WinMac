@@ -28,6 +28,10 @@
 //   A pass of the console's walk is a node visit and a pass of the candidate loop is a candidate,
 //   and a ray has at most as many candidates as node visits: so the host's stop never ends a ray
 //   the console would not have ended, and it may let one go on that the console would have ended.
+// WinMac 2026-12-16: each of these stops is at 512 candidates in place of the title's 0xFFFF, as the loops
+// of 6d7fe774 and a1b20bc4 are bounded. A loop that reaches it leaves on its own capped path, as above. The
+// sampled screen-probe walks never reached 64 candidates, so this is a bound, not a budget: it ends only a
+// corrupt or runaway walk, before the GPU watchdog would.
 //   Site 1's walk has the same cap (v32 0x1424) and X1 counts a count > 0xFFFE as a hit (0x151C),
 //   but its query culls non-opaque triangles and has no candidate to count: its count is 0 at X1.
 // - title memory by address (t254, u253), which only the walks and those field reads read, is not
@@ -798,7 +802,7 @@ void comp_main()
                                 // The walk's stop: it counts its passes (v31) and ends the lane with nothing committed when
                                 // !(0xFFFF > count) (0x2404); this loop counts its candidates and stops at the same test.
                                 rq2_count += 1u;
-                                if (!(65535u > rq2_count))
+                                if (!(512u > rq2_count))
                                 {
                                     rq2.Abort();
                                     break;
@@ -945,7 +949,7 @@ void comp_main()
                                         // The walk's stop: it counts its passes (v31) and ends the lane with nothing committed when
                                         // !(0xFFFF > count) (0x348C); this loop counts its candidates and stops at the same test.
                                         rq3_count += 1u;
-                                        if (!(65535u > rq3_count))
+                                        if (!(512u > rq3_count))
                                         {
                                             rq3.Abort();
                                             break;
@@ -1407,7 +1411,7 @@ void comp_main()
                                                 // The walk's stop: it counts its passes (v30) and ends the lane with nothing committed when
                                                 // !(0xFFFF > count) (0x47FC); this loop counts its candidates and stops at the same test.
                                                 rq4_count += 1u;
-                                                if (!(65535u > rq4_count))
+                                                if (!(512u > rq4_count))
                                                 {
                                                     rq4.Abort();
                                                     break;
@@ -1554,7 +1558,7 @@ void comp_main()
                                                         // The walk's stop: it counts its passes (v30) and ends the lane with nothing committed when
                                                         // !(0xFFFF > count) (0x587C); this loop counts its candidates and stops at the same test.
                                                         rq5_count += 1u;
-                                                        if (!(65535u > rq5_count))
+                                                        if (!(512u > rq5_count))
                                                         {
                                                             rq5.Abort();
                                                             break;

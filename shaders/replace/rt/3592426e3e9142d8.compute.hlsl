@@ -87,6 +87,10 @@
 //   the pair: past 0xfffe, as a hit with the nearest back face's result (0x5c58-0x5ccc, 0x9728-0x97a0).
 // - Site 7: the count reaching 0xffffffff, a constant of the code, ends the walk (0x79a4-0x79ac) with the cap flag
 //   v46 (site7_cap) all ones, which the code after X takes as a hit (0x7f70-0x7f94).
+// WinMac 2026-12-16: each of these stops is at 512 candidates in place of the title's 0xFFFF (0xFFFFFFFF at site 7), as the loops
+// of 6d7fe774 and a1b20bc4 are bounded. A loop that reaches it leaves on its own capped path, as above. The
+// sampled screen-probe walks never reached 64 candidates, so this is a bound, not a budget: it ends only a
+// corrupt or runaway walk, before the GPU watchdog would.
 //
 // The reading of the sites (the comments of the program's entry in emit/sites/table.rs):
 //
@@ -868,7 +872,7 @@ void comp_main()
                             // The title's stop (console 0x101c-0x1024): the count past 0xfffe ends the walk with the
                             // cap flag all ones.
                             site1_count = site1_count + 1u;
-                            if (site1_count > 65534u)
+                            if (site1_count > 511u)
                             {
                                 _2350.Abort();
                                 site1_cap = 4294967295u;
@@ -2008,7 +2012,7 @@ void comp_main()
                                 // The title's stop (console 0x1dd4-0x1ddc): the count past 0xfffe ends the walk with
                                 // the cap flag all ones.
                                 site2_count = site2_count + 1u;
-                                if (site2_count > 65534u)
+                                if (site2_count > 511u)
                                 {
                                     _1919.Abort();
                                     site2_cap = 4294967295u;
@@ -3023,7 +3027,7 @@ void comp_main()
                                 // The title's stop (console 0x4650 counts, 0x4814 compares): the walk goes on while the
                                 // count is below 0xffff; the count is read after site 5 or 8 (0x9728).
                                 site58_count = site58_count + 1u;
-                                if (!(site58_count < 65535u))
+                                if (!(site58_count < 512u))
                                 {
                                     _1133.Abort();
                                     break;
@@ -3428,7 +3432,7 @@ void comp_main()
                                             // The title's stop (console 0x8d28 counts, 0x8eec compares): as site 5's,
                                             // from 0 again (0x5234).
                                             site58_count = site58_count + 1u;
-                                            if (!(site58_count < 65535u))
+                                            if (!(site58_count < 512u))
                                             {
                                                 _1274.Abort();
                                                 break;
@@ -3768,7 +3772,7 @@ void comp_main()
                                     uint _1376 = _1374 ? ((4u > _1359) ? 1u : 2u) : 0u;
                                     // The count of site 5 or 8 past 0xfffe counts as a hit (0x9728-0x9738), and the ray
                                     // then takes the nearest back face for its result (0x97a0).
-                                    bool _1377 = (65534u < site58_count) || (0u != _1376);
+                                    bool _1377 = (511u < site58_count) || (0u != _1376);
                                     uint _1464;
                                     uint _1465;
                                     uint _1466;
@@ -3812,7 +3816,7 @@ void comp_main()
                                         float _1395 = 9.9999997473787516355514526367188e-05f + _1394;
                                         uint _1397 = 255u & uint(_1384 >> 32ull);
                                         uint _1398 = _1391 + uint(_1384);
-                                        bool _1400 = (65534u < site58_count) || (_1371 > _1395);
+                                        bool _1400 = (511u < site58_count) || (_1371 > _1395);
                                         uint _1403 = (_1393 + _1397) + uint(_1398 < _1391);
                                         uint _1404 = 52u | _1398;
                                         bool _1407 = !_1374;
@@ -4710,7 +4714,7 @@ void comp_main()
                                     // The title's stop (console 0x2d04-0x2d0c): the count past 0xfffe ends the walk
                                     // with the cap flag all ones.
                                     site3_count = site3_count + 1u;
-                                    if (site3_count > 65534u)
+                                    if (site3_count > 511u)
                                     {
                                         _2986.Abort();
                                         site3_cap = 4294967295u;
@@ -5611,7 +5615,7 @@ void comp_main()
                                         // while the count is below 0xffff; the count is read after site 4 or 6
                                         // (0x5c58).
                                         site46_count = site46_count + 1u;
-                                        if (!(site46_count < 65535u))
+                                        if (!(site46_count < 512u))
                                         {
                                             _3510.Abort();
                                             break;
@@ -6003,7 +6007,7 @@ void comp_main()
                                                     // The title's stop (console 0x5258 counts, 0x541c compares): as
                                                     // site 4's, from 0 again (0x462c).
                                                     site46_count = site46_count + 1u;
-                                                    if (!(site46_count < 65535u))
+                                                    if (!(site46_count < 512u))
                                                     {
                                                         _3647.Abort();
                                                         break;
@@ -6312,7 +6316,7 @@ void comp_main()
                                             uint _3745 = _3743 ? ((4u > _3731) ? 1u : 2u) : 0u;
                                             // The count of site 4 or 6 past 0xfffe counts as a hit (0x5c58-0x5c68), and
                                             // the ray then takes the nearest back face for its result (0x5ccc).
-                                            bool _3746 = (65534u < site46_count) || (0u != _3745);
+                                            bool _3746 = (511u < site46_count) || (0u != _3745);
                                             uint _3829;
                                             uint _3830;
                                             uint _3831;
@@ -6346,7 +6350,7 @@ void comp_main()
                                                 uint64_t _3758 = uint64_t(_3748) << 6ull;
                                                 uint _3759 = uint(_3758);
                                                 uint _3761 = uint(_3758 >> 32ull);
-                                                bool _3762 = (65534u < site46_count) || (_3740 > _3756);
+                                                bool _3762 = (511u < site46_count) || (_3740 > _3756);
                                                 uint _3763 = _3759 + uint((uint64_t(_3732) | (uint64_t(_3733) << 32ull)) << 8ull);
                                                 bool _3765 = !_3743;
                                                 bool _3766 = _3743 ? _3765 : true;
@@ -8301,7 +8305,7 @@ void comp_main()
                             // The title's stop (console 0x79a4-0x79ac): the count reaching 0xffffffff ends the walk
                             // with the cap flag all ones.
                             site7_count = site7_count + 1u;
-                            if (site7_count == 4294967295u)
+                            if (site7_count >= 512u)
                             {
                                 _6502.Abort();
                                 site7_cap = 4294967295u;

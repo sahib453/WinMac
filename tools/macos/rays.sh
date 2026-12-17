@@ -18,8 +18,14 @@ else
   d WINMAC_METAL_RT only
 fi
 d WINMAC_METAL_RT_FREE 1
-d WINMAC_METAL_RT_REFIT 1
+# Refits are off: a bottom level that allows updates is built in full, in place, with PreferFastBuild at each
+# update. Metal refits of the title's moving geometry made traversal up to 1000x slower on an M5 Pro and came with
+# 85-230 ms GPU frames, multi-second frames and GPU hangs; WINMAC_METAL_RT_REFIT=1 brings them back for comparing.
+d WINMAC_METAL_RT_REFIT 0
 d WINMAC_METAL_RT_COPY 1
+# Top levels and bottom levels that do not change are built for traversal speed (PreferFastIntersection on macOS 26)
+# instead of the fast builds the title asks: the frame's rays trace them many times, and each is built once at most.
+d WINMAC_METAL_RT_FAST_TRACE 1
 d WINMAC_METAL_RT_COMPACT 1
 d WINMAC_METAL_RT_ORDERED 1
 # The positions' pool: 512 MiB on Macs with 24 GB or more, 256 MiB below. At full crowd, traffic and draw scale a
@@ -66,6 +72,14 @@ fi
 # (default activate,shadow) would leave out the screen probes' ray choice in every frame; 0 runs it. And the two
 # stand-ins for rays that never hit are off: WINMAC_AMBIENT (an even fill light) and WINMAC_ALPHA_LIGHT (clears the
 # fog and glass light volume). WINMAC_AMBIENT=estimate WINMAC_ALPHA_LIGHT=0 put the launcher's back.
-d WINMAC_RAY_SKIP 0
-d WINMAC_AMBIENT ''
-d WINMAC_ALPHA_LIGHT ''
+# WINMAC_LIVE_RT=1 or 0 keeps the launcher's stand-in switches as well: the layer prepares both lighting paths and
+# runs one at a time, hardware rays (nothing left out, both stand-ins off) or the stand-ins (WINMAC_RAY_SKIP's
+# passes and every tracing replacement left out), from the title's next present after F10 > Hardware ray tracing
+# changes. The structures go on being built while the stand-ins run, so switching back is at once.
+case "${WINMAC_LIVE_RT:-}" in
+  0|1) ;;
+  *)
+    d WINMAC_RAY_SKIP 0
+    d WINMAC_AMBIENT ''
+    d WINMAC_ALPHA_LIGHT '' ;;
+esac

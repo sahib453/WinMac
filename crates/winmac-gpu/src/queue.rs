@@ -913,6 +913,7 @@ extern "system" fn present(
             .flatten()
             .filter(|&o| Some(o) != plane(shown))
             .and_then(crate::metal::texture::texture);
+        crate::live::latch_lighting();
         crate::metal::queue::present(frame, size, texture, overlay);
     }
     #[cfg(all(windows, feature = "diagnostics"))]

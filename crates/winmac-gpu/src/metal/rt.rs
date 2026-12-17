@@ -326,10 +326,14 @@ pub(crate) fn positions_read(at: u64, dwords: usize) -> Vec<u32> {
     unsafe { std::slice::from_raw_parts(p.buffer.at.add(at as usize).cast::<u32>(), dwords) }.to_vec()
 }
 
-/// A bottom level's copy: its range taken, its header written, and one pass a geometry recorded
-/// into `stream`. `None` without room (counted): its instances get
-/// [`NONE`], and a replacement takes such a hit as one with no positions.
-fn write_copy(pool: &Pool, stream: &mut Stream, p: &Placed, unmapped: Handle) -> Option<Arc<Range>> {
+/// A bottom level's copy, its range taken before the structure is sized: the build reads its
+/// triangles from the copy, so `p`'s words become the copy's (each geometry's triangles as
+/// unindexed float3 at its place in the copy, with no transform: the copy has it applied), and
+/// the same layout reaches the size query, the build and any refit. Returns the range and the
+/// title's words, from which [`write_copy`] records the passes. `None` without room (counted):
+/// the structure is built from the title's buffers, its instances get [`NONE`], and a
+/// replacement takes such a hit as one with no positions.
+fn reserve_copy(pool: &Pool, p: &mut Placed) -> Option<(Range, Vec<RtGeometry>)> {
     let geometries = p.words.len() as u64;
     let header = 4 * (geometries + 2);
     let len = (header + 36 * p.triangles).next_multiple_of(16);
@@ -345,11 +349,30 @@ fn write_copy(pool: &Pool, stream: &mut Stream, p: &Placed, unmapped: Handle) ->
         s.triangles += p.triangles;
         at
     };
-    let range = Arc::new(Range { at, len, triangles: p.triangles, stale: std::sync::atomic::AtomicBool::new(false) });
-    let mut head = Vec::with_capacity(geometries as usize + 2);
+    let range = Range { at, len, triangles: p.triangles, stale: std::sync::atomic::AtomicBool::new(false) };
+    let source = p.words.clone();
+    let mut offset = at + header;
+    for w in &mut p.words {
+        if w[7] != 0 {
+            let bytes = 36 * w[7];
+            *w = [pool.buffer.handle(), offset, 12, FLOAT3, 0, 0, 0, w[7], w[8], 0, 0, bytes, 0];
+            offset += bytes;
+        }
+    }
+    Some((range, source))
+}
+
+/// A reserved copy's header written, and one pass a geometry of the title's words (`source`)
+/// recorded into `stream`: the pass resolves the title's addresses, decodes, applies the
+/// geometry's transform and writes a triangle it cannot build inactive (the bridge's
+/// rt_positions). The build then reads only the pool, so it needs none of `p`'s fix-ups.
+fn write_copy(pool: &Pool, stream: &mut Stream, p: &mut Placed, unmapped: Handle, range: &Range, source: &[RtGeometry]) {
+    let (at, geometries) = (range.at, source.len());
+    let header = 4 * (geometries as u64 + 2);
+    let mut head = Vec::with_capacity(geometries + 2);
     head.push(geometries as u32);
     let mut first = 0u64;
-    for (i, words) in p.words.iter().enumerate() {
+    for (i, words) in source.iter().enumerate() {
         head.push(first as u32);
         if words[7] > 0 {
             stream.rt_positions((pool.buffer.handle(), at), header, first, p.job.geometries[i].described.vertices, unmapped, words);
@@ -364,7 +387,7 @@ fn write_copy(pool: &Pool, stream: &mut Stream, p: &Placed, unmapped: Handle) ->
     head.push(first as u32);
     // SAFETY: the range's own first bytes in the pool, which no pass writes (they write from `header` on).
     unsafe { std::ptr::copy_nonoverlapping(head.as_ptr().cast::<u8>(), pool.buffer.at.add(at as usize), 4 * head.len()) };
-    Some(range)
+    p.fixes.clear();
 }
 
 /// The layer's record of a Metal structure, by its name in [`MAP`].
@@ -378,7 +401,7 @@ pub(crate) struct Built {
     /// new object.
     shared: bool,
     /// `MTLAccelerationStructureUsage` it was sized with.
-    usage: u64,
+    pub(crate) usage: u64,
     /// A top level: its header, count, contributions and instance records.
     data: Option<Arc<Buffer>>,
     /// A top level: the bottom levels its instances name, alive while it is.
@@ -448,6 +471,8 @@ pub(crate) enum Kept {
     Built(Arc<Built>),
     /// A structure the list builds, refits or copies into.
     Building(Arc<Built>),
+    /// A copy whose pass is on the list though its structure was not built.
+    Positions(Arc<Range>),
     Buffer(Arc<Buffer>),
 }
 
@@ -625,14 +650,34 @@ fn attribute(format: u32) -> Option<u64> {
 const FLOAT3: u64 = 30;
 
 /// `MTLAccelerationStructureUsagePreferFastBuild` (2), for D3D12's `PREFER_FAST_BUILD` (8), and
-/// under `WINMAC_METAL_RT_REFIT` `MTLAccelerationStructureUsageRefit` (1) for a bottom level's
-/// `ALLOW_UPDATE` (1).
+/// for a bottom level's `ALLOW_UPDATE` (1): its updates are built in full where it stands. Under
+/// `WINMAC_METAL_RT_REFIT` such a level is `MTLAccelerationStructureUsageRefit` (1) instead, and
+/// its updates are refits. A Metal refit keeps the hierarchy of the first build: geometry that
+/// moves or reorders inside the same outer bounds (the title's skinned and animated levels)
+/// leaves boxes that overlap more with every refit, and rays walk far more of them. On an M5 Pro a
+/// refitted 77k-triangle level of moved triangles took 135 ms to trace where a full build took
+/// 0.135 ms, and the game's long GPU frames and GPU hangs came with refits.
+///
+/// Under `WINMAC_METAL_RT_FAST_TRACE` a top level and a bottom level that does not allow updates
+/// leave out `PreferFastBuild` whatever the title asks, and ask for
+/// `MTLAccelerationStructureUsagePreferFastIntersection` ([`FAST_INTERSECTION`], macOS 26; the
+/// bridge drops it on older systems): every frame's rays trace them many times over, while each
+/// is built once a frame at most.
 fn usage(flags: u32, top: bool) -> u64 {
-    (if flags & 8 != 0 { 2 } else { 0 }) | u64::from(!top && flags & 1 != 0 && refit_on())
+    let dynamic = !top && flags & 1 != 0;
+    let refit = dynamic && refit_on();
+    let fast_trace = !dynamic && fast_trace_on();
+    (if (flags & 8 != 0 && !fast_trace) || (dynamic && !refit) { 2 } else { 0 })
+        | u64::from(refit)
+        | if fast_trace { FAST_INTERSECTION } else { 0 }
 }
 
+/// `MTLAccelerationStructureUsagePreferFastIntersection` (macOS 26).
+const FAST_INTERSECTION: u64 = 1 << 4;
+
 thread_local! {
-    /// Stage 3's switches as a test sets them for its own thread (bit 0 refit, 1 copy, 2 compact, 3 force refresh).
+    /// Stage 3's switches as a test sets them for its own thread (bit 0 refit, 1 copy, 2 compact, 3 force refresh,
+    /// 4 fast trace).
     static TEST_SWITCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -659,6 +704,10 @@ fn test_switch(bit: u64) -> bool {
 
 pub(crate) fn refit_on() -> bool {
     test_switch(1) || crate::mac_switches::metal_rt_refit()
+}
+
+fn fast_trace_on() -> bool {
+    test_switch(16) || crate::mac_switches::metal_rt_fast_trace()
 }
 
 fn copy_on() -> bool {
@@ -1027,7 +1076,7 @@ pub(crate) fn record(list: usize, jobs: Vec<Job>, rehydrate: bool, asks: Vec<(u6
     let mut jobs = Some(jobs);
     let mut written = Vec::new();
     let done = crate::list::metal::structures(list as crate::object::This, |stream| {
-        let mut kept = record_jobs(m, stream, jobs.take().unwrap_or_default(), rehydrate);
+        let mut kept = record_batch(m, stream, jobs.take().unwrap_or_default(), rehydrate, &asks);
         kept.extend(answer(stream, &asks, &mut written));
         kept
     });
@@ -1105,6 +1154,8 @@ fn answer(stream: &mut Stream, asks: &[(u64, u64)], written: &mut Vec<u64>) -> V
 /// decoded), or a top level of `count` instances. `None` without the device or its ray tracing.
 pub(crate) fn prebuild_sizes(top: bool, flags: u32, count: u32, described: &[crate::rt::Described]) -> Option<[u64; 3]> {
     let m = super::metal()?;
+    // With the pool, a bottom level is built from its copy (`reserve_copy`): unindexed float3.
+    let packed = !top && positions_on();
     let words: Vec<RtGeometry> = described
         .iter()
         .map(|d| {
@@ -1115,8 +1166,9 @@ pub(crate) fn prebuild_sizes(top: bool, flags: u32, count: u32, described: &[cra
             } else {
                 d.indices / 3
             };
-            let (stride, format) = if d.vertex_format == 16 { (12, FLOAT3) } else { (d.stride, attribute(d.vertex_format).unwrap_or(FLOAT3)) };
+            let (stride, format) = if packed || d.vertex_format == 16 { (12, FLOAT3) } else { (d.stride, attribute(d.vertex_format).unwrap_or(FLOAT3)) };
             let kind = match d.index_format {
+                _ if packed => 0,
                 0 => 0,
                 42 => 2,
                 _ => 1,
@@ -1156,9 +1208,8 @@ fn refresh_interval() -> u32 {
     if test_switch(1) {
         return u32::from(test_switch(8));
     }
-    static EVERY: OnceLock<u32> = OnceLock::new();
-    *EVERY.get_or_init(|| std::env::var("WINMAC_METAL_RT_REBUILD_EVERY").ok()
-        .and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+    // `WINMAC_METAL_RT_REBUILD_EVERY`, or what the settings menu asked since.
+    crate::live::rt_rebuild()
 }
 
 /// Spread the first rebuild over the interval, then rebuild every N eligible
@@ -1199,10 +1250,16 @@ fn query_missing(descs: &mut [RtDesc], query: impl FnOnce(&mut [RtDesc]) -> bool
     true
 }
 
+/// [`record_batch`] with no compacted size asked in the same call.
+#[cfg(test)]
+pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydrate: bool) -> Vec<Kept> {
+    record_batch(m, stream, jobs, rehydrate, &[])
+}
+
 /// Records `jobs` into `stream` in their order, and maps what they build. Returns what the
 /// commands name. Inside `memory::collecting`, the title memory the builds read is pinned
-/// with the stream.
-pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydrate: bool) -> Vec<Kept> {
+/// with the stream. `asks` are the call's compacted-size asks (name, where the answer goes).
+fn record_batch(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydrate: bool, asks: &[(u64, u64)]) -> Vec<Kept> {
     let mut kept = Vec::new();
     // Title memory that is no longer mapped when the list is submitted resolves to this
     // buffer (`memory::resolve`); the library builds a geometry that names it with no
@@ -1297,6 +1354,12 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             None => placed.push(p),
         }
     }
+    // The copies' ranges, before sizing: a bottom level with one is sized and built from it.
+    let pool = pool();
+    let reserved: Vec<_> = placed
+        .iter_mut()
+        .map(|p| pool.filter(|_| !p.job.top && p.triangles > 0).and_then(|pool| reserve_copy(pool, p)))
+        .collect();
     // The device's sizes, one call for the call's structures. A bottom level with no triangle
     // is not built: the stand-in is named in its place.
     let mut descs: Vec<RtDesc> = placed
@@ -1312,8 +1375,9 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
                 ..Default::default()
             };
             // rt_top's only variable sizing inputs are maxInstanceCount and usage.
-            // The object and scratch sizes can be reused even as instances move.
-            if (p.job.top || (usage & 1 != 0 && p.job.flags & 0x20 != 0)) && size_reuse()
+            // The object and scratch sizes can be reused even as instances move, and a bottom
+            // level's update reuses them whenever its usage and geometry layout match, refit or not.
+            if (p.job.top || p.job.flags & 0x20 != 0) && size_reuse()
                 && let Some(s) = structure(p.job.dest)
                 && s.top == p.job.top && s.usage == usage && s.sizes[0] > 0
                 && match s.top {
@@ -1351,12 +1415,13 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
         kept.push(Kept::Buffer(d.buffer));
     }
     // The copies of the bottom levels' positions, after the decode passes whose output they read.
-    let pool = pool();
     let copies: Vec<Option<Arc<Range>>> = placed
-        .iter()
-        .map(|p| match pool {
-            Some(pool) if !p.job.top && p.triangles > 0 => write_copy(pool, stream, p, unmapped),
-            _ => None,
+        .iter_mut()
+        .zip(reserved)
+        .map(|(p, reserved)| {
+            let (range, source) = reserved?;
+            write_copy(pool?, stream, p, unmapped, &range, &source);
+            Some(Arc::new(range))
         })
         .collect();
     let mut sized = descs.into_iter();
@@ -1412,6 +1477,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             }
         }
         let standing_slot = standing.as_ref().and_then(|s| s.compacted.clone());
+        let update_full = !refit && job.flags & 0x20 != 0 && standing.is_some();
         let object = match standing {
             Some(s) => {
                 count(C_IN_PLACE, 1);
@@ -1423,6 +1489,10 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             None => match (desc.size > 0).then(|| Object::new(m, desc.size)).flatten() {
                 Some(o) => o,
                 None => {
+                    // Its copy's pass is on the list already: the range stays the list's until it has run.
+                    if let Some(r) = copy {
+                        kept.push(Kept::Positions(r));
+                    }
                     count(C_NO_MEMORY, 1);
                     ended(job.dest);
                     continue;
@@ -1474,7 +1544,18 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             }
             // Stage 3: a full build that allows compaction (D3D12's flag 2) has its compacted size written.
             // (`WINMAC_METAL_RT=only`: every full build, as the title may ask the size of any.)
-            let compacted = if !refit && ((job.flags & 2 != 0 && compact_on()) || crate::mac_switches::metal_rt_only()) { SizeSlot::take() } else { None };
+            // A full build in place of the title's update (a scheduled rebuild, or every update
+            // without refits) of a level that does not allow compaction writes it only when this
+            // call asks for it: it would otherwise be a GPU write each update that nothing reads.
+            // An old size is never carried across a full build: the new hierarchy can differ.
+            let requested = (refresh || update_full || (refit && standing_slot.is_none()))
+                && asks.iter().any(|&(name, _)| name == job.dest);
+            let write_size = if refit || ((refresh || update_full) && job.flags & 2 == 0) {
+                requested
+            } else {
+                (job.flags & 2 != 0 && compact_on()) || crate::mac_switches::metal_rt_only()
+            };
+            let compacted = if write_size { SizeSlot::take() } else { None };
             if let (Some(slot), Some(sizes)) = (&compacted, sizes()) {
                 stream.rt_size(object.handle, (sizes.buffer.handle(), slot.0));
             }
@@ -1558,7 +1639,10 @@ fn instances(m: &Metal, job: &Job, top: &Object, stand: &StandIn) -> Option<(Arc
                     None
                 }
                 at => match map.get(&at) {
-                    Some(b) if !b.top && !b.empty => {
+                    // An instance whose transform Metal cannot build or invert is masked out, as
+                    // one of a bottom level with no triangle (a zero mask does not exempt the
+                    // record's transform from the build's requirements: see below).
+                    Some(b) if !b.top && !b.empty && transform_ok(d) => {
                         stats.named += 1;
                         if let Some(r) = &b.positions {
                             copy = r.at as u32;
@@ -1592,7 +1676,14 @@ fn instances(m: &Metal, job: &Job, top: &Object, stand: &StandIn) -> Option<(Arc
                 None => (stand.object.id, 0),
             };
             let mut transform = [0u32; 12];
-            transform.copy_from_slice(&d[..12]);
+            if named.is_some() {
+                transform.copy_from_slice(&d[..12]);
+            } else {
+                // The masked stand-in at the origin, never the title's stale or singular words.
+                for k in [0, 5, 10] {
+                    transform[k] = 1.0f32.to_bits();
+                }
+            }
             let record = Record { transform, options: (d[13] >> 24) & 0xF, mask, table: 0, user: d[12] & 0x00FF_FFFF, bottom: id };
             data.write(records + i * size_of::<Record>(), &[record]);
             data.write(CONTRIBUTIONS_AT + 4 * i, &[d[13] & 0x00FF_FFFF]);
@@ -1611,6 +1702,18 @@ fn instances(m: &Metal, job: &Job, top: &Object, stand: &StandIn) -> Option<(Arc
     count(C_UNBUILT, unbuilt);
     count(C_NULL, null);
     Some((data, holds, view, ranges))
+}
+
+/// Whether an instance description's transform (its first twelve words, a row-major 3x4 affine
+/// matrix) can be given to Metal's top-level build: every word finite and the linear part
+/// invertible, checked in f64 so that small but invertible scales and mirrors pass. The title
+/// hides some instances with an all-zero scale and leaves stale or non-finite words in others.
+fn transform_ok(d: &[u32; 16]) -> bool {
+    if d[..12].iter().any(|&v| !f32::from_bits(v).is_finite()) {
+        return false;
+    }
+    let [a, b, c, e, f, g, i, j, k] = [0, 1, 2, 4, 5, 6, 8, 9, 10].map(|n| f64::from(f32::from_bits(d[n])));
+    a * (f * k - g * j) - b * (e * k - g * i) + c * (e * j - f * i) != 0.0
 }
 
 /// The top levels built since the counters' last line, by name: builds, the instances of the
@@ -2047,6 +2150,27 @@ mod tests {
     }
 
     #[test]
+    fn an_instance_transform_must_be_finite_and_invertible_and_may_be_small_or_mirrored() {
+        let mut d = [0u32; 16];
+        for i in [0, 5, 10] {
+            d[i] = (-1e-20f32).to_bits();
+        }
+        d[12] = u32::MAX;
+        assert!(transform_ok(&d), "a tiny mirrored scale");
+        d[7] = f32::INFINITY.to_bits();
+        assert!(!transform_ok(&d), "a translation that is not finite");
+        d[7] = f32::NAN.to_bits();
+        assert!(!transform_ok(&d));
+        d[7] = 0;
+        d[0] = 0;
+        assert!(!transform_ok(&d), "flattened onto a plane");
+        d[5] = 0;
+        d[10] = 0;
+        d[3] = 1570.0f32.to_bits();
+        assert!(!transform_ok(&d), "an all-zero scale (hidden)");
+    }
+
+    #[test]
     fn a_top_levels_records_start_on_64_bytes_after_its_contributions() {
         assert_eq!(records_at(0), 128);
         assert_eq!(records_at(1), 192);
@@ -2088,5 +2212,20 @@ mod tests {
         assert_eq!(usage(8, true), 2);
         assert_eq!(usage(1 | 2 | 4 | 16, true), 0);
         assert_eq!(usage(1 | 8, false), 2, "a refit is asked for only under its switch");
+    }
+
+    #[test]
+    fn fast_trace_prefers_intersection_for_top_and_static_levels_only() {
+        switches_for_test(16);
+        for top in [true, false] {
+            assert_eq!(usage(0, top), FAST_INTERSECTION);
+            assert_eq!(usage(8, top), FAST_INTERSECTION, "the title's fast-build hint is left out");
+        }
+        assert_eq!(usage(1 | 8, true), FAST_INTERSECTION, "a top level's update is a full build");
+        assert_eq!(usage(1, false), 2, "an updatable bottom level stays a fast build");
+        switches_for_test(16 | 1);
+        assert_eq!(usage(1, false), 1, "or a refittable one under the refit switch");
+        switches_for_test(0);
+        assert_eq!(usage(8, true), 2);
     }
 }

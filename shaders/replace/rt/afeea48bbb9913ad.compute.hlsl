@@ -27,6 +27,10 @@
 //   A pass of the console's walk is a node visit and a pass of the candidate loop is a candidate,
 //   and a ray has at most as many candidates as node visits: so the host's stop never ends a ray
 //   the console would not have ended, and it may let one go on that the console would have ended.
+// WinMac 2026-12-16: each of these stops is at 512 candidates in place of the title's 0xFFFF, as the loops
+// of 6d7fe774 and a1b20bc4 are bounded. A loop that reaches it leaves on its own capped path, as above. The
+// sampled screen-probe walks never reached 64 candidates, so this is a bound, not a budget: it ends only a
+// corrupt or runaway walk, before the GPU watchdog would.
 //   Site 1's walk has the same cap (v35 0x14DC) and X1 counts a count > 0xFFFE as a hit (0x15D4),
 //   but its query culls non-opaque triangles and has no candidate to count: its count is 0 at X1.
 // - title memory by address (t254, u253), which only those read, is not bound, and the walks'
@@ -677,7 +681,7 @@ void comp_main()
                                     // The walk's stop: it counts its passes (v35) and ends the lane with nothing committed when
                                     // !(0xFFFF > count) (0x24FC); this loop counts its candidates and stops at the same test.
                                     rq2_count += 1u;
-                                    if (!(65535u > rq2_count))
+                                    if (!(512u > rq2_count))
                                     {
                                         rq2.Abort();
                                         break;
@@ -913,7 +917,7 @@ void comp_main()
                                             // The walk's stop: it counts its passes (v35) and ends the lane with nothing committed when
                                             // !(0xFFFF > count) (0x35F4); this loop counts its candidates and stops at the same test.
                                             rq3_count += 1u;
-                                            if (!(65535u > rq3_count))
+                                            if (!(512u > rq3_count))
                                             {
                                                 rq3.Abort();
                                                 break;

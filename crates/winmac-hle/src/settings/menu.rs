@@ -282,7 +282,13 @@ fn close(s: &mut State) {
 // not start for this build. Only an installed observer can apply live edits.
 fn inactive(target: Target) -> bool {
     use winmac_gpu::dualsense::{Control, Observer};
-    target == Target::DualSense(Control::Resistance) && !Observer::Vehicle.ready()
+    match target {
+        Target::DualSense(Control::Resistance) => !Observer::Vehicle.ready(),
+        // Only where the launcher prepared both lighting paths (`WINMAC_LIVE_RT`).
+        Target::HardwareRt => winmac_gpu::live::hardware_rt().is_none(),
+        Target::RtRebuild => !winmac_gpu::live::rt_refits(),
+        _ => false,
+    }
 }
 
 fn act_on(s: &mut State, act: u32) {
@@ -562,6 +568,24 @@ mod page_tests {
                 assert_eq!(dualsense_heading(status, allowed), normal);
             }
         }
+    }
+
+    #[test]
+    fn lighting_rows_are_inactive_without_their_launcher_switches() {
+        // A run without WINMAC_LIVE_RT prepares one lighting path, and one without WINMAC_METAL_RT_REFIT refits nothing.
+        if std::env::var_os("WINMAC_LIVE_RT").is_none() && std::env::var_os("WINMAC_METAL_RT_REFIT").is_none() {
+            assert!(inactive(Target::HardwareRt));
+            assert!(inactive(Target::RtRebuild));
+        }
+        let rt = SETTINGS.iter().find(|o| o.key == "hardware_rt").unwrap();
+        assert_eq!((rt.page, rt.target), (Page::Picture, Target::HardwareRt));
+        assert_eq!(parse(rt, "on"), Some(Some(1)));
+        assert_eq!(parse(rt, "0"), Some(Some(0)));
+        assert_eq!(parse(rt, "default"), Some(None));
+        let every = SETTINGS.iter().find(|o| o.key == "rt_rebuild_every").unwrap();
+        assert_eq!(parse(every, "8"), Some(Some(2)));
+        assert_eq!(parse(every, "off"), Some(Some(0)));
+        assert_eq!(parse(every, "7"), None);
     }
 
     #[test]

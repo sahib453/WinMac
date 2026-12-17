@@ -949,7 +949,9 @@ pub(crate) fn ray_pass_left_out(this: This, b: bool) -> bool {
         return false;
     }
     let kind = kind & crate::ray_skip::parts_at(b);
-    if kind == 0 || builder::runs() {
+    // With the stand-ins switched on live (`WINMAC_LIVE_RT`), the structures go on being built, but
+    // the traces are left out as they are where no structure is built.
+    if kind == 0 || (builder::runs() && crate::live::hardware_rt() != Some(false)) {
         // mac: counted for `WINMAC_PROGRAM_NAMES=1` (nothing while it is off).
         crate::ray_skip::count(pipeline(this).ray_pass, false);
         return false;

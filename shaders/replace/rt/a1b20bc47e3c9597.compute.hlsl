@@ -629,7 +629,7 @@ void comp_main()
                     float rq_t = 0.0f;
                     uint rq_contribution = 0u;
                     uint rq_geometry = 0u;
-                    if ((rq_tmin < rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                    if ((0.0f <= rq_tmin) && (rq_tmin < rq_tmax) && isfinite(rq_tmin) && isfinite(rq_tmax) && all(isfinite(rq_origin)) && all(isfinite(rq_direction)) && any(rq_direction != 0.0f))
                     {
                         uint rq_count = 0u;
                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
@@ -637,10 +637,11 @@ void comp_main()
                         rq.TraceRayInline(sceneP, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq_ray);
                         while (rq.Proceed())
                         {
-                            // The walk's stop: it counts its passes (v26) and ends the lane with nothing committed when
-                            // !(0xFFFF > count) (0x1644); this loop counts its candidates and stops at the same test.
+                            // Bound non-opaque alpha-test candidates conservatively (512 << the
+                            // console's 0xFFFF node-visit budget) so pathological stacks cannot
+                            // trip the GPU hang watchdog; normal shadow rays see << 64 candidates.
                             rq_count += 1u;
-                            if (!(65535u > rq_count))
+                            if (rq_count >= 512u)
                             {
                                 rq.Abort();
                                 break;
@@ -651,6 +652,7 @@ void comp_main()
                                 rq_origin, rq_direction, _968, _973, _978))
                             {
                                 rq.CommitNonOpaqueTriangleHit();
+                                rq.Abort();
                                 break;
                             }
                         }
@@ -789,7 +791,7 @@ void comp_main()
                             float rq_t = 0.0f;
                             uint rq_contribution = 0u;
                             uint rq_geometry = 0u;
-                            if ((rq_tmin < rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                            if ((0.0f <= rq_tmin) && (rq_tmin < rq_tmax) && isfinite(rq_tmin) && isfinite(rq_tmax) && all(isfinite(rq_origin)) && all(isfinite(rq_direction)) && any(rq_direction != 0.0f))
                             {
                                 uint rq_count = 0u;
                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
@@ -797,10 +799,11 @@ void comp_main()
                                 rq.TraceRayInline(sceneQ, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq_ray);
                                 while (rq.Proceed())
                                 {
-                                    // The walk's stop: it counts its passes (v26) and ends the lane with nothing committed when
-                                    // !(0xFFFF > count) (0x26D4); this loop counts its candidates and stops at the same test.
+                                    // Bound non-opaque alpha-test candidates conservatively (512 << the
+                                    // console's 0xFFFF node-visit budget) so pathological stacks cannot
+                                    // trip the GPU hang watchdog; normal shadow rays see << 64 candidates.
                                     rq_count += 1u;
-                                    if (!(65535u > rq_count))
+                                    if (rq_count >= 512u)
                                     {
                                         rq.Abort();
                                         break;
@@ -811,6 +814,7 @@ void comp_main()
                                         rq_origin, rq_direction, _968, _973, _978))
                                     {
                                         rq.CommitNonOpaqueTriangleHit();
+                                        rq.Abort();
                                         break;
                                     }
                                 }
@@ -1214,7 +1218,7 @@ void comp_main()
                                     float rq_t = 0.0f;
                                     uint rq_contribution = 0u;
                                     uint rq_geometry = 0u;
-                                    if ((rq_tmin < rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                    if ((0.0f <= rq_tmin) && (rq_tmin < rq_tmax) && isfinite(rq_tmin) && isfinite(rq_tmax) && all(isfinite(rq_origin)) && all(isfinite(rq_direction)) && any(rq_direction != 0.0f))
                                     {
                                         uint rq_count = 0u;
                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
@@ -1222,10 +1226,11 @@ void comp_main()
                                         rq.TraceRayInline(sceneP, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq_ray);
                                         while (rq.Proceed())
                                         {
-                                            // The walk's stop: it counts its passes (v27) and ends the lane with nothing committed when
-                                            // !(0xFFFF > count) (0x3A54); this loop counts its candidates and stops at the same test.
+                                            // Bound non-opaque alpha-test candidates conservatively (512 << the
+                                            // console's 0xFFFF node-visit budget) so pathological stacks cannot
+                                            // trip the GPU hang watchdog; normal shadow rays see << 64 candidates.
                                             rq_count += 1u;
-                                            if (!(65535u > rq_count))
+                                            if (rq_count >= 512u)
                                             {
                                                 rq.Abort();
                                                 break;
@@ -1236,6 +1241,7 @@ void comp_main()
                                                 rq_origin, rq_direction, _968, _973, _978))
                                             {
                                                 rq.CommitNonOpaqueTriangleHit();
+                                                rq.Abort();
                                                 break;
                                             }
                                         }
@@ -1371,7 +1377,7 @@ void comp_main()
                                             float rq_t = 0.0f;
                                             uint rq_contribution = 0u;
                                             uint rq_geometry = 0u;
-                                            if ((rq_tmin < rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                            if ((0.0f <= rq_tmin) && (rq_tmin < rq_tmax) && isfinite(rq_tmin) && isfinite(rq_tmax) && all(isfinite(rq_origin)) && all(isfinite(rq_direction)) && any(rq_direction != 0.0f))
                                             {
                                                 uint rq_count = 0u;
                                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
@@ -1379,10 +1385,11 @@ void comp_main()
                                                 rq.TraceRayInline(sceneQ, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq_ray);
                                                 while (rq.Proceed())
                                                 {
-                                                    // The walk's stop: it counts its passes (v27) and ends the lane with nothing committed when
-                                                    // !(0xFFFF > count) (0x4AE4); this loop counts its candidates and stops at the same test.
+                                                    // Bound non-opaque alpha-test candidates conservatively (512 << the
+                                                    // console's 0xFFFF node-visit budget) so pathological stacks cannot
+                                                    // trip the GPU hang watchdog; normal shadow rays see << 64 candidates.
                                                     rq_count += 1u;
-                                                    if (!(65535u > rq_count))
+                                                    if (rq_count >= 512u)
                                                     {
                                                         rq.Abort();
                                                         break;
@@ -1393,6 +1400,7 @@ void comp_main()
                                                         rq_origin, rq_direction, _968, _973, _978))
                                                     {
                                                         rq.CommitNonOpaqueTriangleHit();
+                                                        rq.Abort();
                                                         break;
                                                     }
                                                 }
