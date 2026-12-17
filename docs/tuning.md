@@ -156,6 +156,8 @@ Hardware rays also set `WINMAC_METAL_RT_FAST_TRACE=1`: top levels and bottom lev
 
 `WINMAC_METAL_CLEAR_UAV_BATCH=1` (off by default) runs a UAV clear that directly follows clears of other resources of the same kind with no memory barrier between them (up to eight in a run); the first clear of a run still waits for the work before it. It is not measured on its own yet.
 
+`WINMAC_METAL_MERGE_PASSES=1` (off by default) continues a render pass into the next one when it follows directly with the same attachments, loads rather than clears them and holds only state, draw and barrier commands, so the two share one render encoder instead of storing and loading the targets in between. It is not measured on its own yet.
+
 To profile the ray passes, set `WINMAC_METAL_GPU_TIMES=2 WINMAC_METAL_GPU_TIMES_ROWS=600 WINMAC_PROGRAM_NAMES=1` for both logged launches. Use a warm cache and the same view. Pick a program that runs once per rendered frame from the output of `tools/macos/score-compute.py --details` and pass its exact name as the marker.
 
 ```bash

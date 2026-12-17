@@ -5904,6 +5904,19 @@ static inline int rt_independent(struct rt_write_run *run, u64 pass, u64 buffer,
     return 0;
 }
 
+// WINMAC_METAL_MERGE_PASSES=1 (off unless set): a render pass directly followed by one on the same attachments
+// (pass_can_merge) with only draws, state and barriers between is not ended; the next pass's draws join its encoder.
+// An indirect draw after such a barrier stops the merge: the merged pass's indirect arguments are clamped up front.
+static int merge_passes(void)
+{
+    static int enabled;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *v = getenv("WINMAC_METAL_MERGE_PASSES");
+        enabled = v && v[0] && strcmp(v, "0") != 0;
+    });
+    return enabled;
+}
 // WINMAC_METAL_CLEAR_UAV_BATCH=1 (off unless set): a UAV clear that directly follows clears of other resources of the
 // same kind (buffers or textures), up to eight, runs with no memory barrier between them, as D3D12 orders consecutive
 // clears with no barrier between them no more than it does dispatches. The first clear of a run still waits for what
@@ -6314,6 +6327,38 @@ static inline void bind_compute_args(id<MTLComputeCommandEncoder> encoder, const
     }
 }
 
+// Whether K_PASS `b` can continue pass `a` (K_PASS operands): same targets, levels, slices, store kind (0 store,
+// 1 don't care), size, samples and layers, and no clear on load (1) in `b`.
+static inline int pass_can_merge(const u64 *a, const u64 *b)
+{
+    for (int q = 0; q < 8; q++) {
+        if (a[5 * q] != b[5 * q] || a[5 * q + 1] != b[5 * q + 1]) return 0;
+        if (b[5 * q]) {
+            if ((b[5 * q + 2] & 0xff) % 3 == 1) return 0;
+            if (((a[5 * q + 2] >> 8) & 0xff) % 2 != ((b[5 * q + 2] >> 8) & 0xff) % 2) return 0;
+        }
+    }
+    if (a[40] != b[40] || a[41] != b[41] || a[44] != b[44] || a[45] != b[45]) return 0;
+    if (b[40] && ((b[42] & 0xff) % 3 == 1 || ((a[42] >> 8) & 0xff) % 2 != ((b[42] >> 8) & 0xff) % 2)) return 0;
+    if (b[44] && ((b[46] & 0xff) % 3 == 1 || ((a[46] >> 8) & 0xff) % 2 != ((b[46] >> 8) & 0xff) % 2)) return 0;
+    return a[48] == b[48] && a[49] == b[49] && a[50] == b[50] && a[51] == b[51];
+}
+
+// Whether a command can run inside a merged render pass: state, draws, barriers, indirect draws (not dispatches).
+static inline int in_pass_cmd(u64 kind, const u64 *w, u64 i, u64 l)
+{
+    switch (kind) {
+    case K_RENDER_PIPELINE: case K_RASTER: case K_VIEWPORTS: case K_SCISSORS: case K_BLEND_COLOR:
+    case K_STENCIL_REF: case K_ARGS: case K_DRAW: case K_DRAW_INDEXED: case K_DRAW_MESH:
+    case K_DRAW_GEOMETRY: case K_VERTEX_BUFFERS: case K_BARRIER:
+        return 1;
+    case K_INDIRECT:
+        return l == 17 && w[i + 1] != 2;
+    default:
+        return 0;
+    }
+}
+
 static NTSTATUS submit(void *p)
 {
     struct submit_args *a = p;
@@ -6438,6 +6483,8 @@ static NTSTATUS submit(void *p)
         // WINMAC_METAL_CLEAR_UAV_BATCH: the resources of the run of UAV clears in the open compute encoder, and its kind.
         u64 clear_uav_handles[8];
         int clear_uav_n = 0, clear_uav_tex = -1;
+        // WINMAC_METAL_MERGE_PASSES: where the open render pass's merged run ends (0: no merge).
+        u64 merged_pass_end = 0;
         static id<MTLDepthStencilState> default_depth = nil;
         if (!default_depth) {
             MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
@@ -6451,7 +6498,7 @@ static NTSTATUS submit(void *p)
     cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; } while (0)
 #define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; rt_run.buffer = 0; enc_is_decode = 0; compute_dirty = 0; compute_conc = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; clear_uav_n = 0; RESET_COMPUTE_CACHE(); }
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; }
-#define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
+#define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; merged_pass_end = 0; RESET_RENDER_CACHE(); }
 #define COMPUTE if (compute && compute_conc != want_conc) { END_COMPUTE } \
         if (!compute) { END_BLIT END_RENDER compute_conc = want_conc; if (profile_cpu) atomic_fetch_add(&enc_compute, 1); \
             if (gt_sb && gt_n < GT_MAX) { \
@@ -7521,12 +7568,55 @@ static NTSTATUS submit(void *p)
                   } }
                 END_BLIT
                 END_RENDER
-                // The pass's indirect draws, clamped in one batched compute dispatch before it starts.
+                // Where the pass ends, and with WINMAC_METAL_MERGE_PASSES, the passes merged into it.
+                u64 merge_end = at + len;
+                int run_saw_barrier = 0;
+                for (u64 si = at + len; si < a->words;) {
+                    u64 sh = w[si], sl = (sh >> 16) & 0xffff, sk = sh & 0xffff;
+                    if (sl == 0 || sk == K_PASS) { merge_end = si; break; }
+                    if (sk == K_END_PASS) { merge_end = si; break; }
+                    if (sk == K_BARRIER) run_saw_barrier = 1;
+                    si += sl;
+                    merge_end = si;
+                }
+                if (merge_passes() && merge_end < a->words && (w[merge_end] & 0xffff) == K_END_PASS) {
+                    int fg_active = fg_project_enabled && mfx_fg_enabled && !fg_project_failed
+                        && atomic_load_explicit(&fg_snap_valid, memory_order_acquire);
+                    for (;;) {
+                        u64 el = (w[merge_end] >> 16) & 0xffff;
+                        u64 np = merge_end + el;
+                        if (el == 0 || np >= a->words) break;
+                        u64 nh = w[np], nl = (nh >> 16) & 0xffff, nk = nh & 0xffff;
+                        if (nk != K_PASS || nl != 53 || np + nl > a->words) break;
+                        const u64 *no = w + np + 1;
+                        if (!pass_can_merge(o, no)) break;
+                        if (fg_active) {
+                            u64 pipe = fg_composite_pipeline(no, w, np + nl, a->words);
+                            if (pipe && objc_getAssociatedObject(OBJ(pipe), &fg_composite_tag)) break;
+                        }
+                        int ok_merge = 1, next_bar = 0;
+                        u64 next_end = np + nl;
+                        for (u64 si = np + nl; si < a->words;) {
+                            u64 sh = w[si], sl = (sh >> 16) & 0xffff, sk = sh & 0xffff;
+                            if (sl == 0 || sk == K_PASS) { ok_merge = 0; break; }
+                            if (sk == K_END_PASS) { next_end = si; break; }
+                            if (!in_pass_cmd(sk, w, si, sl)) { ok_merge = 0; break; }
+                            if (sk == K_INDIRECT && run_saw_barrier) { ok_merge = 0; break; }
+                            if (sk == K_BARRIER) next_bar = 1;
+                            si += sl;
+                            next_end = si;
+                        }
+                        if (!ok_merge || next_end >= a->words || (w[next_end] & 0xffff) != K_END_PASS) break;
+                        merge_end = next_end;
+                        run_saw_barrier |= next_bar;
+                    }
+                }
+                // The pass's indirect draws (across any merged passes), clamped in one batched compute dispatch before it starts.
                 if (has_indirect_draws && clamped_at && scratch) {
                     u64 n_jobs = 0;
-                    for (u64 i = at + len; i < a->words;) {
+                    for (u64 i = at + len; i < merge_end;) {
                         u64 h = w[i], l = (h >> 16) & 0xffff;
-                        if (l == 0 || (h & 0xffff) == K_END_PASS || (h & 0xffff) == K_PASS) break;
+                        if (l == 0) break;
                         if ((h & 0xffff) == K_INDIRECT && l == 17 && w[i + 1] != 2 && w[i + 5] && w[i + 2]) n_jobs++;
                         i += l;
                     }
@@ -7724,9 +7814,22 @@ static NTSTATUS submit(void *p)
                 [render waitForFence:fence beforeStages:ALL_RENDER];
                 pass_w = o[48];
                 pass_h = o[49];
+                merged_pass_end = merge_end;
                 break;
             }
             case K_END_PASS:
+                if (render && at < merged_pass_end && at + len < a->words
+                    && (w[at + len] & 0xffff) == K_PASS && ((w[at + len] >> 16) & 0xffff) == 53) {
+                    if (profile_cpu) {
+                        atomic_fetch_add(&bp_passes, 1);
+                        atomic_fetch_add(&bp_pairs, 1);
+                        atomic_fetch_add(&bp_same, 1);
+                        atomic_fetch_add(&bp_merge, 1);
+                        cur_begin = w + at + len + 1;
+                    }
+                    len += 53;
+                    break;
+                }
                 if (cur_begin) { prev_begin = cur_begin; adj = 1; }
                 END_RENDER
                 break;
