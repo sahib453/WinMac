@@ -19,6 +19,12 @@ sed -n '/^# Leave the running app intact/,$p' setup.sh >"$work/setup/launcher-st
 echo "Setup builds the launcher once and skips it from System"
 script="$PWD/WinMac.app/Contents/Resources/update.sh"
 version=$(plutil -extract CFBundleShortVersionString raw WinMac.app/Contents/Info.plist)
+check_resources() {
+    for code in en zh-Hans; do
+        file="Contents/Resources/$code.lproj/Localizable.strings"
+        cmp "WinMac.app/$file" "$1/WinMac.app/$file"
+    done
+}
 stage="$work/WinMac"
 live="$work/old installation"
 mkdir -p "$stage/tools/macos" "$live/WinMac.app" "$live/target" "$live/tools"
@@ -50,10 +56,12 @@ chflags uchg "$live/setup.sh"
 trap 'chflags nouchg "$live/setup.sh"; rm -rf "$work"' EXIT
 if bash "$script" "$live" "$work/update.zip" "v$version"; then exit 1; fi
 chflags nouchg "$live/setup.sh"
+test ! -e "$live/WinMac.app/Contents"
 test -f "$live/WinMac.app/old"
 test ! -e "$live/.winmac-update"
 bash "$script" "$live" "$work/update.zip" "v$version"
 codesign --verify --strict "$live/WinMac.app"
+check_resources "$live"
 test -x "$live/tools/macos/repro-native.sh"
 test -f "$live"/.winmac-backup-*/files/tools/local
 test -f "$live/winmac.toml"
@@ -97,6 +105,7 @@ git -C "$work/checkout" restore setup.sh
 bash "$script" "$work/checkout" "$work/update.zip" "v$version"
 test -f "$work/checkout/new"
 codesign --verify --strict "$work/checkout/WinMac.app"
+check_resources "$work/checkout"
 
 # A checkout that holds the release already (here one commit past it) with an older launcher: nothing of the release
 # is installed and the launcher is built from the checkout's own sources.

@@ -62,50 +62,50 @@ struct SetupGuide: View {
         let recent = ProcessInfo.processInfo.isOperatingSystemAtLeast(.init(majorVersion: 26, minorVersion: 0, patchVersion: 0))
         Panel {
             HStack {
-                Text("FSR 4 upscaler").font(.title3.bold())
-                Text("Optional").font(.callout).foregroundStyle(.secondary)
+                Text(L("FSR 4 upscaler")).font(.title3.bold())
+                Text(L("Optional")).font(.callout).foregroundStyle(.secondary)
                 Spacer()
-                if installed { Button("Reinstall") { confirmFSR = true }.disabled(s.running) }
-                else if fsrSkipped { Button("Install") { confirmFSR = true }.disabled(s.running || !recent || prerequisites?.metal != true) }
+                if installed { Button(L("Reinstall")) { confirmFSR = true }.disabled(s.running) }
+                else if fsrSkipped { Button(L("Install")) { confirmFSR = true }.disabled(s.running || !recent || prerequisites?.metal != true) }
             }
             if installed {
-                row("Installed. Graphics → Upscaler uses FSR 4 Lite unless you choose another."
-                    + (Settings.fsrNative ? "" : " It costs more GPU time on M1 to M4 than on M5; MetalFX temporal is on the same menu."), true)
+                row(L("Installed. Graphics → Upscaler uses FSR 4 Lite unless you choose another.")
+                    + (Settings.fsrNative ? "" : L(" It costs more GPU time on M1 to M4 than on M5; MetalFX temporal is on the same menu.")), true)
                 if !s.fsrReducedGrid {
-                    Text("This is the port’s v3.2 release and it keeps working as it is. Reinstall downloads v4.7 (31 MB), which adds the two reduced-grid choices on Graphics → Upscaler.")
+                    Text(L("This is the port’s v3.2 release and it keeps working as it is. Reinstall downloads v4.7 (31 MB), which adds the two reduced-grid choices on Graphics → Upscaler."))
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             } else if !recent {
-                Text("FSR 4 needs macOS 26 or newer. MetalFX temporal upscales on this Mac.").foregroundStyle(.secondary)
+                Text(L("FSR 4 needs macOS 26 or newer. MetalFX temporal upscales on this Mac.")).foregroundStyle(.secondary)
             } else if s.settingUp {
-                Button("View progress") { showSession() }.buttonStyle(.link)
+                Button(L("View progress")) { showSession() }.buttonStyle(.link)
             } else {
                 if fsrSkipped {
-                    Text("Skipped. MetalFX temporal upscales until you install it.").foregroundStyle(.secondary)
+                    Text(L("Skipped. MetalFX temporal upscales until you install it.")).foregroundStyle(.secondary)
                 } else {
-                    Text("AMD’s FSR 4 keeps thin details such as overhead wires steady while the camera moves. Installing takes about a minute and downloads 31 MB from a community Metal port’s release; about 120 MB is kept in your Library folder. Without it, MetalFX temporal upscales as before."
-                         + (Settings.fsrNative ? "" : " On M1 to M4 it costs more GPU time than on M5; once installed it is the default, and MetalFX temporal stays a choice on Graphics → Upscaler."))
+                    Text(L("AMD’s FSR 4 keeps thin details such as overhead wires steady while the camera moves. Installing takes about a minute and downloads 31 MB from a community Metal port’s release; about 120 MB is kept in your Library folder. Without it, MetalFX temporal upscales as before.")
+                         + (Settings.fsrNative ? "" : L(" On M1 to M4 it costs more GPU time than on M5; once installed it is the default, and MetalFX temporal stays a choice on Graphics → Upscaler.")))
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if let info = prerequisites, !info.metal {
-                    row("Xcode Metal toolchain", false)
+                    row(L("Xcode Metal toolchain"), false)
                     command("xcodebuild -downloadComponent MetalToolchain")
                 }
                 if !fsrSkipped {
                     HStack {
-                        Button("Install FSR 4") { confirmFSR = true }
+                        Button(L("Install FSR 4")) { confirmFSR = true }
                             .buttonStyle(.borderedProminent)
                             .disabled(s.running || prerequisites?.metal != true)
-                        Button("Skip for now") { fsrSkipped = true }
+                        Button(L("Skip for now")) { fsrSkipped = true }
                     }
                 }
             }
         }
-        .alert(installed ? "Reinstall FSR 4?" : "Install FSR 4?", isPresented: $confirmFSR) {
-            Button("Cancel", role: .cancel) {}
-            Button("Download and install") { fsrSkipped = false; s.installFSR(); showSession() }
+        .alert(installed ? L("Reinstall FSR 4?") : L("Install FSR 4?"), isPresented: $confirmFSR) {
+            Button(L("Cancel"), role: .cancel) {}
+            Button(L("Download and install")) { fsrSkipped = false; s.installFSR(); showSession() }
         } message: {
-            Text("This runs tools/macos/fsr4/install.sh from \(root.path). It downloads the FSR 4 Metal port’s v4.7 release from GitHub, which includes AMD’s model data, into \(Settings.fsrDownload.path), compiles it for this Mac and builds a second Metal bridge. Quit the game first. Keep WinMac open.")
+            Text(LF("This runs tools/macos/fsr4/install.sh from %@. It downloads the FSR 4 Metal port’s v4.7 release from GitHub, which includes AMD’s model data, into %@, compiles it for this Mac and builds a second Metal bridge. Quit the game first. Keep WinMac open.", root.path, Settings.fsrDownload.path))
         }
     }
 
@@ -117,54 +117,54 @@ struct SetupGuide: View {
         let needsToolkit = !fm.fileExists(atPath: root.appendingPathComponent("target/wine-cx/lib/external/D3DMetal.framework").path)
         Panel {
             HStack {
-                Text(missing ? "Set up WinMac" : "Installed components").font(.title3.bold())
+                Text(missing ? L("Set up WinMac") : L("Installed components")).font(.title3.bold())
                 Spacer()
-                Button("Check again") { revision += 1 }
+                Button(L("Check again")) { revision += 1 }
             }
             if root.path.contains("/AppTranslocation/") {
-                Text("macOS is running a temporary copy of WinMac because the downloaded folder is still quarantined, so WinMac can’t see setup.sh. Quit WinMac, run this in Terminal (adjust the path if you extracted the folder elsewhere), then open WinMac.app again:")
+                Text(L("macOS is running a temporary copy of WinMac because the downloaded folder is still quarantined, so WinMac can’t see setup.sh. Quit WinMac, run this in Terminal (adjust the path if you extracted the folder elsewhere), then open WinMac.app again:"))
                 command("xattr -dr com.apple.quarantine \(originalFolder ?? "~/Downloads/WinMac")")
             } else if !source {
-                Text("WinMac can’t find its source files. Extract the entire WinMac folder to a writable location. Keep WinMac.app beside setup.sh. If you only have the app, download the complete project.")
-                Link("Get WinMac on GitHub ↗", destination: URL(string: "https://github.com/sahib453/WinMac")!)
+                Text(L("WinMac can’t find its source files. Extract the entire WinMac folder to a writable location. Keep WinMac.app beside setup.sh. If you only have the app, download the complete project."))
+                Link(L("Get WinMac on GitHub ↗"), destination: URL(string: "https://github.com/sahib453/WinMac")!)
             } else {
                 ForEach(files, id: \.0) { name, ok in
-                    row(name, ok)
+                    row(L(name), ok)
                 }
                 HStack {
-                    Button("Show WinMac folder") { NSWorkspace.shared.open(root) }
-                    Button("Read setup guide") { NSWorkspace.shared.open(root.appendingPathComponent("README.md")) }
-                    if !missing { Button(expand ? "Hide setup" : "Review setup") { expand.toggle() } }
+                    Button(L("Show WinMac folder")) { NSWorkspace.shared.open(root) }
+                    Button(L("Read setup guide")) { NSWorkspace.shared.open(root.appendingPathComponent("README.md")) }
+                    if !missing { Button(expand ? L("Hide setup") : L("Review setup")) { expand.toggle() } }
                 }
                 if s.settingUp {
-                    Button("View setup progress") { showSession() }.buttonStyle(.link)
+                    Button(L("View setup progress")) { showSession() }.buttonStyle(.link)
                 } else if missing || expand {
                     Divider()
-                    Text("First setup takes about an hour and needs internet, 15 GB of free space and a Mac with at least 16 GB of memory.")
+                    Text(L("First setup takes about an hour and needs internet, 15 GB of free space and a Mac with at least 16 GB of memory."))
                     if let info = prerequisites {
                         row("Rosetta 2", info.rosetta)
                         if !info.rosetta { command("softwareupdate --install-rosetta") }
-                        row("Xcode Command Line Tools", info.tools)
+                        row(L("Xcode Command Line Tools"), info.tools)
                         if !info.tools { command("xcode-select --install") }
                         row("Homebrew", info.brew)
-                        if !info.brew { Link("Install Homebrew, then check again ↗", destination: URL(string: "https://brew.sh/")!) }
+                        if !info.brew { Link(L("Install Homebrew, then check again ↗"), destination: URL(string: "https://brew.sh/")!) }
                         let space = (info.freeGB ?? 15) >= 15 || fm.isExecutableFile(atPath: root.appendingPathComponent("target/wine-cx/bin/wine").path)
-                        if let gb = info.freeGB { row("\(gb) GB available on this disk", space) }
+                        if let gb = info.freeGB { row(LF("%@ GB available on this disk", String(gb)), space) }
                         if needsToolkit {
                             Divider()
                             Text("Apple Game Porting Toolkit").font(.headline)
-                            Text("Sign in on Apple’s website and download the latest Game Porting Toolkit .dmg. Leave it unopened and select it here. WinMac needs its shader tools for native Metal.")
-                            Link("Download from Apple ↗", destination: URL(string: "https://developer.apple.com/games/game-porting-toolkit/")!)
+                            Text(L("Sign in on Apple’s website and download the latest Game Porting Toolkit .dmg. Leave it unopened and select it here. WinMac needs its shader tools for native Metal."))
+                            Link(L("Download from Apple ↗"), destination: URL(string: "https://developer.apple.com/games/game-porting-toolkit/")!)
                             HStack {
-                                Button("Choose .dmg…") { s.choose("dmg") }
-                                Text(s.dmg?.lastPathComponent ?? "No disk image selected").lineLimit(1).truncationMode(.middle)
+                                Button(L("Choose .dmg…")) { s.choose("dmg") }
+                                Text(s.dmg?.lastPathComponent ?? L("No disk image selected")).lineLimit(1).truncationMode(.middle)
                             }
                         }
-                        Button("Run setup") { confirm = true }
+                        Button(L("Run setup")) { confirm = true }
                             .buttonStyle(.borderedProminent)
                             .disabled(s.running || !info.tools || !info.rosetta || !info.brew || !space || (needsToolkit && s.dmg == nil))
                     } else {
-                        ProgressView("Checking this Mac…")
+                        ProgressView(L("Checking this Mac…"))
                     }
                 }
             }
@@ -174,11 +174,11 @@ struct SetupGuide: View {
             let result = await Task.detached { Prerequisites.inspect() }.value
             if !Task.isCancelled { prerequisites = result }
         }
-        .alert("Run setup on this Mac?", isPresented: $confirm) {
-            Button("Cancel", role: .cancel) {}
-            Button("Install and build") { s.setup(); showSession() }
+        .alert(L("Run setup on this Mac?"), isPresented: $confirm) {
+            Button(L("Cancel"), role: .cancel) {}
+            Button(L("Install and build")) { s.setup(); showSession() }
         } message: {
-            Text("This runs setup.sh from \(root.path). Only continue if you trust this folder. Setup installs missing Homebrew packages and Rust tools, downloads and builds Wine, and installs the required toolkit components. Allow about an hour and 15 GB for the first build. Keep WinMac open.")
+            Text(LF("This runs setup.sh from %@. Only continue if you trust this folder. Setup installs missing Homebrew packages and Rust tools, downloads and builds Wine, and installs the required toolkit components. Allow about an hour and 15 GB for the first build. Keep WinMac open.", root.path))
         }
     }
 
@@ -189,9 +189,9 @@ struct SetupGuide: View {
 
     func command(_ text: String) -> some View {
         HStack {
-            Text("Run in Terminal").foregroundStyle(.secondary)
+            Text(L("Run in Terminal")).foregroundStyle(.secondary)
             Text(text).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
-            Button("Copy") {
+            Button(L("Copy")) {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(text, forType: .string)
             }

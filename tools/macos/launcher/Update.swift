@@ -23,7 +23,7 @@ struct Release: Decodable {
 
     func install(in directory: URL, script: URL) async throws {
         guard let digest, digest.hasPrefix("sha256:") else {
-            throw UpdateError("GitHub has no SHA-256 checksum for this release.")
+            throw UpdateError(L("GitHub has no SHA-256 checksum for this release."))
         }
         let url = URL(string: "https://github.com/sahib453/WinMac/releases/download/\(tag_name)/\(archive)")!
         let (file, response) = try await URLSession.shared.download(from: url)
@@ -31,7 +31,7 @@ struct Release: Decodable {
         try Self.validate(response)
         let bytes = try Data(contentsOf: file, options: .mappedIfSafe)
         let hash = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
-        guard digest == "sha256:" + hash else { throw UpdateError("The downloaded checksum did not match.") }
+        guard digest == "sha256:" + hash else { throw UpdateError(L("The downloaded checksum did not match.")) }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/bash")
         process.arguments = [script.path, directory.path, file.path, tag_name]
@@ -43,13 +43,26 @@ struct Release: Decodable {
         let output = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         guard process.terminationStatus == 0 else {
-            throw UpdateError(String(decoding: output.suffix(500), as: UTF8.self))
+            throw UpdateError(installDiagnostic(String(decoding: output.suffix(500), as: UTF8.self)))
         }
+    }
+
+    // Translate the installer's messages for the alert only. Keep shell output and unknown diagnostics intact.
+    func installDiagnostic(_ output: String) -> String {
+        output.components(separatedBy: "\n").map { line in
+            if line == "This checkout already has \(tag_name), but its launcher could not be built. Run Build Launcher.command." {
+                return LF("This checkout already has %@, but its launcher could not be built. Run Build Launcher.command.", tag_name)
+            }
+            if line == "This checkout has commits that \(tag_name) does not. Update it manually (git pull)." {
+                return LF("This checkout has commits that %@ does not. Update it manually (git pull).", tag_name)
+            }
+            return line.isEmpty ? line : L(line)
+        }.joined(separator: "\n")
     }
 
     static func validate(_ response: URLResponse) throws {
         guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-              response.url?.scheme == "https" else { throw UpdateError("Couldn’t reach the GitHub release. Try again later.") }
+              response.url?.scheme == "https" else { throw UpdateError(L("Couldn’t reach the GitHub release. Try again later.")) }
     }
 }
 
@@ -79,10 +92,10 @@ final class Updater: ObservableObject {
                 try Release.validate(response)
                 let release = try JSONDecoder().decode(Release.self, from: data)
                 guard let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String else {
-                    throw UpdateError("Can’t read the installed version.")
+                    throw UpdateError(L("Can’t read the installed version."))
                 }
                 available = release.newer(than: version) ? release : nil
-                if manual && available == nil { notice = "WinMac v\(version) is up to date." }
+                if manual && available == nil { notice = LF("WinMac v%@ is up to date.", version) }
             } catch {
                 if manual { notice = error.localizedDescription }
             }
@@ -103,10 +116,10 @@ final class Updater: ObservableObject {
                     _ = try await NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration)
                     NSApp.terminate(nil)
                 } catch {
-                    notice = "Update installed. Quit and reopen WinMac.app to finish."
+                    notice = L("Update installed. Quit and reopen WinMac.app to finish.")
                 }
             } catch {
-                notice = "Update failed. \(error.localizedDescription)"
+                notice = LF("Update failed. %@", error.localizedDescription)
             }
             installing = false
         }

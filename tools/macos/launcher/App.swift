@@ -17,7 +17,7 @@ struct WinMacApp: App {
         .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(after: .appInfo) {
-                Button(updater.checking ? "Checking for Updates…" : "Check for Updates…") {
+                Button(updater.checking ? L("Checking for Updates…") : L("Check for Updates…")) {
                     updater.check(manual: true)
                     NSApp.windows.first { $0.title == "WinMac" }?.makeKeyAndOrderFront(nil)
                 }.disabled(updater.checking || updater.installing)
@@ -46,6 +46,7 @@ enum Page: String, CaseIterable {
 struct Launcher: View {
     @ObservedObject var s: Session
     @ObservedObject var updater: Updater
+    @AppStorage(LauncherLanguage.preference) private var language = LauncherLanguage.system
     @State private var page = Page.play
     @State private var warn = false
     @State private var reset = false
@@ -58,20 +59,20 @@ struct Launcher: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Image(systemName: "mountain.2.fill").foregroundStyle(mint)
                     Text("WinMac").bold()
-                }.font(.title).padding(.leading, 12).padding(.bottom, 26)
+                }.font(.title).padding(.leading, 12).padding(.bottom, 16)
                 ForEach(Page.allCases, id: \.self) { item in
                     if item == .support { Spacer() }
-                    if item == .system { Divider().padding(.vertical, 12) }
+                    if item == .system { Divider().padding(.vertical, 7) }
                     Button { page = item } label: {
                         HStack(spacing: 10) {
                             Image(systemName: item.icon).frame(width: 22)
-                            Text(item.rawValue)
+                            Text(L(item.rawValue))
                             Spacer()
-                        }.padding(.horizontal, 12).padding(.vertical, 9).contentShape(Rectangle())
+                        }.padding(.horizontal, 12).padding(.vertical, 7).contentShape(Rectangle())
                             .background(item == page ? mint.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 10))
                     }.buttonStyle(.plain).foregroundStyle(item == page ? mint : .white.opacity(0.78))
                 }
@@ -79,7 +80,7 @@ struct Launcher: View {
                 Link(destination: URL(string: "https://fluxer.gg/z1ZmC3sG")!) {
                     HStack(spacing: 10) {
                         Image(systemName: "person.2").frame(width: 22)
-                        Text("Community")
+                        Text(L("Community"))
                         Spacer()
                         Image(systemName: "arrow.up.right").font(.caption)
                     }.padding(12).contentShape(Rectangle())
@@ -87,21 +88,21 @@ struct Launcher: View {
                 Divider().padding(.vertical, 8)
                 HStack(spacing: 10) {
                     Image(systemName: "heart.fill").foregroundStyle(.red).frame(width: 22)
-                    Text("Support").bold()
+                    Text(L("Support")).bold()
                 }.padding(.horizontal, 12).padding(.bottom, 4)
                 VStack(spacing: 6) {
                     Link(destination: URL(string: "https://ko-fi.com/sahib453")!) {
                         Label("Ko-fi", systemImage: "cup.and.saucer.fill").font(.headline).foregroundStyle(.white)
                             .frame(maxWidth: .infinity).frame(height: 44)
                             .background(.red, in: RoundedRectangle(cornerRadius: 10))
-                    }.buttonStyle(.plain).help("Support WinMac on Ko-fi")
+                    }.buttonStyle(.plain).help(L("Support WinMac on Ko-fi"))
                     Link(destination: URL(string: "https://github.com/sponsors/sahib453")!) {
                         Label("GitHub Sponsors", systemImage: "heart").font(.callout)
                             .frame(maxWidth: .infinity).frame(height: 32)
                             .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
-                    }.buttonStyle(.plain).foregroundStyle(.white.opacity(0.85)).help("Sponsor the project on GitHub")
+                    }.buttonStyle(.plain).foregroundStyle(.white.opacity(0.85)).help(L("Sponsor the project on GitHub"))
                 }.padding(.leading, 12)
-                Divider().padding(.vertical, 12)
+                Divider().padding(.vertical, 7)
                 HStack {
                     Label(s.status, systemImage: "circle.fill").foregroundStyle(s.running ? mint : .secondary)
                     Spacer()
@@ -112,30 +113,30 @@ struct Launcher: View {
             }.padding(.horizontal, 14).padding(.top, 42).padding(.bottom, 24).frame(width: 195).background(slate.opacity(0.6))
             VStack(spacing: 0) {
                 HStack {
-                    Text(page.rawValue).font(.system(size: 28, weight: .bold))
-                    if s.profile.isolated { Label("Separate profile", systemImage: "person.crop.circle").foregroundStyle(mint) }
+                    Text(L(page.rawValue)).font(.system(size: 28, weight: .bold))
+                    if s.profile.isolated { Label(L("Separate profile"), systemImage: "person.crop.circle").foregroundStyle(mint) }
                     Spacer()
                     if page == .play {
                         Text("\(ProcessInfo.processInfo.physicalMemory >> 30) GB   /   macOS \(ProcessInfo.processInfo.operatingSystemVersion.majorVersion)")
                             .foregroundStyle(.secondary)
                     } else if page != .support && page != .session {
-                        Button("Reset launch options") { reset = true }.buttonStyle(.link)
+                        Button(L("Reset launch options")) { reset = true }.buttonStyle(.link)
                     }
                 }.padding(.top, 36).padding(.horizontal, 32).padding(.bottom, 18)
                 if let release = updater.available {
                     HStack {
                         if updater.installing {
                             ProgressView().controlSize(.small)
-                            Text("Installing \(release.tag_name)… Keep WinMac open.")
+                            Text(LF("Installing %@… Keep WinMac open.", release.tag_name))
                         } else {
-                            Text("WinMac \(release.tag_name) is available.").bold()
+                            Text(LF("WinMac %@ is available.", release.tag_name)).bold()
                             Spacer()
-                            Link("Release notes", destination: URL(string: "https://github.com/sahib453/WinMac/releases/latest")!)
-                            Button("Later") { updater.available = nil }
-                            Button("Update & Restart") { updater.install() }
+                            Link(L("Release notes"), destination: URL(string: "https://github.com/sahib453/WinMac/releases/latest")!)
+                            Button(L("Later")) { updater.available = nil }
+                            Button(L("Update & Restart")) { updater.install() }
                                 .buttonStyle(.borderedProminent)
                                 .disabled(s.profile.isolated || s.running || updater.checking)
-                                .help("Finish setup or stop the game before updating.")
+                                .help(L("Finish setup or stop the game before updating."))
                         }
                     }.padding(12).background(mint.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
                         .padding(.horizontal, 32).padding(.bottom, 12)
@@ -146,17 +147,17 @@ struct Launcher: View {
                         case .play: play
                         case .graphics:
                             options(display)
-                            Button("Prepare recent pipelines") {
+                            Button(L("Prepare recent pipelines")) {
                                 s.start(prepareRecent: true)
                                 if s.running { page = .session }
                             }.disabled(s.running || s.needsSetup || s.settings.exe.isEmpty)
-                            Text("Uses previous play history to rebuild matching Metal pipelines. This can take several minutes and leaves your Play settings unchanged.")
+                            Text(L("Uses previous play history to rebuild matching Metal pipelines. This can take several minutes and leaves your Play settings unchanged."))
                                 .foregroundStyle(.secondary)
-                            heading("World detail")
+                            heading(L("World detail"))
                             options(world)
-                            heading("Screen effects")
+                            heading(L("Screen effects"))
                             options(screenEffects)
-                            Text("Off leaves an effect out of the shaders that make it. A change takes effect on the next start, which translates those few shaders again.")
+                            Text(L("Off leaves an effect out of the shaders that make it. A change takes effect on the next start, which translates those few shaders again."))
                                 .foregroundStyle(.secondary)
                         case .controls:
                             Controls(settings: s.settings)
@@ -176,21 +177,21 @@ struct Launcher: View {
             firstVisit = false
         }
         .disabled(updater.installing)
-        .alert("WinMac Updates", isPresented: Binding(get: { updater.notice != nil }, set: { if !$0 { updater.notice = nil } })) {
-            Button("OK", role: .cancel) {}
+        .alert(L("WinMac Updates"), isPresented: Binding(get: { updater.notice != nil }, set: { if !$0 { updater.notice = nil } })) {
+            Button(L("OK"), role: .cancel) {}
         } message: { Text(updater.notice ?? "") }
-        .alert("Shader warm-up", isPresented: $warn) {
-            Button("Cancel", role: .cancel) {}
-            Button("Start game") { s.start() }
+        .alert(L("Shader warm-up"), isPresented: $warn) {
+            Button(L("Cancel"), role: .cancel) {}
+            Button(L("Start game")) { s.start() }
         } message: { Text(shaderAdvice) }
         .alert("WinMac", isPresented: Binding(get: { s.error != nil }, set: { if !$0 { s.error = nil } })) {
-            Button("View session") { page = .session }
-            Button("OK", role: .cancel) {}
+            Button(L("View session")) { page = .session }
+            Button(L("OK"), role: .cancel) {}
         } message: { Text(s.error ?? "") }
-        .alert("Reset all launch options?", isPresented: $reset) {
-            Button("Cancel", role: .cancel) {}
-            Button("Reset", role: .destructive) { s.settings = s.profile.reset(s.settings) }
-        } message: { Text("Restore launch defaults on the next start. Paths and saved F10 choices stay unchanged.") }
+        .alert(L("Reset all launch options?"), isPresented: $reset) {
+            Button(L("Cancel"), role: .cancel) {}
+            Button(L("Reset"), role: .destructive) { s.settings = s.profile.reset(s.settings) }
+        } message: { Text(L("Restore launch defaults on the next start. Paths and saved F10 choices stay unchanged.")) }
     }
 
     func heading(_ text: String) -> some View {
@@ -228,7 +229,8 @@ struct Launcher: View {
                                           || (!fsr && value.hasPrefix("fsr4-"))
                                           || (!grid && Settings.needsReducedGrid(value)))
                         }
-                    }.labelsHidden().frame(width: 175).disabled(!active.contains(opt.id))
+                    }.labelsHidden().frame(width: opt.id == upscaler.id ? 310 : 195, alignment: .trailing)
+                        .disabled(!active.contains(opt.id))
                 }.help(opt.id)
                 if opt.id == "WINMAC_KEYMAP" {
                     Divider()
@@ -241,8 +243,8 @@ struct Launcher: View {
     var play: some View {
         Group {
             VStack(alignment: .leading, spacing: 12) {
-                Text("LOCAL GAME").tracking(1.8).font(.caption.bold()).foregroundStyle(mint)
-                Text(s.settings.exe.isEmpty ? "Choose your game" : URL(fileURLWithPath: s.settings.exe).deletingPathExtension().lastPathComponent)
+                Text(L("LOCAL GAME")).tracking(1.8).font(.caption.bold()).foregroundStyle(mint)
+                Text(s.settings.exe.isEmpty ? L("Choose your game") : URL(fileURLWithPath: s.settings.exe).deletingPathExtension().lastPathComponent)
                     .font(.system(size: 27, weight: .bold)).lineLimit(1).truncationMode(.middle)
                 HStack(spacing: 16) {
                     Button {
@@ -252,31 +254,31 @@ struct Launcher: View {
                         else if let issue = s.settings.problem(root: root) { s.error = issue }
                         else { warn = true }
                     } label: {
-                        Label(s.running ? "View session" : s.needsSetup ? "Set up WinMac" : s.settings.exe.isEmpty ? "Choose .exe" : "Play game",
+                        Label(s.running ? L("View session") : s.needsSetup ? L("Set up WinMac") : s.settings.exe.isEmpty ? L("Choose .exe") : L("Play game"),
                               systemImage: s.running ? "waveform" : s.settings.exe.isEmpty ? "folder.fill" : "play.fill")
                     }.buttonStyle(Primary())
-                    if !s.settings.exe.isEmpty { Button("Change game") { s.choose("exe") }.buttonStyle(.plain) }
+                    if !s.settings.exe.isEmpty { Button(L("Change game")) { s.choose("exe") }.buttonStyle(.plain) }
                 }.padding(.top, 6)
             }.padding(26).frame(maxWidth: .infinity, alignment: .leading).background(Skyline()).clipShape(RoundedRectangle(cornerRadius: 18))
             if s.settings.values["WINMAC_SETTINGS_MENU"] != "0" {
-                Label("Press F10 (or fn + F10) in game to change quick settings.", systemImage: "keyboard")
+                Label(L("Press F10 (or fn + F10) in game to change quick settings."), systemImage: "keyboard")
                     .foregroundStyle(mint)
             }
-            heading("Launch options")
+            heading(L("Launch options"))
             options(quick)
             switch s.settings.values["RAYS"] {
             case "compute": options(compute)
             case "1":
-                Label("Replacement shaders on · 64 tracing shaders and 8 helpers", systemImage: "checkmark.circle.fill")
+                Label(L("Replacement shaders on · 64 tracing shaders and 8 helpers"), systemImage: "checkmark.circle.fill")
                     .foregroundStyle(mint)
                 if s.settings.ignoredOverrides.contains(where: { s.settings.extra[$0] != nil }) {
-                    Text("Hardware rays ignores conflicting Advanced overrides for tracing and replacement shaders.").foregroundStyle(.secondary)
+                    Text(L("Hardware rays ignores conflicting Advanced overrides for tracing and replacement shaders.")).foregroundStyle(.secondary)
                 }
             case "hybrid": options(hybrid)
             default: EmptyView()
             }
-            Toggle("Keep session log in bench-logs", isOn: $s.settings.keepLog).toggleStyle(.switch)
-            Text("Changes save automatically for your next start. Default uses WinMac’s scripts and saved game settings.").foregroundStyle(.secondary)
+            Toggle(L("Keep session log in bench-logs"), isOn: $s.settings.keepLog).toggleStyle(.switch)
+            Text(L("Changes save automatically for your next start. Default uses WinMac’s scripts and saved game settings.")).foregroundStyle(.secondary)
         }
     }
 
@@ -284,23 +286,33 @@ struct Launcher: View {
         HStack {
             VStack(alignment: .leading, spacing: 4) {
                 Text(label).bold()
-                Text(value.isEmpty ? "None selected" : value).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(value)
+                Text(value.isEmpty ? L("None selected") : value).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(value)
             }
             Spacer()
-            if kind == "toml" && !value.isEmpty { Button("Clear") { s.settings.profile = "" } }
-            Button("Choose…") { s.choose(kind) }
+            if kind == "toml" && !value.isEmpty { Button(L("Clear")) { s.settings.profile = "" } }
+            Button(L("Choose…")) { s.choose(kind) }
         }
     }
 
     var system: some View {
         Group {
-            SetupGuide(s: s) { page = .session }
-            heading("Game files")
             Panel {
-                path("Game executable", s.settings.exe, "exe")
-                path("Game folder", s.settings.folder, "folder")
-                path("Optional title profile", s.settings.profile, "toml")
-                Text("Choosing an executable sets the game folder to its parent. For nested executables, choose the game’s root folder separately.").foregroundStyle(.secondary)
+                Picker(L("Language"), selection: $language) {
+                    ForEach(LauncherLanguage.allCases, id: \.self) { choice in
+                        Text(choice.name).tag(choice)
+                    }
+                }
+                if language != LauncherLanguage.current {
+                    Text(L("Quit and reopen WinMac to apply the new language.")).foregroundStyle(mint)
+                }
+            }
+            SetupGuide(s: s) { page = .session }
+            heading(L("Game files"))
+            Panel {
+                path(L("Game executable"), s.settings.exe, "exe")
+                path(L("Game folder"), s.settings.folder, "folder")
+                path(L("Optional title profile"), s.settings.profile, "toml")
+                Text(L("Choosing an executable sets the game folder to its parent. For nested executables, choose the game’s root folder separately.")).foregroundStyle(.secondary)
             }
         }
     }
@@ -316,20 +328,20 @@ struct Launcher: View {
                     Text(s.status).font(.title3.bold())
                     Spacer()
                     if let log = s.log {
-                        Button("Show log in Finder") { NSWorkspace.shared.activateFileViewerSelecting([log]) }
+                        Button(L("Show log in Finder")) { NSWorkspace.shared.activateFileViewerSelecting([log]) }
                     }
                 }
-                Text(s.settingUp ? "Keep WinMac open during setup. When setup completes, return to Play and choose your game." : "Quit from the game menu or close its window. The latest output appears below.").foregroundStyle(.secondary)
-                Text(s.output.isEmpty ? "Waiting for output…" : String(s.output.suffix(1600)))
+                Text(s.settingUp ? L("Keep WinMac open during setup. When setup completes, return to Play and choose your game.") : L("Quit from the game menu or close its window. The latest output appears below.")).foregroundStyle(.secondary)
+                Text(s.output.isEmpty ? L("Waiting for output…") : String(s.output.suffix(1600)))
                     .font(.system(.caption, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
             }
             if s.profile.isolated {
-                Panel { Text("Separate launch profile. Use Play here to keep the wrapper’s Wine environment and permissions.") }
+                Panel { Text(L("Separate launch profile. Use Play here to keep the wrapper’s Wine environment and permissions.")) }
             } else {
-                heading("Next launch from the WinMac folder")
+                heading(L("Next launch from the WinMac folder"))
                 Panel {
                     Text(s.settings.command).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
-                    Button(copied ? "Copied" : "Copy command") {
+                    Button(copied ? L("Copied") : L("Copy command")) {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(s.settings.command, forType: .string)
                         copied = true
@@ -346,20 +358,20 @@ struct Launcher: View {
         let filtered = known.filter { search.isEmpty || $0.localizedCaseInsensitiveContains(search) }.sorted()
         let custom = search.uppercased()
         return Group {
-            Text("Extra switches from the launch scripts and guides. Enable a switch to send its value, including an empty value.").foregroundStyle(.secondary)
+            Text(L("Extra switches from the launch scripts and guides. Enable a switch to send its value, including an empty value.")).foregroundStyle(.secondary)
             HStack {
-                TextField("Search switches", text: $search).textFieldStyle(.roundedBorder)
-                Button("Tuning guide") { openFile("docs/tuning.md") }
+                TextField(L("Search switches"), text: $search).textFieldStyle(.roundedBorder)
+                Button(L("Tuning guide")) { openFile("docs/tuning.md") }
             }
             if filtered.isEmpty {
                 if Settings.validCustomKey(custom) && !managed.contains(custom) {
-                    Button("Add " + custom) { s.settings.extra[custom] = "" }
+                    Button(LF("Add %@", custom)) { s.settings.extra[custom] = "" }
                 } else {
-                    Text("No extra switches found. Use the regular controls for built-in options or type a full WINMAC_ name to add a custom switch.").foregroundStyle(.secondary)
+                    Text(L("No extra switches found. Use the regular controls for built-in options or type a full WINMAC_ name to add a custom switch.")).foregroundStyle(.secondary)
                 }
             }
             if s.settings.hardwareRays {
-                Text("Hardware rays controls the replacement pack and tracing settings. Conflicting switches are dimmed.").foregroundStyle(mint)
+                Text(L("Hardware rays controls the replacement pack and tracing settings. Conflicting switches are dimmed.")).foregroundStyle(mint)
             }
             LazyVStack(spacing: 12) {
                 ForEach(filtered, id: \.self) { key in
@@ -367,7 +379,7 @@ struct Launcher: View {
                         Toggle(key, isOn: Binding(get: { s.settings.extra[key] != nil }, set: { s.settings.extra[key] = $0 ? "" : nil }))
                             .font(.system(.callout, design: .monospaced))
                         Spacer()
-                        TextField("Value", text: Binding(get: { s.settings.extra[key] ?? "" }, set: { s.settings.extra[key] = $0 }))
+                        TextField(L("Value"), text: Binding(get: { s.settings.extra[key] ?? "" }, set: { s.settings.extra[key] = $0 }))
                             .textFieldStyle(.roundedBorder).frame(width: 155).disabled(s.settings.extra[key] == nil)
                     }.disabled(s.settings.ignoredOverrides.contains(key))
                 }
@@ -377,22 +389,22 @@ struct Launcher: View {
 
     var support: some View {
         Group {
-            heading("First start")
+            heading(L("First start"))
             Panel { Text(shaderAdvice).lineSpacing(3).fixedSize(horizontal: false, vertical: true) }
-            heading("Troubleshooting")
+            heading(L("Troubleshooting"))
             Panel {
-                Text("Check System for missing components. For a persistent black window, try disabling Retina resolution under Graphics. Keep a session log on Play to investigate crashes.")
+                Text(L("Check System for missing components. For a persistent black window, try disabling Retina resolution under Graphics. Keep a session log on Play to investigate crashes."))
                 HStack {
-                    Button("Mac guide") { openFile("docs/macos.md") }
-                    Button("Tuning guide") { openFile("docs/tuning.md") }
-                    Button("View session") { page = .session }
+                    Button(L("Mac guide")) { openFile("docs/macos.md") }
+                    Button(L("Tuning guide")) { openFile("docs/tuning.md") }
+                    Button(L("View session")) { page = .session }
                 }
             }
-            heading("Community")
+            heading(L("Community"))
             Panel {
-                Text("Ask questions, share results and follow development with other players on the WinMac community server on Fluxer.")
+                Text(L("Ask questions, share results and follow development with other players on the WinMac community server on Fluxer."))
                     .fixedSize(horizontal: false, vertical: true)
-                Link("Join the community on Fluxer ↗", destination: URL(string: "https://fluxer.gg/z1ZmC3sG")!)
+                Link(L("Join the community on Fluxer ↗"), destination: URL(string: "https://fluxer.gg/z1ZmC3sG")!)
             }
         }
     }

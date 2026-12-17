@@ -1,4 +1,4 @@
-// swiftc tools/macos/{launcher/Launch,tests/Launcher}.swift -o target/test-launcher && target/test-launcher
+// swiftc tools/macos/{launcher/Localization,launcher/Launch,tests/Launcher}.swift -o target/test-launcher && target/test-launcher
 import Foundation
 
 #if !BENCH

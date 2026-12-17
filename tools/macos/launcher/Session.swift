@@ -4,11 +4,11 @@ import UniformTypeIdentifiers
 let root = Bundle.main.bundleURL.deletingLastPathComponent()
 let fm = FileManager.default
 let logs = root.appendingPathComponent("bench-logs")
-let shaderAdvice = """
+let shaderAdvice = L("""
 WinMac translates shaders from the game’s shader pack before play. The first scan can take several minutes. Later starts skip it when the pack and translation settings match.
 
 The in-game Pipelines counter tracks separate work. Metal builds pipelines as scenes load. The first few runs can be slow, and new effects can add more work later.
-"""
+""")
 
 @MainActor
 final class Session: ObservableObject {
@@ -20,7 +20,20 @@ final class Session: ObservableObject {
     @Published var running = false
     @Published var settingUp = false
     @Published var dmg: URL?
-    @Published var status = "Idle"
+    enum State {
+        case idle, settingUp, running, setupComplete, ended, failed(Int32)
+    }
+    @Published private var state = State.idle
+    var status: String {
+        switch state {
+        case .idle: L("Idle")
+        case .settingUp: L("Setting up")
+        case .running: L("Running")
+        case .setupComplete: L("Setup complete")
+        case .ended: L("Session ended")
+        case .failed(let code): LF("Exit code %@", String(code))
+        }
+    }
     @Published var output = ""
     @Published var error: String?
     @Published var log: URL?
@@ -86,7 +99,7 @@ final class Session: ObservableObject {
     func start(prepareRecent: Bool = false) {
         guard !running else { return }
         if let issue = settings.problem(root: root) { error = issue; return }
-        if checks.contains(where: { !$0.1 }) { error = "Missing components. See System for setup instructions."; return }
+        if checks.contains(where: { !$0.1 }) { error = L("Missing components. See System for setup instructions."); return }
         run(settings.process(root: root, prepareRecent: prepareRecent), setup: false)
     }
 
@@ -126,8 +139,8 @@ final class Session: ObservableObject {
                     self.running = false
                     self.task = nil
                     self.settingUp = false
-                    self.status = proc.terminationStatus == 0 ? (setup ? "Setup complete" : "Session ended") : "Exit code \(proc.terminationStatus)"
-                    if proc.terminationStatus != 0 { self.error = "WinMac stopped. See Session for details.\n\n" + String(self.output.suffix(450)) }
+                    self.state = proc.terminationStatus == 0 ? (setup ? .setupComplete : .ended) : .failed(proc.terminationStatus)
+                    if proc.terminationStatus != 0 { self.error = L("WinMac stopped. See Session for details.\n\n") + String(self.output.suffix(450)) }
                 }
             }
             try p.run()
@@ -135,7 +148,7 @@ final class Session: ObservableObject {
             output = ""
             running = true
             settingUp = setup
-            status = setup ? "Setting up" : "Running"
+            state = setup ? .settingUp : .running
             timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.refresh() }
             }
