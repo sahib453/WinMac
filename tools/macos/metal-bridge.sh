@@ -5904,6 +5904,20 @@ static inline int rt_independent(struct rt_write_run *run, u64 pass, u64 buffer,
     return 0;
 }
 
+// WINMAC_METAL_RT_BUILDS_ACROSS_BARRIERS=1 (off unless set): structure builds, copies and size writes that follow one
+// another with only global barriers (K_BARRIER with no operand) between them stay in one acceleration structure
+// encoder, as consecutive builds already do; without it each such barrier ends the encoder and the next build opens
+// another behind a fence. The title puts a barrier between many of its builds.
+static int rt_builds_across_barriers(void)
+{
+    static int enabled;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *v = getenv("WINMAC_METAL_RT_BUILDS_ACROSS_BARRIERS");
+        enabled = v && v[0] && strcmp(v, "0") != 0;
+    });
+    return enabled;
+}
 static int rt_overlap_on(void)
 {
     static int enabled;
@@ -6476,7 +6490,11 @@ static NTSTATUS submit(void *p)
             if (rt_scratch && rt_scratch_used + rt_need > rt_scratch.length) { END_ACCEL rt_scratch_used = 0; } \
             rt_at = rt_scratch_used; rt_scratch_used += rt_need;
         // The builds that follow a build go into its encoder.
-#define END_ACCEL_RUN { u64 nk = at + len < a->words ? (w[at + len] & 0xffff) : 0; \
+        // (Under WINMAC_METAL_RT_BUILDS_ACROSS_BARRIERS, also across global barriers.)
+#define END_ACCEL_RUN { u64 np = at + len; \
+            if (rt_builds_across_barriers()) \
+                while (np < a->words && (w[np] & 0xffff) == K_BARRIER && ((w[np] >> 16) & 0xffff) == 1) np++; \
+            u64 nk = np < a->words ? (w[np] & 0xffff) : 0; \
             if (nk != K_BUILD_BOTTOM && nk != K_BUILD_TOP && nk != K_RT_COPY && nk != K_RT_SIZE) { END_ACCEL } }
         // A MetalFX scaler is encoded into a retained command buffer of its own. What was
         // encoded so far is committed ahead of it (its residency committed as at the submit's end), and the rest of

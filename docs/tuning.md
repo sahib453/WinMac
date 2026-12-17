@@ -152,6 +152,8 @@ Hardware rays leave `WINMAC_METAL_RT_REFIT` off. A bottom level the title builds
 
 Hardware rays also set `WINMAC_METAL_RT_FAST_TRACE=1`: top levels and bottom levels that do not allow updates are built for traversal speed (`PreferFastIntersection` on macOS 26 or newer) instead of with the fast build the title asks for, since the frame's rays trace them many times and each is built once at most. `WINMAC_METAL_RT_FAST_TRACE=0` keeps the title's build hints.
 
+`WINMAC_METAL_RT_BUILDS_ACROSS_BARRIERS=1` (off by default) keeps structure builds that are separated only by global barriers in one acceleration-structure encoder, as consecutive builds already are, instead of ending the encoder at each barrier. It is not measured on its own yet.
+
 To profile the ray passes, set `WINMAC_METAL_GPU_TIMES=2 WINMAC_METAL_GPU_TIMES_ROWS=600 WINMAC_PROGRAM_NAMES=1` for both logged launches. Use a warm cache and the same view. Pick a program that runs once per rendered frame from the output of `tools/macos/score-compute.py --details` and pass its exact name as the marker.
 
 ```bash
