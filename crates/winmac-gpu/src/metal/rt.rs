@@ -1623,7 +1623,10 @@ fn instances(m: &Metal, job: &Job, top: &Object, stand: &StandIn) -> Option<(Arc
                     None
                 }
                 at => match map.get(&at) {
-                    Some(b) if !b.top && !b.empty => {
+                    // An instance whose transform Metal cannot build or invert is masked out, as
+                    // one of a bottom level with no triangle (a zero mask does not exempt the
+                    // record's transform from the build's requirements: see below).
+                    Some(b) if !b.top && !b.empty && transform_ok(d) => {
                         stats.named += 1;
                         if let Some(r) = &b.positions {
                             copy = r.at as u32;
@@ -1657,7 +1660,14 @@ fn instances(m: &Metal, job: &Job, top: &Object, stand: &StandIn) -> Option<(Arc
                 None => (stand.object.id, 0),
             };
             let mut transform = [0u32; 12];
-            transform.copy_from_slice(&d[..12]);
+            if named.is_some() {
+                transform.copy_from_slice(&d[..12]);
+            } else {
+                // The masked stand-in at the origin, never the title's stale or singular words.
+                for k in [0, 5, 10] {
+                    transform[k] = 1.0f32.to_bits();
+                }
+            }
             let record = Record { transform, options: (d[13] >> 24) & 0xF, mask, table: 0, user: d[12] & 0x00FF_FFFF, bottom: id };
             data.write(records + i * size_of::<Record>(), &[record]);
             data.write(CONTRIBUTIONS_AT + 4 * i, &[d[13] & 0x00FF_FFFF]);
@@ -1676,6 +1686,18 @@ fn instances(m: &Metal, job: &Job, top: &Object, stand: &StandIn) -> Option<(Arc
     count(C_UNBUILT, unbuilt);
     count(C_NULL, null);
     Some((data, holds, view, ranges))
+}
+
+/// Whether an instance description's transform (its first twelve words, a row-major 3x4 affine
+/// matrix) can be given to Metal's top-level build: every word finite and the linear part
+/// invertible, checked in f64 so that small but invertible scales and mirrors pass. The title
+/// hides some instances with an all-zero scale and leaves stale or non-finite words in others.
+fn transform_ok(d: &[u32; 16]) -> bool {
+    if d[..12].iter().any(|&v| !f32::from_bits(v).is_finite()) {
+        return false;
+    }
+    let [a, b, c, e, f, g, i, j, k] = [0, 1, 2, 4, 5, 6, 8, 9, 10].map(|n| f64::from(f32::from_bits(d[n])));
+    a * (f * k - g * j) - b * (e * k - g * i) + c * (e * j - f * i) != 0.0
 }
 
 /// The top levels built since the counters' last line, by name: builds, the instances of the
@@ -2109,6 +2131,27 @@ mod tests {
             phases.insert(due[0]);
         }
         assert!(phases.len() > 1);
+    }
+
+    #[test]
+    fn an_instance_transform_must_be_finite_and_invertible_and_may_be_small_or_mirrored() {
+        let mut d = [0u32; 16];
+        for i in [0, 5, 10] {
+            d[i] = (-1e-20f32).to_bits();
+        }
+        d[12] = u32::MAX;
+        assert!(transform_ok(&d), "a tiny mirrored scale");
+        d[7] = f32::INFINITY.to_bits();
+        assert!(!transform_ok(&d), "a translation that is not finite");
+        d[7] = f32::NAN.to_bits();
+        assert!(!transform_ok(&d));
+        d[7] = 0;
+        d[0] = 0;
+        assert!(!transform_ok(&d), "flattened onto a plane");
+        d[5] = 0;
+        d[10] = 0;
+        d[3] = 1570.0f32.to_bits();
+        assert!(!transform_ok(&d), "an all-zero scale (hidden)");
     }
 
     #[test]
