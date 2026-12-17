@@ -1183,6 +1183,40 @@ static void install_left_title(NSWindow *window)
     [container resizeForWindow:nil];
 }
 
+// macOS port: `WINMAC_METAL_QUIT_KEY=1` makes Command-Q end the game at once (`_exit`; the launcher's wrappers see
+// the process end and tidy up), where Wine's own Quit asks the title, which may not answer. Unsaved progress is lost,
+// as with a force quit. `WINMAC_METAL_FULLSCREEN=1` takes the window to full screen once it is up.
+static void install_window_keys_main(NSWindow *window)
+{
+    static int installed;
+    if (installed || !window) return;
+    installed = 1;
+    const char *quit = getenv("WINMAC_METAL_QUIT_KEY");
+    if (quit && strcmp(quit, "1") == 0) {
+        [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
+            NSEventModifierFlags mods = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+            if ((mods & NSEventModifierFlagCommand) && !(mods & (NSEventModifierFlagControl | NSEventModifierFlagOption))
+                && [event.charactersIgnoringModifiers caseInsensitiveCompare:@"q"] == NSOrderedSame) {
+                fprintf(stderr, "winmac_metal: Command-Q: the game ends now\n");
+                fflush(stderr);
+                _exit(0);
+            }
+            return event;
+        }];
+    }
+    const char *full = getenv("WINMAC_METAL_FULLSCREEN");
+    if (full && strcmp(full, "1") == 0) {
+        __weak NSWindow *weak = window;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            NSWindow *w = weak;
+            if (!w) return;
+            w.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
+            if (!(w.styleMask & NSWindowStyleMaskFullScreen)) [w toggleFullScreen:nil];
+            fprintf(stderr, "winmac_metal: full screen at start\n");
+        });
+    }
+}
+
 // 2: a Metal layer on window `hwnd`'s client area, through winemac.
 struct layer_args { u64 hwnd, ok, width, height; char err[128]; };
 static NTSTATUS make_layer(void *p)
@@ -1228,7 +1262,10 @@ static NTSTATUS make_layer(void *p)
                 const char *ds = getenv("WINMAC_METAL_DISPLAY_SYNC");
                 if (ds && strcmp(ds, "0") == 0) layer.displaySyncEnabled = NO;
                 NSView *metal = (__bridge NSView *)metal_view;
-                if ([metal isKindOfClass:[NSView class]]) install_left_title(metal.window);
+                if ([metal isKindOfClass:[NSView class]]) {
+                    install_left_title(metal.window);
+                    install_window_keys_main(metal.window);
+                }
                 install_mouse_monitor_main();
             });
         }

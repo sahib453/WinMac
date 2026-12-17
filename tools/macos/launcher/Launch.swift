@@ -52,6 +52,8 @@ let display = [
     Option("METALFX_FG_CLEAN", "Motion clean-up"),
     Option("METAL_ASPECT_16_9", "Aspect ratio", "0:Stretch to fill", "Fit keeps the picture in proportion with black bars where needed. Stretch fills the window or fullscreen display."),
     Option("METAL_PRESENT_FILTER", "Scaling filter", "nearest:Nearest|linear:Linear|metalfx:MetalFX"),
+    Option("METAL_FULLSCREEN", "Full screen at start", "1:On|0:Off", "Opens the game in macOS full screen."),
+    Option("METAL_QUIT_KEY", "Command-Q quits at once", "1:On|0:Off", "Ends the game immediately, like Force Quit. Unsaved progress is lost."),
     Option("METAL_RETINA", "Retina resolution", "1:On|0:Off", "Try Off if the window stays black."),
     Option("PREWARM", "Shader cache", "1:Rescan before launch|only:Prepare only|0:Off",
            "Prepare shaders before play when needed. Metal builds pipelines during gameplay."),
