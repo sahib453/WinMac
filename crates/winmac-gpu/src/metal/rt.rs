@@ -378,7 +378,7 @@ pub(crate) struct Built {
     /// new object.
     shared: bool,
     /// `MTLAccelerationStructureUsage` it was sized with.
-    usage: u64,
+    pub(crate) usage: u64,
     /// A top level: its header, count, contributions and instance records.
     data: Option<Arc<Buffer>>,
     /// A top level: the bottom levels its instances name, alive while it is.
@@ -625,10 +625,17 @@ fn attribute(format: u32) -> Option<u64> {
 const FLOAT3: u64 = 30;
 
 /// `MTLAccelerationStructureUsagePreferFastBuild` (2), for D3D12's `PREFER_FAST_BUILD` (8), and
-/// under `WINMAC_METAL_RT_REFIT` `MTLAccelerationStructureUsageRefit` (1) for a bottom level's
-/// `ALLOW_UPDATE` (1).
+/// for a bottom level's `ALLOW_UPDATE` (1): its updates are built in full where it stands. Under
+/// `WINMAC_METAL_RT_REFIT` such a level is `MTLAccelerationStructureUsageRefit` (1) instead, and
+/// its updates are refits. A Metal refit keeps the hierarchy of the first build: geometry that
+/// moves or reorders inside the same outer bounds (the title's skinned and animated levels)
+/// leaves boxes that overlap more with every refit, and rays walk far more of them. On an M5 Pro a
+/// refitted 77k-triangle level of moved triangles took 135 ms to trace where a full build took
+/// 0.135 ms, and the game's long GPU frames and GPU hangs came with refits.
 fn usage(flags: u32, top: bool) -> u64 {
-    (if flags & 8 != 0 { 2 } else { 0 }) | u64::from(!top && flags & 1 != 0 && refit_on())
+    let dynamic = !top && flags & 1 != 0;
+    let refit = dynamic && refit_on();
+    (if flags & 8 != 0 || (dynamic && !refit) { 2 } else { 0 }) | u64::from(refit)
 }
 
 thread_local! {
@@ -1027,7 +1034,7 @@ pub(crate) fn record(list: usize, jobs: Vec<Job>, rehydrate: bool, asks: Vec<(u6
     let mut jobs = Some(jobs);
     let mut written = Vec::new();
     let done = crate::list::metal::structures(list as crate::object::This, |stream| {
-        let mut kept = record_jobs(m, stream, jobs.take().unwrap_or_default(), rehydrate);
+        let mut kept = record_batch(m, stream, jobs.take().unwrap_or_default(), rehydrate, &asks);
         kept.extend(answer(stream, &asks, &mut written));
         kept
     });
@@ -1199,10 +1206,16 @@ fn query_missing(descs: &mut [RtDesc], query: impl FnOnce(&mut [RtDesc]) -> bool
     true
 }
 
+/// [`record_batch`] with no compacted size asked in the same call.
+#[cfg(test)]
+pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydrate: bool) -> Vec<Kept> {
+    record_batch(m, stream, jobs, rehydrate, &[])
+}
+
 /// Records `jobs` into `stream` in their order, and maps what they build. Returns what the
 /// commands name. Inside `memory::collecting`, the title memory the builds read is pinned
-/// with the stream.
-pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydrate: bool) -> Vec<Kept> {
+/// with the stream. `asks` are the call's compacted-size asks (name, where the answer goes).
+fn record_batch(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydrate: bool, asks: &[(u64, u64)]) -> Vec<Kept> {
     let mut kept = Vec::new();
     // Title memory that is no longer mapped when the list is submitted resolves to this
     // buffer (`memory::resolve`); the library builds a geometry that names it with no
@@ -1312,8 +1325,9 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
                 ..Default::default()
             };
             // rt_top's only variable sizing inputs are maxInstanceCount and usage.
-            // The object and scratch sizes can be reused even as instances move.
-            if (p.job.top || (usage & 1 != 0 && p.job.flags & 0x20 != 0)) && size_reuse()
+            // The object and scratch sizes can be reused even as instances move, and a bottom
+            // level's update reuses them whenever its usage and geometry layout match, refit or not.
+            if (p.job.top || p.job.flags & 0x20 != 0) && size_reuse()
                 && let Some(s) = structure(p.job.dest)
                 && s.top == p.job.top && s.usage == usage && s.sizes[0] > 0
                 && match s.top {
@@ -1412,6 +1426,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             }
         }
         let standing_slot = standing.as_ref().and_then(|s| s.compacted.clone());
+        let update_full = !refit && job.flags & 0x20 != 0 && standing.is_some();
         let object = match standing {
             Some(s) => {
                 count(C_IN_PLACE, 1);
@@ -1474,7 +1489,18 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             }
             // Stage 3: a full build that allows compaction (D3D12's flag 2) has its compacted size written.
             // (`WINMAC_METAL_RT=only`: every full build, as the title may ask the size of any.)
-            let compacted = if !refit && ((job.flags & 2 != 0 && compact_on()) || crate::mac_switches::metal_rt_only()) { SizeSlot::take() } else { None };
+            // A full build in place of the title's update (a scheduled rebuild, or every update
+            // without refits) of a level that does not allow compaction writes it only when this
+            // call asks for it: it would otherwise be a GPU write each update that nothing reads.
+            // An old size is never carried across a full build: the new hierarchy can differ.
+            let requested = (refresh || update_full || (refit && standing_slot.is_none()))
+                && asks.iter().any(|&(name, _)| name == job.dest);
+            let write_size = if refit || ((refresh || update_full) && job.flags & 2 == 0) {
+                requested
+            } else {
+                (job.flags & 2 != 0 && compact_on()) || crate::mac_switches::metal_rt_only()
+            };
+            let compacted = if write_size { SizeSlot::take() } else { None };
             if let (Some(slot), Some(sizes)) = (&compacted, sizes()) {
                 stream.rt_size(object.handle, (sizes.buffer.handle(), slot.0));
             }

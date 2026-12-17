@@ -18,7 +18,10 @@ else
   d WINMAC_METAL_RT only
 fi
 d WINMAC_METAL_RT_FREE 1
-d WINMAC_METAL_RT_REFIT 1
+# Refits are off: a bottom level that allows updates is built in full, in place, with PreferFastBuild at each
+# update. Metal refits of the title's moving geometry made traversal up to 1000x slower on an M5 Pro and came with
+# 85-230 ms GPU frames, multi-second frames and GPU hangs; WINMAC_METAL_RT_REFIT=1 brings them back for comparing.
+d WINMAC_METAL_RT_REFIT 0
 d WINMAC_METAL_RT_COPY 1
 d WINMAC_METAL_RT_COMPACT 1
 d WINMAC_METAL_RT_ORDERED 1

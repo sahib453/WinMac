@@ -3189,6 +3189,118 @@ fn a_refit_moves_the_hits_a_compacted_copy_traces_the_same_and_an_end_in_flight_
     m.release(counts.handle);
 }
 
+/// Without `WINMAC_METAL_RT_REFIT`, a bottom level that allows updates is built with
+/// `PreferFastBuild`, and the title's update of it after its vertices moved is a full build where
+/// it stands (no refit, the same object, the sizes of its first build), whose rays see the move.
+#[test]
+fn an_update_without_refits_is_a_full_build_in_place_that_sees_the_move() {
+    use crate::rt::{Described, Geometry, Job};
+    let name = "an_update_without_refits_is_a_full_build_in_place_that_sees_the_move";
+    let Some(m) = bridge(name) else { return };
+    // Copies and compaction, no refits.
+    rt::switches_for_test(6);
+    let memory = Memory::new(1 << 20);
+    memory::wrap(memory.at as usize, memory.len);
+    let base = memory.at as u64;
+    const GRID: usize = 16;
+    let (vb, ib) = (0x1000usize, 0x8000usize);
+    let place = |side: f32| {
+        for j in 0..=GRID {
+            for i in 0..=GRID {
+                let at = vb / 4 + 3 * (j * (GRID + 1) + i);
+                for (k, c) in [side * i as f32 / GRID as f32, side * j as f32 / GRID as f32, 0.0].iter().enumerate() {
+                    memory.words()[at + k] = c.to_bits();
+                }
+            }
+        }
+    };
+    place(1.0);
+    let mut indices = Vec::new();
+    for j in 0..GRID {
+        for i in 0..GRID {
+            let a = (j * (GRID + 1) + i) as u16;
+            let row = (GRID + 1) as u16;
+            indices.extend([a, a + 1, a + row, a + 1, a + row + 1, a + row]);
+        }
+    }
+    for (k, i) in indices.iter().enumerate() {
+        memory.bytes()[ib + 2 * k..ib + 2 * k + 2].copy_from_slice(&i.to_le_bytes());
+    }
+    let vertices = ((GRID + 1) * (GRID + 1)) as u32;
+    let (bottom, top) = (base + 0xE_0000, base + 0xE_1000);
+    // D3D12's flags: 1 allows updates, 0x20 is an update.
+    let grid = |flags: u32| Job {
+        dest: bottom,
+        top: false,
+        flags,
+        count: 1,
+        geometries: vec![Geometry {
+            described: Described { flags: 1, index_format: 57, vertex_format: 6, transform: 0, indices: indices.len() as u32, vertices, ib: base + ib as u64, vb: base + vb as u64, stride: 12, swap: false },
+            vertex_len: 12 * u64::from(vertices),
+            index_len: 2 * indices.len() as u64,
+            transform: None,
+        }],
+        instances: Vec::new(),
+    };
+    let over = || {
+        let mut d = [0u32; 16];
+        for k in [0, 5, 10] {
+            d[k] = 1.0f32.to_bits();
+        }
+        d[12] = 0x77 | 0xFF << 24;
+        d[14] = bottom as u32;
+        d[15] = (bottom >> 32) as u32;
+        Job { dest: top, top: true, flags: 0, count: 1, geometries: Vec::new(), instances: vec![d] }
+    };
+    let counts = m.new_buffer(1 << 16).expect("a buffer");
+    // 256x256 rays straight down over the square from -0.5 to 1.5: a quarter meet the unit square.
+    let traced = |s: &mut Stream| -> u32 {
+        // SAFETY: the buffer's own first two dwords; no GPU work is on it.
+        unsafe { (counts.cpu as *mut u32).write_bytes(0, 2) };
+        s.rt_view(rt::structure(top).expect("a top level").object.handle, Some((counts.handle, 0)), [256, 256], [0.5, 0.5, 1.0, 10.0, -1.0, 1.0]);
+        let serial = m.submit(s).expect("submit");
+        assert!(m.wait(serial, Duration::from_secs(20)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0);
+        *s = Stream::default();
+        // SAFETY: as above; the GPU is done.
+        unsafe { (counts.cpu as *const u32).read_volatile() }
+    };
+    let near = |got: u32, want: u32| got.abs_diff(want) <= 600;
+    let before = rt::stage3();
+    let mut s = Stream::default();
+    let (mut kept, _pins) = memory::collecting(|| {
+        let mut kept = rt::record_jobs(m, &mut s, vec![grid(1)], false);
+        kept.extend(rt::record_jobs(m, &mut s, vec![over()], false));
+        kept
+    });
+    let whole = traced(&mut s);
+    assert!(near(whole, 65536 / 4), "the unit square: {whole} hits");
+    let first = rt::structure(bottom).expect("the bottom level");
+    assert_eq!(first.usage, 2, "PreferFastBuild, not a refittable structure");
+    let (handle, size) = (first.object.handle, first.object.size);
+    drop(first);
+    place(0.5);
+    let (more, _pins) = memory::collecting(|| {
+        let mut kept = rt::record_jobs(m, &mut s, vec![grid(1 | 0x20)], false);
+        kept.extend(rt::record_jobs(m, &mut s, vec![over()], false));
+        kept
+    });
+    kept.extend(more);
+    let moved = traced(&mut s);
+    assert!(near(moved, 65536 / 16), "the square at half its side after the update: {moved} hits");
+    let after = rt::stage3();
+    let updated = rt::structure(bottom).expect("it");
+    assert_eq!((after[0] - before[0], after[1] - before[1]), (0, 1), "no refit, one update built in full");
+    assert_eq!((updated.object.handle, updated.object.size), (handle, size), "where the structure stood");
+    println!("{name}: {whole} hits, {moved} after the update built in full");
+    drop(updated);
+    drop(kept);
+    rt::end_for_test(base + 0xE_0000, base + 0xE_2000);
+    rt::switches_for_test(0);
+    memory::unwrap(memory.at as usize, 0);
+    m.release(counts.handle);
+}
+
 /// replace-rt-test.hlsl: a program that traces as one of the tracing replacements does.
 #[cfg(winmac_dxc_metal)]
 const REPLACE_RT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-replace-rt.dxil"));
