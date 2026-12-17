@@ -797,6 +797,14 @@ pub(crate) fn metal_rt_refit() -> bool {
     metal_rt_and(&ON, "WINMAC_METAL_RT_REFIT", "a bottom level's update where it stands is a Metal refit")
 }
 
+/// mac, `WINMAC_METAL_RT_FAST_TRACE=1` (off unless set; needs [`metal_rt`]; rays.sh sets it): top
+/// levels and bottom levels that do not allow updates are built for traversal speed
+/// (`PreferFastIntersection` on macOS 26) rather than with the `PreferFastBuild` the title may ask.
+pub(crate) fn metal_rt_fast_trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    metal_rt_and(&ON, "WINMAC_METAL_RT_FAST_TRACE", "top and static bottom levels are built for traversal speed")
+}
+
 /// mac, `WINMAC_METAL_RT_COPY=1` (off unless set; needs [`metal_rt`]; Stage 3): the title's copy of
 /// a bottom level makes a Metal structure of its own at the destination, copied on the title's
 /// list. Unset, the destination names the source's structure.

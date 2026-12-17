@@ -23,6 +23,9 @@ d WINMAC_METAL_RT_FREE 1
 # 85-230 ms GPU frames, multi-second frames and GPU hangs; WINMAC_METAL_RT_REFIT=1 brings them back for comparing.
 d WINMAC_METAL_RT_REFIT 0
 d WINMAC_METAL_RT_COPY 1
+# Top levels and bottom levels that do not change are built for traversal speed (PreferFastIntersection on macOS 26)
+# instead of the fast builds the title asks: the frame's rays trace them many times, and each is built once at most.
+d WINMAC_METAL_RT_FAST_TRACE 1
 d WINMAC_METAL_RT_COMPACT 1
 d WINMAC_METAL_RT_ORDERED 1
 # The positions' pool: 512 MiB on Macs with 24 GB or more, 256 MiB below. At full crowd, traffic and draw scale a

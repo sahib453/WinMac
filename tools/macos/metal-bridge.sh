@@ -5728,6 +5728,18 @@ static void report_error(id<MTLCommandBuffer> done, u64 serial, NSDictionary<NSS
 // what the build reads, is built with no triangle (it keeps its place, and so its index) and counted.
 #define RT_GEOMETRY_WORDS 13
 static _Atomic u64 rt_emptied;
+// A structure's MTLAccelerationStructureUsage from the layer's usage word, for the size query and the build alike:
+// the low byte (the higher bits are stream controls), without PreferFastIntersection (1 << 4, macOS 26) before macOS
+// 26. A runtime check, so the bridge does not depend on the SDK it was built with.
+static MTLAccelerationStructureUsage rt_usage(u64 usage)
+{
+    MTLAccelerationStructureUsage flags = (MTLAccelerationStructureUsage)(usage & 0xff);
+    if (@available(macOS 26.0, *)) {
+    } else {
+        flags &= ~(MTLAccelerationStructureUsage)(1u << 4);
+    }
+    return flags;
+}
 static MTLPrimitiveAccelerationStructureDescriptor *rt_bottom(const u64 *g, u64 n, u64 usage, u64 unmapped)
 {
     NSMutableArray *list = [NSMutableArray arrayWithCapacity:n];
@@ -5770,7 +5782,7 @@ static MTLPrimitiveAccelerationStructureDescriptor *rt_bottom(const u64 *g, u64 
     }
     MTLPrimitiveAccelerationStructureDescriptor *p = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
     p.geometryDescriptors = list;
-    p.usage = (MTLAccelerationStructureUsage)(usage & 0xff);
+    p.usage = rt_usage(usage);
     return p;
 }
 // A top level of indirect instances: 72-byte records that name their bottom level by resource ID, 3x4 transforms
@@ -5786,7 +5798,7 @@ static MTLIndirectInstanceAccelerationStructureDescriptor *rt_top(u64 instances,
     d.instanceCountBufferOffset = count_at;
     d.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeIndirect;
     d.instanceTransformationMatrixLayout = MTLMatrixLayoutRowMajor;
-    d.usage = (MTLAccelerationStructureUsage)usage;
+    d.usage = rt_usage(usage);
     return d;
 }
 // The builds of one submission take their scratch from one private buffer, each a range of its own (rounded to 256

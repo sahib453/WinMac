@@ -150,6 +150,8 @@ Hardware rays use `WINMAC_METAL_RT_OVERLAP=1` by default. Metal can run consecut
 
 Hardware rays leave `WINMAC_METAL_RT_REFIT` off. A bottom level the title builds to allow updates (its animated and skinned geometry) is built with `PreferFastBuild`, and each of the title's updates of it is a full build in place, with the sizes of its first build. A Metal refit keeps the hierarchy of the first build, and geometry that moves inside the same outer bounds leaves it slower to trace with every refit: on an M5 Pro a refitted 77,000-triangle level of moved triangles took 135 ms to trace where a full build took 0.135 ms, and with refits on, the game had runs of 85-230 ms GPU frames, single frames of 0.8-9.4 s and GPU hangs. `WINMAC_METAL_RT_REFIT=1` turns refits back on for comparing.
 
+Hardware rays also set `WINMAC_METAL_RT_FAST_TRACE=1`: top levels and bottom levels that do not allow updates are built for traversal speed (`PreferFastIntersection` on macOS 26 or newer) instead of with the fast build the title asks for, since the frame's rays trace them many times and each is built once at most. `WINMAC_METAL_RT_FAST_TRACE=0` keeps the title's build hints.
+
 To profile the ray passes, set `WINMAC_METAL_GPU_TIMES=2 WINMAC_METAL_GPU_TIMES_ROWS=600 WINMAC_PROGRAM_NAMES=1` for both logged launches. Use a warm cache and the same view. Pick a program that runs once per rendered frame from the output of `tools/macos/score-compute.py --details` and pass its exact name as the marker.
 
 ```bash

@@ -657,14 +657,27 @@ const FLOAT3: u64 = 30;
 /// leaves boxes that overlap more with every refit, and rays walk far more of them. On an M5 Pro a
 /// refitted 77k-triangle level of moved triangles took 135 ms to trace where a full build took
 /// 0.135 ms, and the game's long GPU frames and GPU hangs came with refits.
+///
+/// Under `WINMAC_METAL_RT_FAST_TRACE` a top level and a bottom level that does not allow updates
+/// leave out `PreferFastBuild` whatever the title asks, and ask for
+/// `MTLAccelerationStructureUsagePreferFastIntersection` ([`FAST_INTERSECTION`], macOS 26; the
+/// bridge drops it on older systems): every frame's rays trace them many times over, while each
+/// is built once a frame at most.
 fn usage(flags: u32, top: bool) -> u64 {
     let dynamic = !top && flags & 1 != 0;
     let refit = dynamic && refit_on();
-    (if flags & 8 != 0 || (dynamic && !refit) { 2 } else { 0 }) | u64::from(refit)
+    let fast_trace = !dynamic && fast_trace_on();
+    (if (flags & 8 != 0 && !fast_trace) || (dynamic && !refit) { 2 } else { 0 })
+        | u64::from(refit)
+        | if fast_trace { FAST_INTERSECTION } else { 0 }
 }
 
+/// `MTLAccelerationStructureUsagePreferFastIntersection` (macOS 26).
+const FAST_INTERSECTION: u64 = 1 << 4;
+
 thread_local! {
-    /// Stage 3's switches as a test sets them for its own thread (bit 0 refit, 1 copy, 2 compact, 3 force refresh).
+    /// Stage 3's switches as a test sets them for its own thread (bit 0 refit, 1 copy, 2 compact, 3 force refresh,
+    /// 4 fast trace).
     static TEST_SWITCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -691,6 +704,10 @@ fn test_switch(bit: u64) -> bool {
 
 pub(crate) fn refit_on() -> bool {
     test_switch(1) || crate::mac_switches::metal_rt_refit()
+}
+
+fn fast_trace_on() -> bool {
+    test_switch(16) || crate::mac_switches::metal_rt_fast_trace()
 }
 
 fn copy_on() -> bool {
@@ -2196,5 +2213,20 @@ mod tests {
         assert_eq!(usage(8, true), 2);
         assert_eq!(usage(1 | 2 | 4 | 16, true), 0);
         assert_eq!(usage(1 | 8, false), 2, "a refit is asked for only under its switch");
+    }
+
+    #[test]
+    fn fast_trace_prefers_intersection_for_top_and_static_levels_only() {
+        switches_for_test(16);
+        for top in [true, false] {
+            assert_eq!(usage(0, top), FAST_INTERSECTION);
+            assert_eq!(usage(8, top), FAST_INTERSECTION, "the title's fast-build hint is left out");
+        }
+        assert_eq!(usage(1 | 8, true), FAST_INTERSECTION, "a top level's update is a full build");
+        assert_eq!(usage(1, false), 2, "an updatable bottom level stays a fast build");
+        switches_for_test(16 | 1);
+        assert_eq!(usage(1, false), 1, "or a refittable one under the refit switch");
+        switches_for_test(0);
+        assert_eq!(usage(8, true), 2);
     }
 }

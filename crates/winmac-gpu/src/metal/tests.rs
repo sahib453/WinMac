@@ -3199,8 +3199,8 @@ fn an_update_without_refits_is_a_full_build_in_place_that_sees_the_move() {
     use crate::rt::{Described, Geometry, Job};
     let name = "an_update_without_refits_is_a_full_build_in_place_that_sees_the_move";
     let Some(m) = bridge(name) else { return };
-    // Copies and compaction, no refits.
-    rt::switches_for_test(6);
+    // Copies and compaction, no refits; the top level built for traversal speed (WINMAC_METAL_RT_FAST_TRACE).
+    rt::switches_for_test(6 | 16);
     // The pool decides what a bottom level is built from: on for every build of this test.
     assert!(rt::positions_for_test(64), "the positions' pool");
     let memory = Memory::new(1 << 20);
