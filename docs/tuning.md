@@ -154,6 +154,8 @@ Hardware rays also set `WINMAC_METAL_RT_FAST_TRACE=1`: top levels and bottom lev
 
 `WINMAC_METAL_RT_BUILDS_ACROSS_BARRIERS=1` (off by default) keeps structure builds that are separated only by global barriers in one acceleration-structure encoder, as consecutive builds already are, instead of ending the encoder at each barrier. It is not measured on its own yet.
 
+`WINMAC_METAL_CLEAR_UAV_BATCH=1` (off by default) runs a UAV clear that directly follows clears of other resources of the same kind with no memory barrier between them (up to eight in a run); the first clear of a run still waits for the work before it. It is not measured on its own yet.
+
 To profile the ray passes, set `WINMAC_METAL_GPU_TIMES=2 WINMAC_METAL_GPU_TIMES_ROWS=600 WINMAC_PROGRAM_NAMES=1` for both logged launches. Use a warm cache and the same view. Pick a program that runs once per rendered frame from the output of `tools/macos/score-compute.py --details` and pass its exact name as the marker.
 
 ```bash

@@ -5904,6 +5904,20 @@ static inline int rt_independent(struct rt_write_run *run, u64 pass, u64 buffer,
     return 0;
 }
 
+// WINMAC_METAL_CLEAR_UAV_BATCH=1 (off unless set): a UAV clear that directly follows clears of other resources of the
+// same kind (buffers or textures), up to eight, runs with no memory barrier between them, as D3D12 orders consecutive
+// clears with no barrier between them no more than it does dispatches. The first clear of a run still waits for what
+// came before it.
+static int clear_uav_batch(void)
+{
+    static int enabled;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *v = getenv("WINMAC_METAL_CLEAR_UAV_BATCH");
+        enabled = v && v[0] && strcmp(v, "0") != 0;
+    });
+    return enabled;
+}
 // WINMAC_METAL_RT_BUILDS_ACROSS_BARRIERS=1 (off unless set): structure builds, copies and size writes that follow one
 // another with only global barriers (K_BARRIER with no operand) between them stay in one acceleration structure
 // encoder, as consecutive builds already do; without it each such barrier ends the encoder and the next build opens
@@ -6421,6 +6435,9 @@ static NTSTATUS submit(void *p)
         }
         u64 previous_indirect_buffer = 0;
         int compute_wrote_since_enc = 0, ind_c_saw_barrier = 0;
+        // WINMAC_METAL_CLEAR_UAV_BATCH: the resources of the run of UAV clears in the open compute encoder, and its kind.
+        u64 clear_uav_handles[8];
+        int clear_uav_n = 0, clear_uav_tex = -1;
         static id<MTLDepthStencilState> default_depth = nil;
         if (!default_depth) {
             MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
@@ -6432,7 +6449,7 @@ static NTSTATUS submit(void *p)
 #define RESET_COMPUTE_CACHE() do { previous_indirect_buffer = 0; cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
 #define RESET_RENDER_CACHE() do { if (reuse_args) { has_info = object_scratch = false; memset(vertex_slots, 0, sizeof vertex_slots); } \
     cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; } while (0)
-#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; rt_run.buffer = 0; enc_is_decode = 0; compute_dirty = 0; compute_conc = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; RESET_COMPUTE_CACHE(); }
+#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; rt_run.buffer = 0; enc_is_decode = 0; compute_dirty = 0; compute_conc = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; clear_uav_n = 0; RESET_COMPUTE_CACHE(); }
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; }
 #define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
 #define COMPUTE if (compute && compute_conc != want_conc) { END_COMPUTE } \
@@ -6662,6 +6679,7 @@ static NTSTATUS submit(void *p)
                 && (kind == K_DRAW || kind == K_DRAW_INDEXED || kind == K_DRAW_MESH || kind == K_DRAW_GEOMETRY))
                 gt_cur->calls++;
             if (kind != K_RT_DECODE && kind != K_RT_POSITIONS) rt_run.buffer = 0;
+            if (kind != K_CLEAR_UAV) clear_uav_n = 0;
             switch (kind) {
             case K_INDIRECT: {
                 if (len != 17) { ok = 0; break; }
@@ -8134,10 +8152,19 @@ static NTSTATUS submit(void *p)
                     .slices = (uint32_t)o[4],
                     .channels = (uint32_t)(o[3] >> 32),
                 };
+                int is_tex = mode != 0;
+                int clear_independent = 0;
+                if (clear_uav_batch() && clear_uav_n > 0 && clear_uav_n < 8 && clear_uav_tex == is_tex) {
+                    clear_independent = 1;
+                    for (int ci = 0; ci < clear_uav_n; ci++)
+                        if (clear_uav_handles[ci] == o[1]) { clear_independent = 0; break; }
+                }
                 if (mode == 0) {
                     if (!ca.w) break;
                     COMPUTE
-                    if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    if (compute_dirty && !clear_independent) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    if (clear_independent) clear_uav_handles[clear_uav_n++] = o[1];
+                    else { clear_uav_handles[0] = o[1]; clear_uav_n = 1; clear_uav_tex = 0; }
                     [compute setComputePipelineState:cp];
                     RESET_COMPUTE_CACHE();
                     [compute setBuffer:OBJ(o[1]) offset:o[2] atIndex:0];
@@ -8149,7 +8176,9 @@ static NTSTATUS submit(void *p)
                     if (!ca.w || !ca.h) break;
                     u64 z = (mode >= 4) ? (ca.slices ? ca.slices : 1) : 1;
                     COMPUTE
-                    if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+                    if (compute_dirty && !clear_independent) [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+                    if (clear_independent) clear_uav_handles[clear_uav_n++] = o[1];
+                    else { clear_uav_handles[0] = o[1]; clear_uav_n = 1; clear_uav_tex = 1; }
                     [compute setComputePipelineState:cp];
                     RESET_COMPUTE_CACHE();
                     [compute setTexture:OBJ(o[1]) atIndex:0];
