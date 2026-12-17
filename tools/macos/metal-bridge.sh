@@ -152,6 +152,23 @@ static int mfx_fg_enabled;
 // Immutable after device setup. Pipeline creation can run on worker threads.
 static BOOL fg_project_enabled;
 static char fg_composite_tag;
+// Apple's MTLFXTemporalScaler runs an internal MPSGraph ANE region that stalls
+// (~9.4 s) and aborts at ANERegion.mm:585 (Code=-19, inferenceCount: 128) if
+// encoded repeatedly after macOS revokes GPU submissions (code 4) or after a
+// temporal command buffer error. Trip these atomics to fall back to GPU spatial
+// or bilinear upscaling and stop frame interpolation on revocation.
+static _Atomic int gpu_access_revoked;
+static _Atomic int mfx_temporal_failed;
+static void note_cb_error(id<MTLCommandBuffer> done)
+{
+    NSError *e = done.error;
+    if (e && e.code == MTLCommandBufferErrorAccessRevoked) {
+        if (!atomic_exchange(&gpu_access_revoked, 1)) {
+            atomic_store(&mfx_temporal_failed, 1);
+            fprintf(stderr, "winmac_metal: GPU submissions revoked (code 4); disabling MetalFX temporal and frame interpolation\n");
+        }
+    }
+}
 #ifdef WINMAC_HAVE_FSR4
 // mac: WINMAC_FSR4=1 or 412 (in a bridge built with WINMAC_BUILD_FSR4=1): FSR 4.1.2 INT8 Lite upscales in MetalFX
 // temporal's place, from the same color, depth, motion and jitter (tools/macos/fsr4/README.md). Runtime opt-in is
@@ -2969,7 +2986,7 @@ static NTSTATUS present(void *p)
         if (a->refit) fit_layer();
         u64 asked = now_ns();
         mfx_fg_init();
-        int want_fg = (mfx_fg_enabled && mfx_fg_ok && a->texture
+        int want_fg = (mfx_fg_enabled && mfx_fg_ok && !atomic_load(&gpu_access_revoked) && a->texture
                        && atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
                        && atomic_load_explicit(&fg_prev_ready, memory_order_acquire));
         u64 before_fg = pace_on() ? now_ns() : 0;
@@ -3034,7 +3051,7 @@ static NTSTATUS present(void *p)
         int fg_paced_real = 0;
         double fg_pace_dt = 0.0;
         id<MTLTexture> fg_seed_dst = nil;
-        if (__builtin_expect(mfx_fg_enabled && mfx_fg_ok, 0)) {
+        if (__builtin_expect(mfx_fg_enabled && mfx_fg_ok && !atomic_load(&gpu_access_revoked), 0)) {
             int has_snap = atomic_exchange_explicit(&fg_snap_valid, 0, memory_order_acq_rel);
             NSUInteger snap_w = fg_snap_w, snap_h = fg_snap_h;
             fg_snap_w = 0;
@@ -3299,6 +3316,7 @@ static NTSTATUS present(void *p)
                                 [cb_interp addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                     (void)fg_retain;
                                     if (done.status == MTLCommandBufferStatusError) {
+                                        note_cb_error(done);
                                         if (error_word) atomic_fetch_add(error_word, 1);
                                         static _Atomic u64 fgsaid;
                                         if (atomic_fetch_add(&fgsaid, 1) < 4)
@@ -3461,6 +3479,7 @@ static NTSTATUS present(void *p)
         if (lv_frame) frame_levels(commands, plane);
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             if (done.status == MTLCommandBufferStatusError) {
+                note_cb_error(done);
                 static _Atomic u64 psaid;
                 if (atomic_fetch_add(&psaid, 1) < 4)
                     fprintf(stderr, "winmac_metal: present command buffer failed: code %ld, %s\n",
@@ -6448,7 +6467,7 @@ static NTSTATUS submit(void *p)
             if (enc_notes) { enc_notes = [NSMutableDictionary new]; enc_note = nil; } \
             [_pre_cb addCompletedHandler:^(id<MTLCommandBuffer> done) { \
                 atomic_fetch_sub(&cb_inflight, 1); atomic_store(&cb_last_done_ns, now_ns()); \
-                if (done.status == MTLCommandBufferStatusError && error_word) { atomic_fetch_add(error_word, 1); report_error(done, 0, pre_notes); } \
+                if (done.status == MTLCommandBufferStatusError) { note_cb_error(done); if (error_word) { atomic_fetch_add(error_word, 1); report_error(done, 0, pre_notes); } } \
                 if (gpu_word && done.status == MTLCommandBufferStatusCompleted \
                     && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) \
                     atomic_fetch_add(gpu_word, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9)); \
@@ -6973,8 +6992,15 @@ static NTSTATUS submit(void *p)
                     [cb_retain addObject:color_view];
                 }
                 int did_mfx = 0;
-                // Prefer MetalFX Temporal when depth & motion vectors are supplied.
-                if (umode == 0 && depth_tex && motion_tex && [MTLFXTemporalScalerDescriptor supportsDevice:device]
+                int try_mfx_temporal = !atomic_load(&mfx_temporal_failed) && !atomic_load(&gpu_access_revoked);
+#ifdef WINMAC_HAVE_FSR4
+                int can_fsr4 = fsr4_requested() && !atomic_load(&fsr4_failed) && !atomic_load(&gpu_access_revoked);
+#else
+                int can_fsr4 = 0;
+#endif
+                // Prefer MetalFX Temporal (or FSR 4) when depth & motion vectors are supplied.
+                if (umode == 0 && depth_tex && motion_tex && (can_fsr4 || try_mfx_temporal)
+                    && [MTLFXTemporalScalerDescriptor supportsDevice:device]
                     && mfx_temporal_allowed()) {
                     // Use explicit title exposure when supplied without AUTO_EXPOSURE;
                     // otherwise default to a 1x1 unit R16Float exposure (autoExposureEnabled=NO)
@@ -7036,7 +7062,7 @@ static NTSTATUS submit(void *p)
                         if (!cb_retain) cb_retain = [NSMutableArray new];
                         MTLTextureUsage out_usage = mfx_temporal.outputTextureUsage;
 #ifdef WINMAC_HAVE_FSR4
-                        int try_fsr4 = fsr4_requested() && !atomic_load(&fsr4_failed);
+                        int try_fsr4 = can_fsr4;
                         if (try_fsr4) out_usage |= MTLTextureUsageShaderWrite;
 #endif
                         id<MTLTexture> out_tex = usage_ok ? ensure_mfx_out(out_w, out_h, out_usage, cb_retain) : nil;
@@ -7101,43 +7127,52 @@ static NTSTATUS submit(void *p)
                             previous_fsr4 = encoded_fsr4;
                             previous = current;
 #endif
-                            if (!encoded_fsr4) [mfx_temporal encodeToCommandBuffer:mfx_cb];
-                            [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-                                atomic_fetch_sub(&cb_inflight, 1);
-                                if (done.status == MTLCommandBufferStatusError) {
+                            // After a MetalFX temporal error or revoked GPU access, MetalFX temporal is not
+                            // encoded again (note_cb_error): the frame falls back to the scalers below.
+                            int use_mfx_temporal = !encoded_fsr4 && !atomic_load(&mfx_temporal_failed) && !atomic_load(&gpu_access_revoked);
+                            if (encoded_fsr4 || use_mfx_temporal) {
+                                if (use_mfx_temporal) [mfx_temporal encodeToCommandBuffer:mfx_cb];
+                                [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                                    atomic_fetch_sub(&cb_inflight, 1);
+                                    if (done.status == MTLCommandBufferStatusError) {
+                                        note_cb_error(done);
 #ifdef WINMAC_HAVE_FSR4
-                                    if (encoded_fsr4) atomic_store(&fsr4_failed, 1);
+                                        if (encoded_fsr4) atomic_store(&fsr4_failed, 1);
 #endif
-                                    if (error_word) atomic_fetch_add(error_word, 1);
-                                    static _Atomic u64 mfx_err_said;
-                                    if (atomic_fetch_add(&mfx_err_said, 1) < 8) {
-                                        say_memory(encoded_fsr4 ? "an FSR 4 GPU error" : "a MetalFX temporal GPU error");
-                                        fprintf(stderr, "winmac_metal: %s command buffer failed: code %ld, %s\n", encoded_fsr4 ? "FSR 4" : "MetalFX temporal",
-                                                (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
+                                        if (!encoded_fsr4 && !atomic_exchange(&mfx_temporal_failed, 1))
+                                            fprintf(stderr, "winmac_metal: disabling MetalFX temporal after GPU error (code %ld); falling back to spatial/bilinear\n",
+                                                    (long)done.error.code);
+                                        if (error_word) atomic_fetch_add(error_word, 1);
+                                        static _Atomic u64 mfx_err_said;
+                                        if (atomic_fetch_add(&mfx_err_said, 1) < 8) {
+                                            say_memory(encoded_fsr4 ? "an FSR 4 GPU error" : "a MetalFX temporal GPU error");
+                                            fprintf(stderr, "winmac_metal: %s command buffer failed: code %ld, %s\n", encoded_fsr4 ? "FSR 4" : "MetalFX temporal",
+                                                    (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
+                                        }
+                                    } else if (gpu_word && done.status == MTLCommandBufferStatusCompleted
+                                               && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) {
+                                        u64 cb_ns = (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9);
+                                        atomic_fetch_add(gpu_word, cb_ns);
                                     }
-                                } else if (gpu_word && done.status == MTLCommandBufferStatusCompleted
-                                           && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) {
-                                    u64 cb_ns = (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9);
-                                    atomic_fetch_add(gpu_word, cb_ns);
+                                }];
+                                atomic_fetch_add(&cb_inflight, 1);
+                                commit_timed(mfx_cb);
+                                // Copy / sharpen / RGB9E5-pack MetalFX output into the title's destination texture.
+                                id<MTLComputePipelineState> fp = mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
+                                if (fp) {
+                                    struct mfx_finish_args fa = { out_w, out_h, use_sharp, 0.0f };
+                                    COMPUTE
+                                    [compute setComputePipelineState:fp];
+                                    RESET_COMPUTE_CACHE();
+                                    [compute setTexture:out_tex atIndex:0];
+                                    [compute setTexture:dst_tex atIndex:1];
+                                    [compute setBytes:&fa length:sizeof(fa) atIndex:0];
+                                    [compute dispatchThreadgroups:MTLSizeMake((out_w + 7) / 8, (out_h + 7) / 8, 1)
+                                            threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                                    [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+                                    compute_dirty = 0;
+                                    did_mfx = 1;
                                 }
-                            }];
-                            atomic_fetch_add(&cb_inflight, 1);
-                            commit_timed(mfx_cb);
-                            // Copy / sharpen / RGB9E5-pack MetalFX output into the title's destination texture.
-                            id<MTLComputePipelineState> fp = mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
-                            if (fp) {
-                                struct mfx_finish_args fa = { out_w, out_h, use_sharp, 0.0f };
-                                COMPUTE
-                                [compute setComputePipelineState:fp];
-                                RESET_COMPUTE_CACHE();
-                                [compute setTexture:out_tex atIndex:0];
-                                [compute setTexture:dst_tex atIndex:1];
-                                [compute setBytes:&fa length:sizeof(fa) atIndex:0];
-                                [compute dispatchThreadgroups:MTLSizeMake((out_w + 7) / 8, (out_h + 7) / 8, 1)
-                                        threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-                                [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
-                                compute_dirty = 0;
-                                did_mfx = 1;
                             }
                         }
                     }
@@ -7149,7 +7184,7 @@ static NTSTATUS submit(void *p)
                 // transient textures. Crop to active `in_w x in_h` so dynamic resolution
                 // stays aligned with `colorTexture`, zeroing non-finite / out-of-bounds
                 // sentinel MVs (e.g. -10000.0). Keep the largest viewport snapshot per frame.
-                if (mfx_fg_enabled && mfx_fg_ok && depth_tex && motion_tex
+                if (mfx_fg_enabled && mfx_fg_ok && !atomic_load(&gpu_access_revoked) && depth_tex && motion_tex
                     && depth_tex.width == motion_tex.width && depth_tex.height == motion_tex.height
                     && (depth_tex.usage & MTLTextureUsageShaderRead) != 0
                     && (motion_tex.usage & MTLTextureUsageShaderRead) != 0) {
@@ -7290,6 +7325,7 @@ static NTSTATUS submit(void *p)
                             [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                 atomic_fetch_sub(&cb_inflight, 1);
                                 if (done.status == MTLCommandBufferStatusError) {
+                                    note_cb_error(done);
                                     if (error_word) atomic_fetch_add(error_word, 1);
                                     static _Atomic u64 mfx_sp_err_said;
                                     if (atomic_fetch_add(&mfx_sp_err_said, 1) < 8) {
@@ -8329,9 +8365,12 @@ static NTSTATUS submit(void *p)
                 if (done.status == MTLCommandBufferStatusCompleted) gt_account(gt_sb, gt_copy, gt_count);
                 free(gt_copy);
             }
-            if (done.status == MTLCommandBufferStatusError && error_word) {
-                atomic_fetch_add(error_word, 1);
-                report_error(done, serial, enc_notes);
+            if (done.status == MTLCommandBufferStatusError) {
+                note_cb_error(done);
+                if (error_word) {
+                    atomic_fetch_add(error_word, 1);
+                    report_error(done, serial, enc_notes);
+                }
             }
             if (gpu_word && done.status == MTLCommandBufferStatusCompleted
                 && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0)
