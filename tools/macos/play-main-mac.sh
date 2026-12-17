@@ -29,8 +29,20 @@ rays_default=0
 if ls "$(dirname "$0")/../../shaders/replace/"*.compute.views > /dev/null 2>&1 || [ -n "${WINMAC_SHADER_REPLACE_DIR:-}" ]; then
   rays_default=1
 fi
+# WINMAC_LIVE_RT=1 or 0 (with RAYS=1 or RAYS unset) prepares hardware rays and the stand-ins both, starting with
+# hardware rays (1) or the stand-ins (0); F10 > Hardware ray tracing switches between them while the title runs
+# (tools/macos/rays.sh).
+rays_mode="${RAYS:-$rays_default}"
 if [ "${WINMAC_GPU:-}" = metal ]; then
-  case "${RAYS:-$rays_default}" in
+  case "${WINMAC_LIVE_RT:-}" in
+    0|1)
+      case "${RAYS:-1}" in
+        1) rays_mode=1 ;;
+        *) echo "play-main-mac.sh: WINMAC_LIVE_RT needs RAYS=1 (or RAYS unset), not RAYS=$RAYS: switching live is off" >&2
+           unset WINMAC_LIVE_RT ;;
+      esac ;;
+  esac
+  case "$rays_mode" in
     0)
       lighting="stand-in (RAYS=0)"
       if [ -z "${RAYS:-}" ]; then
@@ -46,7 +58,11 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
         exit 1
       fi
       lighting="hardware"
-      if [ "${RAYS:-}" = hybrid ]; then lighting="hybrid"; fi ;;
+      if [ "${RAYS:-}" = hybrid ]; then lighting="hybrid"; fi
+      case "${WINMAC_LIVE_RT:-}" in
+        0) lighting="stand-in, switched live with hardware (WINMAC_LIVE_RT=0)" ;;
+        1) lighting="hardware, switched live with the stand-ins (WINMAC_LIVE_RT=1)" ;;
+      esac ;;
   esac
   echo "play-main-mac.sh: selected lighting: $lighting" >&2
 fi

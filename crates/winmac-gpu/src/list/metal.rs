@@ -872,6 +872,14 @@ impl Recording {
             crate::metal::rt::walk_dropped(&shader.hash);
             return false;
         }
+        // The stand-ins switched on live (`WINMAC_LIVE_RT`): a replacement that traces is dropped too, direct or
+        // indirect, also where its pass has no WINMAC_RAY_SKIP part to leave it out by.
+        if compute
+            && crate::live::hardware_rt() == Some(false)
+            && t.root_srvs.iter().any(|s| crate::shader_replace::structure_view(t, *s).is_some())
+        {
+            return false;
+        }
         let binding = &p.layout.stages[stage];
         let roots_i = usize::from(compute);
         if out.capacity() < 192 {
@@ -1698,7 +1706,8 @@ impl Recording {
     fn ambient(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
         use crate::descriptor::View;
         use winmac_shader::native::ResourceType;
-        if !crate::ambient_estimate::on() {
+        // Hardware rays switched on live (`WINMAC_LIVE_RT`) light the scene themselves.
+        if !crate::ambient_estimate::on() || crate::live::hardware_rt() == Some(true) {
             return;
         }
         let role = crate::pipeline::ambient_role(self.pipeline as This);
@@ -1766,7 +1775,7 @@ impl Recording {
     fn alpha_light(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
         use crate::descriptor::View;
         use winmac_shader::native::ResourceType;
-        if !crate::pipeline::alpha_light(self.pipeline as This) {
+        if !crate::pipeline::alpha_light(self.pipeline as This) || crate::live::hardware_rt() == Some(true) {
             return;
         }
         let Some(mode) = crate::alpha_light::mode() else { return };

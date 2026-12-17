@@ -4,7 +4,8 @@
 //! says, which the launcher sets (`WINMAC_FIDELITYFX_METALFX`,
 //! `WINMAC_METALFX_FG`, `WINMAC_METALFX_FG_CLEAN`,
 //! `WINMAC_METAL_PRESENT_FILTER`, `WINMAC_METAL_FPS_OVERLAY`,
-//! `WINMAC_MOUSE_SENS`). None of them is a setting of the title's.
+//! `WINMAC_LIVE_RT`, `WINMAC_METAL_RT_REBUILD_EVERY`, `WINMAC_MOUSE_SENS`).
+//! None of them is a setting of the title's.
 
 use winmac_gpu::dualsense::Control as Feedback;
 
@@ -27,6 +28,12 @@ pub enum Target {
     /// The frame-rate counter in the window's corner (`winmac_gpu::live`):
     /// 0 off, 1 on.
     FrameCounter,
+    /// Hardware rays or the stand-ins, where the launcher prepared both
+    /// (`WINMAC_LIVE_RT`, `winmac_gpu::live`): 0 stand-ins, 1 hardware rays.
+    HardwareRt,
+    /// How many eligible updates a refitted bottom level gets before it is
+    /// built again (`WINMAC_METAL_RT_REBUILD_EVERY`, `winmac_gpu::live`): 0 never.
+    RtRebuild,
     /// One of the mouse controls (`crate::modules::gameinput`, its
     /// `controls`; the Controls page).
     Control(Control),
@@ -152,6 +159,24 @@ pub const SETTINGS: &[Setting] = &[
         about: "The counter in the window's top left corner, all of it: the frame rate and frame time (with frame generation making frames, the rate shown, marked FG), the Mac's CPU and the program's memory, and while Metal pipelines are being built, how many are pending and done.",
         target: Target::FrameCounter,
         choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "hardware_rt",
+        page: Page::Picture,
+        label: "Hardware ray tracing",
+        about: "On: the title's rays traced on the Mac GPU's ray-tracing hardware. Off: estimated lighting. Changes at the next frame; the scene's structures keep being built while off, so switching back is immediate. Needs WINMAC_LIVE_RT from the launcher.",
+        target: Target::HardwareRt,
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "rt_rebuild_every",
+        page: Page::Picture,
+        label: "RT refit rebuilds",
+        about: "With refits on (WINMAC_METAL_RT_REFIT=1), each refitted bottom level is built again after this many eligible updates, so it does not loosen. Off: refit for good.",
+        target: Target::RtRebuild,
+        choices: &[c("off", 0.0), c("4", 4.0), c("8", 8.0), c("16", 16.0)],
         when: When::Now,
     },
     Setting {

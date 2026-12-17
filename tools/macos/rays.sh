@@ -72,6 +72,14 @@ fi
 # (default activate,shadow) would leave out the screen probes' ray choice in every frame; 0 runs it. And the two
 # stand-ins for rays that never hit are off: WINMAC_AMBIENT (an even fill light) and WINMAC_ALPHA_LIGHT (clears the
 # fog and glass light volume). WINMAC_AMBIENT=estimate WINMAC_ALPHA_LIGHT=0 put the launcher's back.
-d WINMAC_RAY_SKIP 0
-d WINMAC_AMBIENT ''
-d WINMAC_ALPHA_LIGHT ''
+# WINMAC_LIVE_RT=1 or 0 keeps the launcher's stand-in switches as well: the layer prepares both lighting paths and
+# runs one at a time, hardware rays (nothing left out, both stand-ins off) or the stand-ins (WINMAC_RAY_SKIP's
+# passes and every tracing replacement left out), from the title's next present after F10 > Hardware ray tracing
+# changes. The structures go on being built while the stand-ins run, so switching back is at once.
+case "${WINMAC_LIVE_RT:-}" in
+  0|1) ;;
+  *)
+    d WINMAC_RAY_SKIP 0
+    d WINMAC_AMBIENT ''
+    d WINMAC_ALPHA_LIGHT '' ;;
+esac

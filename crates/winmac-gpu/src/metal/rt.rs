@@ -1208,9 +1208,8 @@ fn refresh_interval() -> u32 {
     if test_switch(1) {
         return u32::from(test_switch(8));
     }
-    static EVERY: OnceLock<u32> = OnceLock::new();
-    *EVERY.get_or_init(|| std::env::var("WINMAC_METAL_RT_REBUILD_EVERY").ok()
-        .and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+    // `WINMAC_METAL_RT_REBUILD_EVERY`, or what the settings menu asked since.
+    crate::live::rt_rebuild()
 }
 
 /// Spread the first rebuild over the interval, then rebuild every N eligible
