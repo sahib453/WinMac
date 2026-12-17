@@ -4181,6 +4181,15 @@ static void conc_drop(u64 handle)
     os_unfair_lock_unlock(&conc_lock);
 }
 
+// A compute pipeline's program, by the FNV-1a hash of its DXIL (the name of its file in shaders/replace),
+// for the notes of an encoder that faulted.
+static char pipe_fnv_tag;
+static inline u64 pipe_fnv(u64 handle)
+{
+    NSNumber *n = handle ? objc_getAssociatedObject(OBJ(handle), &pipe_fnv_tag) : nil;
+    return n ? n.unsignedLongLongValue : 0;
+}
+
 #include "hair-exchange.h"
 
 static NTSTATUS make_pipeline(void *p)
@@ -4247,19 +4256,20 @@ static NTSTATUS make_pipeline(void *p)
             return 0;
         }
         a->handle = hand_out(pipeline);
+        u64 h = 1469598103934665603ull;
+        for (u64 i = 0; i < a->len; i++) h = (h ^ ((const unsigned char *)(uintptr_t)a->dxil)[i]) * 1099511628211ull;
+        objc_setAssociatedObject(pipeline, &pipe_fnv_tag, @(h), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         const char *conc_list = getenv("WINMAC_METAL_CONCURRENT_PIPES");
         const char *shadow = a->len == 3860 && a->threads_x == 8 && a->threads_y == 8 &&
                              a->threads_z == 1 ? getenv("WINMAC_SHADOW_26") : NULL;
         BOOL blur = shadow && !strcmp(shadow, "1");
-        if (blur || conc_list || getenv("WINMAC_METAL_GPU_TIMES")) {
-            u64 h = 1469598103934665603ull;
-            for (u64 i = 0; i < a->len; i++) h = (h ^ ((const unsigned char *)(uintptr_t)a->dxil)[i]) * 1099511628211ull;
-            if (blur) shadowPrepare(device, a->handle, h);
-            if (getenv("WINMAC_METAL_GPU_TIMES"))
-                fprintf(stderr, "winmac_metal: compute pipeline %#llx dxil %llu bytes fnv %016llx\n", a->handle, a->len, h);
+        if (blur) shadowPrepare(device, a->handle, h);
+        if (getenv("WINMAC_METAL_GPU_TIMES"))
+            fprintf(stderr, "winmac_metal: compute pipeline %#llx dxil %llu bytes fnv %016llx\n", a->handle, a->len, h);
+        if (conc_list && conc_n < 64) {
             char hex[17];
             snprintf(hex, sizeof hex, "%016llx", h);
-            if (conc_list && strcasestr(conc_list, hex) && conc_n < 64) {
+            if (strcasestr(conc_list, hex)) {
                 os_unfair_lock_lock(&conc_lock);
                 conc_handles[conc_n++] = a->handle;
                 os_unfair_lock_unlock(&conc_lock);
@@ -6243,6 +6253,8 @@ static NTSTATUS submit(void *p)
         // WINMAC_METAL_ERROR_ENCODERS: the encoders' states kept for an error, and what is noted for a labelled one.
         NSMutableDictionary<NSString *, NSMutableString *> *enc_notes = nil;
         NSMutableString *enc_note = nil;
+        u64 enc_seen[128];
+        int enc_seen_n = 0;
         struct rt_write_run rt_run = {0};
         const int rt_overlap = rt_overlap_on();
         int enc_is_decode = 0;
@@ -6257,7 +6269,21 @@ static NTSTATUS submit(void *p)
             commands = [queue commandBufferWithUnretainedReferences];
         }
 #define ENC_LABEL(e, letter) if (enc_notes) { (e).label = [NSString stringWithFormat:@"%c%llu k%llu", letter, at, kind]; }
-#define ENC_NOTED(e, letter) if (enc_notes) { ENC_LABEL(e, letter) enc_note = [NSMutableString new]; enc_notes[(e).label] = enc_note; }
+#define ENC_NOTED(e, letter) if (enc_notes) { ENC_LABEL(e, letter) enc_note = [NSMutableString new]; enc_notes[(e).label] = enc_note; enc_seen_n = 0; }
+// A compute encoder's pipelines, each named once by its program's hash: past 512 characters only new ones, up
+// to 4096, so a long encoder still names the programs it reached.
+#define ENC_NOTE_PIPE(kind_str, pipe_h) do { \
+    if (enc_notes && enc_note) { \
+        int _seen = 0; \
+        for (int _si = 0; _si < enc_seen_n; _si++) if (enc_seen[_si] == (pipe_h)) { _seen = 1; break; } \
+        if (!_seen && enc_seen_n < 128) enc_seen[enc_seen_n++] = (pipe_h); \
+        if (enc_note.length < 512 || (!_seen && enc_note.length < 4096)) { \
+            u64 _fnv = pipe_fnv(pipe_h); \
+            if (_fnv) [enc_note appendFormat:@" " kind_str "=%016llx(%#llx)@%llu", _fnv, (pipe_h), at]; \
+            else [enc_note appendFormat:@" " kind_str "=%#llx@%llu", (pipe_h), at]; \
+        } \
+    } \
+} while (0)
         id<MTLCounterSampleBuffer> gt_sb = nil;
         struct gt_rec gt_rec[GT_MAX];
         int gt_n = 0;
@@ -6688,7 +6714,7 @@ static NTSTATUS submit(void *p)
                         compute_dirty = 0;
                     }
                     if (cur_cpipe != o[8]) {
-                        if (enc_notes && enc_note.length < 512) [enc_note appendFormat:@" indirect=%#llx@%llu", o[8], at];
+                        ENC_NOTE_PIPE("indirect", o[8]);
                         [compute setComputePipelineState:OBJ(o[8])];
                         cur_cpipe = o[8];
                     }
@@ -6798,7 +6824,7 @@ static NTSTATUS submit(void *p)
                     } else if (gt_cur->last_pipe != o[0]) { gt_cur->pipes++; gt_cur->last_pipe = o[0]; }
                 }
                 if (cur_cpipe != o[0]) {
-                    if (enc_notes && enc_note.length < 512) [enc_note appendFormat:@" direct=%#llx@%llu", o[0], at];
+                    ENC_NOTE_PIPE("direct", o[0]);
                     [compute setComputePipelineState:OBJ(o[0])];
                     cur_cpipe = o[0];
                 }
