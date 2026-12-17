@@ -28,6 +28,10 @@
 //   A pass of the console's walk is a node visit and a pass of the candidate loop is a candidate,
 //   and a ray has at most as many candidates as node visits: so the host's stop never ends a ray
 //   the console would not have ended, and it may let one go on that the console would have ended.
+// WinMac 2026-12-16: each of these stops is at 512 candidates in place of the title's 0xFFFF, as the loops
+// of 6d7fe774 and a1b20bc4 are bounded. A loop that reaches it leaves on its own capped path, as above. The
+// sampled screen-probe walks never reached 64 candidates, so this is a bound, not a budget: it ends only a
+// corrupt or runaway walk, before the GPU watchdog would.
 // - the title memory by address (t254, u253) and the group-shared memory, which only the walks
 //   read and wrote, are not bound or declared.
 // The rest is the translation as it came: every name is a number of the decompile.
@@ -482,7 +486,7 @@ void comp_main()
                                 // The walk's stop: it counts its passes (v31) and ends the lane with nothing committed when
                                 // !(0xFFFF > count) (0x16FC); this loop counts its candidates and stops at the same test.
                                 rq1_count += 1u;
-                                if (!(65535u > rq1_count))
+                                if (!(512u > rq1_count))
                                 {
                                     rq1.Abort();
                                     break;
@@ -695,7 +699,7 @@ void comp_main()
                                         // The walk's stop: it counts its passes (v30) and ends the lane with nothing committed when
                                         // !(0xFFFF > count) (0x281C); this loop counts its candidates and stops at the same test.
                                         rq2_count += 1u;
-                                        if (!(65535u > rq2_count))
+                                        if (!(512u > rq2_count))
                                         {
                                             rq2.Abort();
                                             break;

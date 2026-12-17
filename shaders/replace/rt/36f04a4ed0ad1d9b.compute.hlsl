@@ -78,6 +78,10 @@
 //   after the pair: past 0xfffe, as a hit with the nearest back face's result (0x2a20-0x2a94).
 // - Site 4: the count reaching 0xffffffff, a constant of the code, ends the walk (0x3c14 counts, 0x3c1c compares);
 //   nothing after X reads the count.
+// WinMac 2026-12-16: each of these stops is at 512 candidates in place of the title's 0xFFFF (0xFFFFFFFF at site 4), as the loops
+// of 6d7fe774 and a1b20bc4 are bounded. A loop that reaches it leaves on its own capped path, as above. The
+// sampled screen-probe walks never reached 64 candidates, so this is a bound, not a budget: it ends only a
+// corrupt or runaway walk, before the GPU watchdog would.
 //
 // The reading of the sites (the comments of the program's entry in emit/sites/table.rs):
 //
@@ -615,7 +619,7 @@ void comp_main()
                                     // The title's stop (console 0x6d4-0x6dc): the count past 0xfffe ends the walk with
                                     // the cap flag all ones.
                                     site1_count = site1_count + 1u;
-                                    if (site1_count > 65534u)
+                                    if (site1_count > 511u)
                                     {
                                         _770.Abort();
                                         site1_cap = 4294967295u;
@@ -1446,7 +1450,7 @@ void comp_main()
                                         // while the count is below 0xffff; the count is read after site 2 or 3
                                         // (0x2a20).
                                         site23_count = site23_count + 1u;
-                                        if (!(site23_count < 65535u))
+                                        if (!(site23_count < 512u))
                                         {
                                             _1237.Abort();
                                             break;
@@ -1837,7 +1841,7 @@ void comp_main()
                                                     // The title's stop (console 0x2020 counts, 0x21e4 compares): as
                                                     // site 2's, from 0 again (0x2000).
                                                     site23_count = site23_count + 1u;
-                                                    if (!(site23_count < 65535u))
+                                                    if (!(site23_count < 512u))
                                                     {
                                                         _1372.Abort();
                                                         break;
@@ -2142,7 +2146,7 @@ void comp_main()
                                             uint _1468 = uint(asfloat(_1447) <= _1464);
                                             // The count of site 2 or 3 past 0xfffe counts as a hit (0x2a20, 0x2a30),
                                             // and the ray then takes the nearest back face for its result (0x2a94).
-                                            bool _1470 = (65534u < site23_count) || (0u != (_1467 ? ((4u > _1455) ? 1u : 2u) : 0u));
+                                            bool _1470 = (511u < site23_count) || (0u != (_1467 ? ((4u > _1455) ? 1u : 2u) : 0u));
                                             uint _1558;
                                             uint _1559;
                                             uint _1560;
@@ -2177,7 +2181,7 @@ void comp_main()
                                                 uint64_t _1484 = uint64_t(_1452 >> 3u) << 6ull;
                                                 uint _1485 = uint(_1484);
                                                 uint _1487 = uint(_1484 >> 32ull);
-                                                bool _1489 = (65534u < site23_count) || (_1464 > _1482);
+                                                bool _1489 = (511u < site23_count) || (_1464 > _1482);
                                                 bool _1492 = !_1467;
                                                 bool _1493 = _1467 ? _1492 : true;
                                                 uint _1500;
@@ -2960,7 +2964,7 @@ void comp_main()
                                 // The title's stop (console 0x3c14 counts, 0x3c1c compares): the count reaching
                                 // 0xffffffff ends the walk; nothing after it reads the count.
                                 site4_count = site4_count + 1u;
-                                if (site4_count == 4294967295u)
+                                if (site4_count >= 512u)
                                 {
                                     _3034.Abort();
                                     break;

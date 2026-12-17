@@ -547,7 +547,10 @@ void comp_main()
                 uint sh_204_800 = view_shifts.Load<uint>(s_204_800 << 2u);
                 float _997 = asfloat(h_srv_raw_204_800.Load<uint>(shifted_by(sh_204_800, (1992u >> 2u) * 4 + 0)));
                 uint4 _1012 = asuint(cbv_row(cb_204_4128, cbo_204_4128, 26u));
-                uint _1013 = _1012.w;
+                // Bound the memory-loaded candidate cap (cb +0x1AC) so corrupt or
+                // node-visit-sized (0xFFFF) values cannot run unbounded alpha-test loops
+                // on the GPU; normal rays see well under 64 candidates.
+                uint _1013 = min(_1012.w, 512u);
                 bool _1015 = _990 > abs(_997);
                 uint _24470;
                 uint _24471;
@@ -1011,7 +1014,7 @@ void comp_main()
                                             float3 rq_o = float3(asfloat(_12621), asfloat(_12619), asfloat(_12660));
                                             float3 rq_d = float3(asfloat(_768), asfloat(_773), asfloat(_777));
                                             float rq_tmax = asfloat(_12682);
-                                            if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
+                                            if ((0.0f < rq_tmax) && isfinite(rq_tmax) && all(isfinite(rq_o)) && all(isfinite(rq_d)) && any(rq_d != 0.0f))
                                             {
                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                 RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
@@ -2908,7 +2911,7 @@ void comp_main()
                                                 float3 rq_o = float3(asfloat(_17043), asfloat(_17093), asfloat(_17046));
                                                 float3 rq_d = float3(asfloat(_768), asfloat(_773), asfloat(_777));
                                                 float rq_tmax = asfloat(_17135);
-                                                if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
+                                                if ((0.0f < rq_tmax) && isfinite(rq_tmax) && all(isfinite(rq_o)) && all(isfinite(rq_d)) && any(rq_d != 0.0f))
                                                 {
                                                     RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                     RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
@@ -3774,7 +3777,7 @@ void comp_main()
                                                             float3 rq_o = float3(asfloat(_20284), asfloat(_20287), asfloat(_20327));
                                                             float3 rq_d = float3(asfloat(_768), asfloat(_773), asfloat(_777));
                                                             float rq_tmax = asfloat(_20356);
-                                                            if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
+                                                            if ((0.0f < rq_tmax) && isfinite(rq_tmax) && all(isfinite(rq_o)) && all(isfinite(rq_d)) && any(rq_d != 0.0f))
                                                             {
                                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                                 RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
@@ -5713,7 +5716,7 @@ void comp_main()
                                             float3 rq_o = float3(asfloat(_1121), asfloat(_1123), asfloat(_1164));
                                             float3 rq_d = float3(asfloat(_768), asfloat(_773), asfloat(_777));
                                             float rq_tmax = asfloat(_1184);
-                                            if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
+                                            if ((0.0f < rq_tmax) && isfinite(rq_tmax) && all(isfinite(rq_o)) && all(isfinite(rq_d)) && any(rq_d != 0.0f))
                                             {
                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                 RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
@@ -7574,7 +7577,7 @@ void comp_main()
                                                 float3 rq_o = float3(asfloat(_5504), asfloat(_5457), asfloat(_5454));
                                                 float3 rq_d = float3(asfloat(_768), asfloat(_773), asfloat(_777));
                                                 float rq_tmax = asfloat(_5544);
-                                                if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
+                                                if ((0.0f < rq_tmax) && isfinite(rq_tmax) && all(isfinite(rq_o)) && all(isfinite(rq_d)) && any(rq_d != 0.0f))
                                                 {
                                                     RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                     RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
@@ -8371,7 +8374,7 @@ void comp_main()
                                                             float3 rq_o = float3(asfloat(_8521), asfloat(_8524), asfloat(_8564));
                                                             float3 rq_d = float3(asfloat(_768), asfloat(_773), asfloat(_777));
                                                             float rq_tmax = asfloat(_8591);
-                                                            if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
+                                                            if ((0.0f < rq_tmax) && isfinite(rq_tmax) && all(isfinite(rq_o)) && all(isfinite(rq_d)) && any(rq_d != 0.0f))
                                                             {
                                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                                 RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
@@ -9908,7 +9911,9 @@ void comp_main()
                             _24627 = 2147483647u & _24616;
                             _24628 = 2147483647u & _24614;
                             _24629 = 2147483647u & _24612;
-                            _24632 = (abs(_24618) >= 1.0f) ? false : ((abs(_24621) >= 1.0f) ? false : (!(abs(_24624) >= 1.0f)));
+                            // Exit immediately on non-finite coordinates (NaN-safe under fast-math)
+                            // or once inside the cascade bounds.
+                            _24632 = !all(isfinite(float3(_24618, _24621, _24624))) || ((abs(_24618) < 1.0f) && (abs(_24621) < 1.0f) && (abs(_24624) < 1.0f));
                             uint _24650;
                             if (_24632)
                             {
@@ -9916,7 +9921,11 @@ void comp_main()
                             }
                             else
                             {
-                                _24650 = ((asuint(asfloat(h_srv_raw_204_800.Load<uint>(shifted_by(sh_204_800, (1840u >> 2u) * 4 + 0)))) + 4294967295u) > _24610) ? 4294967295u : 0u;
+                                // Avoid unsigned underflow when cascade count is 0 and bound to the
+                                // 2044-byte cascade buffer's range.
+                                uint _cascade_count_1 = h_srv_raw_204_800.Load<uint>(shifted_by(sh_204_800, (1840u >> 2u) * 4 + 0));
+                                uint _cascade_last_1 = (_cascade_count_1 > 1u) ? min(_cascade_count_1 - 1u, 63u) : 0u;
+                                _24650 = (_cascade_last_1 > _24610) ? 4294967295u : 0u;
                             }
                             if (4294967295u == _24650)
                             {
@@ -9925,7 +9934,7 @@ void comp_main()
                                 uint _24931 = _24930 + 1588u;
                                 float _24962 = asfloat(h_srv_raw_204_800.Load<uint>(shifted_by(sh_204_800, (min((_24931 + 12u), 2147483584u) >> 2u) * 4 + 0)));
                                 uint _24609 = _24608 + 1u;
-                                if (_24609 < 4096u)
+                                if (_24609 < 64u)
                                 {
                                     _24608 = _24609;
                                     _24610 = _24611;
@@ -9953,7 +9962,7 @@ void comp_main()
                         if (_31319)
                         {
                             uint _31495;
-                            if ((1.0f < asfloat(_24627)) || ((1.0f < asfloat(_24628)) || (1.0f < asfloat(_24629))))
+                            if (!all(isfinite(float3(_24618, _24621, _24624))) || (1.0f < asfloat(_24627)) || ((1.0f < asfloat(_24628)) || (1.0f < asfloat(_24629))))
                             {
                                 _31495 = _24610;
                             }
@@ -10194,7 +10203,7 @@ void comp_main()
                                     }
                                     uint _24710 = (_24861 + 1u) + 1u;
                                     uint _24708 = _24707 + 1u;
-                                    if ((_24710 == 8u) || (_24708 >= 4096u))
+                                    if ((_24710 >= 8u) || (_24708 >= 2u))
                                     {
                                         break;
                                     }
@@ -10725,7 +10734,9 @@ void comp_main()
                                     _25926 = 2147483647u & _25915;
                                     _25927 = 2147483647u & _25913;
                                     _25928 = 2147483647u & _25911;
-                                    _25931 = (abs(_25917) >= 1.0f) ? false : ((abs(_25920) >= 1.0f) ? false : (!(abs(_25923) >= 1.0f)));
+                                    // Exit immediately on non-finite coordinates (NaN-safe under fast-math)
+                                    // or once inside the cascade bounds.
+                                    _25931 = !all(isfinite(float3(_25917, _25920, _25923))) || ((abs(_25917) < 1.0f) && (abs(_25920) < 1.0f) && (abs(_25923) < 1.0f));
                                     uint _25948;
                                     if (_25931)
                                     {
@@ -10733,7 +10744,11 @@ void comp_main()
                                     }
                                     else
                                     {
-                                        _25948 = ((asuint(asfloat(h_srv_raw_204_800.Load<uint>(shifted_by(sh_204_800, (1840u >> 2u) * 4 + 0)))) + 4294967295u) > _25909) ? 4294967295u : 0u;
+                                        // Avoid unsigned underflow when cascade count is 0 and bound to the
+                                        // 2044-byte cascade buffer's range.
+                                        uint _cascade_count_2 = h_srv_raw_204_800.Load<uint>(shifted_by(sh_204_800, (1840u >> 2u) * 4 + 0));
+                                        uint _cascade_last_2 = (_cascade_count_2 > 1u) ? min(_cascade_count_2 - 1u, 63u) : 0u;
+                                        _25948 = (_cascade_last_2 > _25909) ? 4294967295u : 0u;
                                     }
                                     if (4294967295u == _25948)
                                     {
@@ -10742,7 +10757,7 @@ void comp_main()
                                         uint _28934 = _28933 + 1588u;
                                         float _28965 = asfloat(h_srv_raw_204_800.Load<uint>(shifted_by(sh_204_800, (min((_28934 + 12u), 2147483584u) >> 2u) * 4 + 0)));
                                         uint _25908 = _25907 + 1u;
-                                        if (_25908 < 4096u)
+                                        if (_25908 < 64u)
                                         {
                                             _25907 = _25908;
                                             _25909 = _25910;
@@ -10779,7 +10794,7 @@ void comp_main()
                                     uint _26309;
                                     uint _26310;
                                     uint _26311;
-                                    if ((1.0f < asfloat(_25926)) || ((1.0f < asfloat(_25927)) || (1.0f < asfloat(_25928))))
+                                    if (!all(isfinite(float3(_25917, _25920, _25923))) || (1.0f < asfloat(_25926)) || ((1.0f < asfloat(_25927)) || (1.0f < asfloat(_25928))))
                                     {
                                         _26307 = _25911;
                                         _26308 = _24484;
@@ -11120,7 +11135,7 @@ void comp_main()
                                             }
                                             uint _26005 = (_26222 + 1u) + 1u;
                                             uint _26003 = _26002 + 1u;
-                                            if ((_26005 == 8u) || (_26003 >= 4096u))
+                                            if ((_26005 >= 8u) || (_26003 >= 2u))
                                             {
                                                 break;
                                             }
@@ -11253,7 +11268,7 @@ void comp_main()
                                                 float3 rq_o = float3(asfloat(_803), asfloat(_807), asfloat(_799));
                                                 float3 rq_d = float3(asfloat(_768), asfloat(_773), asfloat(_777));
                                                 float rq_tmax = asfloat(_26379);
-                                                if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
+                                                if ((0.0f < rq_tmax) && isfinite(rq_tmax) && all(isfinite(rq_o)) && all(isfinite(rq_d)) && any(rq_d != 0.0f))
                                                 {
                                                     RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
@@ -11941,8 +11956,9 @@ void comp_main()
         _29451 = 65535u;
     }
     // Each pass retires the first pending lane's bin, including the no-bin sentinel.
-    // A 32-lane wave therefore needs at most 32 passes.
+    // A 32-lane wave therefore needs at most 32 passes; enforce that bound explicitly.
     bool pending_bin = true;
+    uint bin_pass = 0u;
     do
     {
         if (pending_bin)
@@ -11964,10 +11980,12 @@ void comp_main()
             }
             pending_bin = !matches;
         }
-    } while (WaveActiveAnyTrue(pending_bin));
+        bin_pass += 1u;
+    } while ((bin_pass < 32u) && WaveActiveAnyTrue(pending_bin));
     // Each pass retires the first pending lane's bin, including the no-bin sentinel.
-    // A 32-lane wave therefore needs at most 32 passes.
+    // A 32-lane wave therefore needs at most 32 passes; enforce that bound explicitly.
     bool pending_second_bin = true;
+    uint second_bin_pass = 0u;
     do
     {
         if (pending_second_bin)
@@ -11989,7 +12007,8 @@ void comp_main()
             }
             pending_second_bin = !matches;
         }
-    } while (WaveActiveAnyTrue(pending_second_bin));
+        second_bin_pass += 1u;
+    } while ((second_bin_pass < 32u) && WaveActiveAnyTrue(pending_second_bin));
 }
 
 [WaveSize(32)]
