@@ -3032,6 +3032,8 @@ fn a_refit_moves_the_hits_a_compacted_copy_traces_the_same_and_an_end_in_flight_
     let name = "a_refit_moves_the_hits_a_compacted_copy_traces_the_same_and_an_end_in_flight_is_safe";
     let Some(m) = bridge(name) else { return };
     rt::switches_for_test(7);
+    // The pool decides what a bottom level is built from: on for every build of this test.
+    assert!(rt::positions_for_test(64), "the positions' pool");
     let memory = Memory::new(1 << 20);
     memory::wrap(memory.at as usize, memory.len);
     let base = memory.at as u64;
@@ -3199,6 +3201,8 @@ fn an_update_without_refits_is_a_full_build_in_place_that_sees_the_move() {
     let Some(m) = bridge(name) else { return };
     // Copies and compaction, no refits.
     rt::switches_for_test(6);
+    // The pool decides what a bottom level is built from: on for every build of this test.
+    assert!(rt::positions_for_test(64), "the positions' pool");
     let memory = Memory::new(1 << 20);
     memory::wrap(memory.at as usize, memory.len);
     let base = memory.at as u64;
@@ -3288,15 +3292,93 @@ fn an_update_without_refits_is_a_full_build_in_place_that_sees_the_move() {
     kept.extend(more);
     let moved = traced(&mut s);
     assert!(near(moved, 65536 / 16), "the square at half its side after the update: {moved} hits");
-    let after = rt::stage3();
+    // (Other tests' structures move the counters too.)
+    assert!(rt::stage3()[1] > before[1], "an update built in full");
     let updated = rt::structure(bottom).expect("it");
-    assert_eq!((after[0] - before[0], after[1] - before[1]), (0, 1), "no refit, one update built in full");
-    assert_eq!((updated.object.handle, updated.object.size), (handle, size), "where the structure stood");
+    assert_eq!((updated.object.handle, updated.object.size, updated.usage), (handle, size, 2), "where the structure stood, still not refittable");
     println!("{name}: {whole} hits, {moved} after the update built in full");
     drop(updated);
     drop(kept);
     rt::end_for_test(base + 0xE_0000, base + 0xE_2000);
     rt::switches_for_test(0);
+    memory::unwrap(memory.at as usize, 0);
+    m.release(counts.handle);
+}
+
+/// A bottom level is built from its copy in the positions' pool, and a triangle that cannot be built
+/// (an index past the vertices, a corner that is not finite, a corner 2^24 or more from the origin)
+/// is written inactive there (nine quiet NaN words) and is never hit, while the other triangles keep
+/// their places and are copied and hit as before.
+#[test]
+fn triangles_that_cannot_be_built_are_inactive_in_the_copy_and_never_hit() {
+    use crate::rt::{Described, Geometry, Job};
+    let name = "triangles_that_cannot_be_built_are_inactive_in_the_copy_and_never_hit";
+    let Some(m) = bridge(name) else { return };
+    assert!(rt::positions_for_test(64), "the positions' pool");
+    let memory = Memory::new(1 << 20);
+    memory::wrap(memory.at as usize, memory.len);
+    let base = memory.at as u64;
+    let (vb, ib) = (0x1000usize, 0x2000usize);
+    // The unit square's corners, a corner that is not a number and one far out along y.
+    let vertices: [[f32; 3]; 6] = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [1., 1., 0.], [0.5, f32::NAN, 0.], [0.5, 1e8, 0.]];
+    for (k, v) in vertices.iter().flatten().enumerate() {
+        memory.words()[vb / 4 + k] = v.to_bits();
+    }
+    // The square's two triangles, then one with an index past the vertices, one with the NaN corner
+    // and one with the far corner (which, built, would cover the view above the square too).
+    let indices: [u16; 15] = [0, 1, 2, 1, 3, 2, 0, 1, 9, 0, 4, 1, 0, 5, 1];
+    for (k, i) in indices.iter().enumerate() {
+        memory.bytes()[ib + 2 * k..ib + 2 * k + 2].copy_from_slice(&i.to_le_bytes());
+    }
+    let (bottom, top) = (base + 0xF_0000, base + 0xF_1000);
+    let geometry = Geometry {
+        described: Described { flags: 1, index_format: 57, vertex_format: 6, transform: 0, indices: indices.len() as u32, vertices: vertices.len() as u32, ib: base + ib as u64, vb: base + vb as u64, stride: 12, swap: false },
+        vertex_len: 12 * vertices.len() as u64,
+        index_len: 2 * indices.len() as u64,
+        transform: None,
+    };
+    let mut d = [0u32; 16];
+    for k in [0, 5, 10] {
+        d[k] = 1.0f32.to_bits();
+    }
+    d[12] = 0x77 | 0xFF << 24;
+    d[14] = bottom as u32;
+    d[15] = (bottom >> 32) as u32;
+    let counts = m.new_buffer(1 << 16).expect("a buffer");
+    let mut s = Stream::default();
+    let (kept, _pins) = memory::collecting(|| {
+        let mut kept = rt::record_jobs(m, &mut s, vec![Job { dest: bottom, top: false, flags: 0, count: 1, geometries: vec![geometry], instances: Vec::new() }], false);
+        kept.extend(rt::record_jobs(m, &mut s, vec![Job { dest: top, top: true, flags: 0, count: 1, geometries: Vec::new(), instances: vec![d] }], false));
+        kept
+    });
+    // SAFETY: the buffer's own first two dwords; no GPU work is on it.
+    unsafe { (counts.cpu as *mut u32).write_bytes(0, 2) };
+    // 256x256 rays straight down over the square from -0.5 to 1.5: a quarter meet the unit square.
+    s.rt_view(rt::structure(top).expect("a top level").object.handle, Some((counts.handle, 0)), [256, 256], [0.5, 0.5, 1.0, 10.0, -1.0, 1.0]);
+    let serial = m.submit(&mut s).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(20)) >= serial, "the GPU did not finish");
+    assert_eq!(m.errors(), 0);
+    // SAFETY: as above; the GPU is done.
+    let hits = unsafe { (counts.cpu as *const u32).read_volatile() };
+    let built = rt::structure(bottom).expect("the bottom level");
+    let copy = built.positions.as_ref().expect("its copy").at();
+    assert_eq!(rt::positions_read(copy, 3), [1, 0, 5], "the copy's header: one geometry of five triangles");
+    let copied = rt::positions_read(copy + 12, 45);
+    for (t, corners) in indices.chunks(3).enumerate() {
+        for (c, &v) in corners.iter().enumerate() {
+            let got = &copied[9 * t + 3 * c..9 * t + 3 * c + 3];
+            if t < 2 {
+                assert_eq!(got, vertices[usize::from(v)].map(f32::to_bits), "triangle {t} corner {c}");
+            } else {
+                assert_eq!(got, [0x7fc0_0000; 3], "triangle {t} corner {c} is inactive");
+            }
+        }
+    }
+    println!("{name}: {hits} hits of 65536");
+    assert!(hits.abs_diff(65536 / 4) <= 600, "only the unit square is hit: {hits} hits");
+    drop(built);
+    drop(kept);
+    rt::end_for_test(base + 0xF_0000, base + 0xF_2000);
     memory::unwrap(memory.at as usize, 0);
     m.release(counts.handle);
 }

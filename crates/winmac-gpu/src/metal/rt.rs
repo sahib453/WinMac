@@ -326,10 +326,14 @@ pub(crate) fn positions_read(at: u64, dwords: usize) -> Vec<u32> {
     unsafe { std::slice::from_raw_parts(p.buffer.at.add(at as usize).cast::<u32>(), dwords) }.to_vec()
 }
 
-/// A bottom level's copy: its range taken, its header written, and one pass a geometry recorded
-/// into `stream`. `None` without room (counted): its instances get
-/// [`NONE`], and a replacement takes such a hit as one with no positions.
-fn write_copy(pool: &Pool, stream: &mut Stream, p: &Placed, unmapped: Handle) -> Option<Arc<Range>> {
+/// A bottom level's copy, its range taken before the structure is sized: the build reads its
+/// triangles from the copy, so `p`'s words become the copy's (each geometry's triangles as
+/// unindexed float3 at its place in the copy, with no transform: the copy has it applied), and
+/// the same layout reaches the size query, the build and any refit. Returns the range and the
+/// title's words, from which [`write_copy`] records the passes. `None` without room (counted):
+/// the structure is built from the title's buffers, its instances get [`NONE`], and a
+/// replacement takes such a hit as one with no positions.
+fn reserve_copy(pool: &Pool, p: &mut Placed) -> Option<(Range, Vec<RtGeometry>)> {
     let geometries = p.words.len() as u64;
     let header = 4 * (geometries + 2);
     let len = (header + 36 * p.triangles).next_multiple_of(16);
@@ -345,11 +349,30 @@ fn write_copy(pool: &Pool, stream: &mut Stream, p: &Placed, unmapped: Handle) ->
         s.triangles += p.triangles;
         at
     };
-    let range = Arc::new(Range { at, len, triangles: p.triangles, stale: std::sync::atomic::AtomicBool::new(false) });
-    let mut head = Vec::with_capacity(geometries as usize + 2);
+    let range = Range { at, len, triangles: p.triangles, stale: std::sync::atomic::AtomicBool::new(false) };
+    let source = p.words.clone();
+    let mut offset = at + header;
+    for w in &mut p.words {
+        if w[7] != 0 {
+            let bytes = 36 * w[7];
+            *w = [pool.buffer.handle(), offset, 12, FLOAT3, 0, 0, 0, w[7], w[8], 0, 0, bytes, 0];
+            offset += bytes;
+        }
+    }
+    Some((range, source))
+}
+
+/// A reserved copy's header written, and one pass a geometry of the title's words (`source`)
+/// recorded into `stream`: the pass resolves the title's addresses, decodes, applies the
+/// geometry's transform and writes a triangle it cannot build inactive (the bridge's
+/// rt_positions). The build then reads only the pool, so it needs none of `p`'s fix-ups.
+fn write_copy(pool: &Pool, stream: &mut Stream, p: &mut Placed, unmapped: Handle, range: &Range, source: &[RtGeometry]) {
+    let (at, geometries) = (range.at, source.len());
+    let header = 4 * (geometries as u64 + 2);
+    let mut head = Vec::with_capacity(geometries + 2);
     head.push(geometries as u32);
     let mut first = 0u64;
-    for (i, words) in p.words.iter().enumerate() {
+    for (i, words) in source.iter().enumerate() {
         head.push(first as u32);
         if words[7] > 0 {
             stream.rt_positions((pool.buffer.handle(), at), header, first, p.job.geometries[i].described.vertices, unmapped, words);
@@ -364,7 +387,7 @@ fn write_copy(pool: &Pool, stream: &mut Stream, p: &Placed, unmapped: Handle) ->
     head.push(first as u32);
     // SAFETY: the range's own first bytes in the pool, which no pass writes (they write from `header` on).
     unsafe { std::ptr::copy_nonoverlapping(head.as_ptr().cast::<u8>(), pool.buffer.at.add(at as usize), 4 * head.len()) };
-    Some(range)
+    p.fixes.clear();
 }
 
 /// The layer's record of a Metal structure, by its name in [`MAP`].
@@ -448,6 +471,8 @@ pub(crate) enum Kept {
     Built(Arc<Built>),
     /// A structure the list builds, refits or copies into.
     Building(Arc<Built>),
+    /// A copy whose pass is on the list though its structure was not built.
+    Positions(Arc<Range>),
     Buffer(Arc<Buffer>),
 }
 
@@ -1112,6 +1137,8 @@ fn answer(stream: &mut Stream, asks: &[(u64, u64)], written: &mut Vec<u64>) -> V
 /// decoded), or a top level of `count` instances. `None` without the device or its ray tracing.
 pub(crate) fn prebuild_sizes(top: bool, flags: u32, count: u32, described: &[crate::rt::Described]) -> Option<[u64; 3]> {
     let m = super::metal()?;
+    // With the pool, a bottom level is built from its copy (`reserve_copy`): unindexed float3.
+    let packed = !top && positions_on();
     let words: Vec<RtGeometry> = described
         .iter()
         .map(|d| {
@@ -1122,8 +1149,9 @@ pub(crate) fn prebuild_sizes(top: bool, flags: u32, count: u32, described: &[cra
             } else {
                 d.indices / 3
             };
-            let (stride, format) = if d.vertex_format == 16 { (12, FLOAT3) } else { (d.stride, attribute(d.vertex_format).unwrap_or(FLOAT3)) };
+            let (stride, format) = if packed || d.vertex_format == 16 { (12, FLOAT3) } else { (d.stride, attribute(d.vertex_format).unwrap_or(FLOAT3)) };
             let kind = match d.index_format {
+                _ if packed => 0,
                 0 => 0,
                 42 => 2,
                 _ => 1,
@@ -1310,6 +1338,12 @@ fn record_batch(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydrate: bool,
             None => placed.push(p),
         }
     }
+    // The copies' ranges, before sizing: a bottom level with one is sized and built from it.
+    let pool = pool();
+    let reserved: Vec<_> = placed
+        .iter_mut()
+        .map(|p| pool.filter(|_| !p.job.top && p.triangles > 0).and_then(|pool| reserve_copy(pool, p)))
+        .collect();
     // The device's sizes, one call for the call's structures. A bottom level with no triangle
     // is not built: the stand-in is named in its place.
     let mut descs: Vec<RtDesc> = placed
@@ -1365,12 +1399,13 @@ fn record_batch(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydrate: bool,
         kept.push(Kept::Buffer(d.buffer));
     }
     // The copies of the bottom levels' positions, after the decode passes whose output they read.
-    let pool = pool();
     let copies: Vec<Option<Arc<Range>>> = placed
-        .iter()
-        .map(|p| match pool {
-            Some(pool) if !p.job.top && p.triangles > 0 => write_copy(pool, stream, p, unmapped),
-            _ => None,
+        .iter_mut()
+        .zip(reserved)
+        .map(|(p, reserved)| {
+            let (range, source) = reserved?;
+            write_copy(pool?, stream, p, unmapped, &range, &source);
+            Some(Arc::new(range))
         })
         .collect();
     let mut sized = descs.into_iter();
@@ -1438,6 +1473,10 @@ fn record_batch(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydrate: bool,
             None => match (desc.size > 0).then(|| Object::new(m, desc.size)).flatten() {
                 Some(o) => o,
                 None => {
+                    // Its copy's pass is on the list already: the range stays the list's until it has run.
+                    if let Some(r) = copy {
+                        kept.push(Kept::Positions(r));
+                    }
                     count(C_NO_MEMORY, 1);
                     ended(job.dest);
                     continue;

@@ -5993,8 +5993,13 @@ static id<MTLComputePipelineState> rt_decode_pipeline(u64 pass)
 // threads step over them), 36 bytes each at `area` + 36 (`first` + t) of the copy: its three vertices' float3 in the
 // order of its indices, after the geometry's 3x4 transform. A vertex is decoded as the build reads its format (here
 // by MTLAttributeFormat, the number the build is given): UNORM n / (2^b - 1), SNORM max(n / (2^(b-1) - 1), -1), a
-// two-component format's z 0. An index past the vertices reads the last vertex. Added here: the copy's header is
-// written on the CPU by the caller, and a read past a source's `limit` words gives 0 (as rt_decode).
+// two-component format's z 0. Added here: the copy's header is written on the CPU by the caller, and a read past a
+// source's `limit` words gives 0 (as rt_decode). The bottom level is built from this copy (rt.rs), so a triangle that
+// cannot be built is written inactive: all nine words quiet NaN, which Metal leaves out of the hierarchy, keeping
+// every other triangle's index. That is one with an index past the vertices, a corner that is not finite or 2^24 or
+// more from the origin after the transform (where float32 no longer resolves a metre: a corrupt or unwritten vertex),
+// or a source that is gone or too short (as the direct build leaves such a geometry with no triangle). A triangle
+// collapsed to the origin instead would stay active and stretch the hierarchy's boxes toward it.
 struct rt_positions_args { uint32_t triangles, first, area, format, stride, vertices, vbias, vlimit, index_size, ibias, ilimit, transform; };
 static const char *const RT_POSITIONS_SOURCE =
     "#include <metal_stdlib>\n"
@@ -6040,8 +6045,12 @@ static const char *const RT_POSITIONS_SOURCE =
     "                         device uint *out [[buffer(3)]], constant Args &a [[buffer(4)]], uint t [[thread_position_in_grid]]) {\n"
     "    if (t >= a.triangles) return;\n"
     "    uint at = (a.area + 36u * (a.first + t)) >> 2;\n"
+    "    float3 corners[3];\n"
+    "    bool invalid = a.vlimit == 0u || (a.index_size != 0u && a.ilimit == 0u);\n"
     "    for (uint c = 0u; c < 3u; c++) {\n"
-    "        float3 p = vertex_at(vb, a, index_of(ib, a, 3u * t + c));\n"
+    "        uint v = index_of(ib, a, 3u * t + c);\n"
+    "        invalid |= v >= a.vertices;\n"
+    "        float3 p = vertex_at(vb, a, v);\n"
     "        if (a.transform != 0u) {\n"
     "            float3 q;\n"
     "            q.x = dot(float3(tf[0], tf[1], tf[2]), p) + tf[3];\n"
@@ -6049,9 +6058,15 @@ static const char *const RT_POSITIONS_SOURCE =
     "            q.z = dot(float3(tf[8], tf[9], tf[10]), p) + tf[11];\n"
     "            p = q;\n"
     "        }\n"
-    "        out[at + 3u * c] = as_type<uint>(p.x);\n"
-    "        out[at + 3u * c + 1u] = as_type<uint>(p.y);\n"
-    "        out[at + 3u * c + 2u] = as_type<uint>(p.z);\n"
+    // The exponent bits: NaN, infinity and finite values of 2^24 or more all fail.
+    "        invalid |= any((as_type<uint3>(p) & 0x7fffffffu) >= 0x4b800000u);\n"
+    "        corners[c] = p;\n"
+    "    }\n"
+    "    for (uint c = 0u; c < 3u; c++) {\n"
+    "        uint3 w = invalid ? uint3(0x7fc00000u) : as_type<uint3>(corners[c]);\n"
+    "        out[at + 3u * c] = w.x;\n"
+    "        out[at + 3u * c + 1u] = w.y;\n"
+    "        out[at + 3u * c + 2u] = w.z;\n"
     "    }\n"
     "}\n";
 static id<MTLComputePipelineState> rt_positions_pipeline(void)
@@ -8245,11 +8260,17 @@ static NTSTATUS submit(void *p)
                 const u64 *g = o + 6;
                 id<MTLComputePipelineState> pp = rt_positions_pipeline();
                 u64 ptriangles = g[7];
-                if (!pp || !ptriangles || !g[0] || !o[4]) break;
+                if (!ptriangles) break;
+                // The build reads the copy: a pass left out would leave it stale. With no vertices every triangle
+                // is written inactive.
+                if (!pp || !g[0]) { ok = 0; break; }
                 __unsafe_unretained id<MTLBuffer> pvb = OBJ(g[0]), pib = (g[6] && g[4]) ? OBJ(g[4]) : nil, ppool = OBJ(o[0]);
                 if (o[1] % 16 || o[2] % 4 || o[1] + o[2] + 36 * (o[3] + ptriangles) > ppool.length || g[1] >= pvb.length || (pib && g[5] >= pib.length)) { ok = 0; break; }
                 // Title memory that is no longer mapped is read as zeros, as a decode pass reads it.
                 int pgone = o[5] && (g[0] == o[5] || (pib && g[4] == o[5]));
+                // As the direct build refuses a source shorter than the geometry's bytes (rt_emptied): its triangles
+                // are written inactive.
+                pgone |= g[11] > pvb.length - g[1] || (g[6] && (!pib || g[12] > pib.length - g[5]));
                 u64 pvat = g[1] & ~15ull, piat = g[5] & ~15ull;
                 u64 pvlimit = pgone ? 0 : (pvb.length - pvat) / 4, pilimit = (pgone || !pib) ? 0 : (pib.length - piat) / 4;
                 struct rt_positions_args pa = { (uint32_t)ptriangles, (uint32_t)o[3], (uint32_t)o[2], (uint32_t)g[3], (uint32_t)g[2], (uint32_t)o[4],
