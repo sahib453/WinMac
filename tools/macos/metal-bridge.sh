@@ -1950,12 +1950,15 @@ static BOOL picture_fit_enabled(void)
     return !value || strcmp(value, "0") != 0;
 }
 
-// Fit the 16:9 picture to the drawable so this also works in Wine's borderless fullscreen.
-static MTLViewport picture_viewport(NSUInteger width, NSUInteger height, BOOL fit)
+// Fit the picture to the drawable keeping its own shape, so this also works in Wine's borderless fullscreen. The
+// shape is the presented texture's (`pw` x `ph`): a 16:10 or ultrawide output (WINMAC_OUTPUT=1920x1200) fills a
+// screen of its shape instead of being squeezed into 16:9. 0 for either: 16:9.
+static MTLViewport picture_viewport(NSUInteger width, NSUInteger height, BOOL fit, NSUInteger pw, NSUInteger ph)
 {
+    if (!pw || !ph) { pw = 16; ph = 9; }
     double w = width, h = height;
-    if (fit && width * 9 > height * 16) w = fmax(1, floor(h * 16 / 9));
-    if (fit && width * 9 < height * 16) h = fmax(1, floor(w * 9 / 16));
+    if (fit && (double)width * ph > (double)height * pw) w = fmax(1, floor(h * pw / ph));
+    if (fit && (double)width * ph < (double)height * pw) h = fmax(1, floor(w * ph / pw));
     return (MTLViewport){ floor((width - w) / 2), floor((height - h) / 2), w, h, 0, 1 };
 }
 
@@ -2306,7 +2309,9 @@ static NTSTATUS present(void *p)
         }
         id<MTLTexture> target = drawable.texture;
         BOOL fit = picture_fit_enabled();
-        MTLViewport viewport = picture_viewport(target.width, target.height, fit);
+        id<MTLTexture> picture = a->texture ? OBJ(a->texture) : nil;
+        NSUInteger picture_w = picture.width, picture_h = picture.height;
+        MTLViewport viewport = picture_viewport(target.width, target.height, fit, picture_w, picture_h);
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = target;
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
@@ -2579,7 +2584,7 @@ static NTSTATUS present(void *p)
                                 ipass.colorAttachments[0].storeAction = MTLStoreActionStore;
                                 ipass.colorAttachments[0].loadAction = fit ? MTLLoadActionClear : MTLLoadActionDontCare;
                                 if (fit) ipass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
-                                MTLViewport iviewport = picture_viewport(itarget.width, itarget.height, fit);
+                                MTLViewport iviewport = picture_viewport(itarget.width, itarget.height, fit, picture_w, picture_h);
                                 // The made frame goes through the spatial scaler as the real one does below
                                 // (WINMAC_METAL_PRESENT_FILTER=metalfx). Drawn nearest, every other frame was
                                 // scaled another way than the real ones.

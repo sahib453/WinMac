@@ -256,6 +256,19 @@ RAYS=compute WINMAC_OUTPUT=1280x720 tools/macos/repro-native.sh "/path/to/<title
 | 1280x720 output, 853x480 rendered (two warm runs) | 24.6 (24.4), 24.4 (24.1) | 40 |
 | 1920x1080 output, 1280x720 rendered (the title's own; three runs) | 18.5 on average (16.2) | 53 |
 
+A size that is not 16:9 (640..=7680 by 360..=4320, `crates/winmac-ultrawide`) suits Mac screens. Full screen on a MacBook with a camera notch keeps to the area below it, which is 16:10 on every notched model, and the M1 MacBook Air and the 13-inch MacBook Pro have 16:10 panels, so a 16:10 output such as `WINMAC_OUTPUT=1920x1200` fills each of them with the picture fit on (`WINMAC_METAL_ASPECT_16_9`, below), where 1920x1080 leaves bars above and below. The full-screen drawable is the size in points with `WINMAC_METAL_RETINA=0`, in pixels with `1`:
+
+| Mac (M1 to M5) | Panel | Default "looks like" | Full screen below the camera, points (pixels) | Output that fills it |
+|---|---|---|---|---|
+| MacBook Air 13" (M1), MacBook Pro 13" (M1, M2) | 2560x1600 | 1440x900 | 1440x900 (2880x1800), no notch | 1920x1200, 1440x900 |
+| MacBook Air 13" (M2 to M5) | 2560x1664 | 1470x956 | 1470x918 (2940x1836) | 1920x1200, 1470x918 |
+| MacBook Air 15" (M2 to M5) | 2880x1864 | 1710x1107 | about 1710x1069 | 1920x1200, 1710x1068 |
+| MacBook Pro 14" (M1 Pro and later) | 3024x1964 | 1512x982 | 1512x945 (3024x1890) | 1920x1200, 1512x945 |
+| MacBook Pro 16" (M1 Pro and later) | 3456x2234 | 1728x1117 | 1728x1080 (3456x2160) | 1920x1200, 1728x1080 |
+| iMac 24" (M1, M3, M4) | 4480x2520 | 2240x1260 | 2240x1260, no notch | the title's own 1920x1080 |
+
+Another "looks like" size moves the drawable with it (1710x1112 on the 13-inch Air gives 1710x1074 below the camera); a 16:10 output then leaves at most a few pixels of bar. Measured on a 16 GB M5 MacBook Air 13" at 1710x1112: `WINMAC_OUTPUT=1470x918`, full screen, `WINMAC_METAL_RETINA=0`, drew 1710x1074 with 3-pixel bars above and below (`tools/macos/tests/picture-viewport.sh` holds every row). An external display is fitted the same way, in the output's shape.
+
 The first starts at a new size translate shaders again (about 4,200 programs over two starts at 1280x720 here). The first of them stopped by itself about a minute into play: the title's own hang check, which ends the title when frames stall that long while shaders are translated. Start it again; `WINMAC_NO_HANG_WATCHDOG=1` turns that check off.
 
 It changes the title's code at load (`crates/winmac-loader/src/resolution.rs`), at places built in for the supported build, or named by a **title profile**'s `[resolution]` in their place (`docs/asset-policy.md`). Every place is compared before anything is written: on another build the run says `resolution not applied` and the title keeps its own size. The section, every offset an RVA in the executable and every `bytes` what is there in your copy:
@@ -400,7 +413,7 @@ If memory is tight or textures turn to coloured noise:
 | `WINMAC_METAL_ERROR_ENCODERS` | `0` | Set to `1` to log faulted encoders. Compute notes show depth copy modes and direct or indirect pipeline handle changes followed by @ and a command stream word offset. Notes are length limited. An encoder can contain several programs. |
 | `WINMAC_METAL_RETINA` | `1` | Draws at the display's own pixels. `0` if you get a black window |
 | `WINMAC_METAL_PRESENT_FILTER` | `nearest` | `linear` or `metalfx` scaling to the window |
-| `WINMAC_METAL_ASPECT_16_9` | `1` | **Graphics → Aspect ratio** applies on the next launch. **Fit 16:9** keeps the picture centered in windowed and fullscreen modes with black bars where needed. **Stretch to fill** (`0`) uses the entire window, which can distort the picture. |
+| `WINMAC_METAL_ASPECT_16_9` | `1` | **Graphics → Aspect ratio** applies on the next launch. **Fit** keeps the picture centered in windowed and fullscreen modes in its own shape (16:9, or the 16:10 or ultrawide `WINMAC_OUTPUT` asked for), with black bars only where the window's shape differs. **Stretch to fill** (`0`) uses the entire window, which can distort the picture. |
 | `WINMAC_METAL_FPS_OVERLAY` | on | `0` hides the counter; `WINMAC_METAL_HUD_SCALE=1..6` sizes it |
 | `WINMAC_METAL_NO_APP_NAP` | `1` | Keeps macOS App Nap away from the game's process only |
 | `WINMAC_METAL_CPU_TIMES` | unset | Set to `1` for five-second bridge reports. GPU intervals include MetalFX and presentation. “Before commit” is the part of idle time before the CPU submitted the next buffer. Pacing and loading can contribute. Scratch savings count cumulative requests, not resident memory. Unset to disable. |
