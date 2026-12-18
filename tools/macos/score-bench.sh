@@ -3,9 +3,19 @@
 #   tools/macos/score-bench.sh <bench log>        (DETAIL=1 also prints every window)
 set -eu
 LC_ALL=C; export LC_ALL
+rows=$(mktemp)
+trap 'rm -f "$rows"' EXIT
+status=0
 for log in "$@"; do
-  sed 's/\x1b\[[0-9;]*m//g' "$log" | grep 'metal frame summary' | sed -n 's/.* fps=\([0-9.]*\).*frame_ms=\([0-9.]*\).*gpu_ms=\([0-9.]*\).*/\1 \2 \3/p' |
-  LC_ALL=C awk -v name="$(basename "$log")" -v detail="${DETAIL:-}" '
+  # Check extraction separately: a POSIX pipeline only reports the last command's status.
+  if [ ! -f "$log" ] || [ ! -r "$log" ]; then
+    printf 'score-bench: cannot read %s\n' "$log" >&2
+    status=1
+    continue
+  fi
+  if ! sed -n 's/\x1b\[[0-9;]*m//g
+    /metal frame summary/s/.* fps=\([0-9.]*\).*frame_ms=\([0-9.]*\).*gpu_ms=\([0-9.]*\).*/\1 \2 \3/p' < "$log" > "$rows" ||
+    ! result=$(awk -v name="${log##*/}" -v detail="${DETAIL:-}" '
     { f[NR] = $1; fm[NR] = $2; g[NR] = $3; sum += $1 }
     END {
       n = NR; if (!n) { print name ": no data"; exit }
@@ -15,5 +25,11 @@ for log in "$@"; do
       med = (n % 2) ? s[(n + 1) / 2] : (s[n / 2] + s[n / 2 + 1]) / 2
       printf "%s: n=%d min=%.1f p5=%.1f p10=%.1f med=%.1f mean=%.1f >=20:%.0f%% >=25:%.0f%% >=30:%.0f%%\n", name, n, s[1], s[int(n * .05) + 1], s[int(n * .1) + 1], med, sum / n, 100 * a / n, 100 * b / n, 100 * c / n
       if (detail) for (i = 1; i <= n; i++) printf "%d s  %.2f fps  frame %.1f ms  gpu %.1f ms\n", i * 5, f[i], fm[i], g[i]
-    }'
+    }' < "$rows"); then
+    printf 'score-bench: failed to process %s\n' "$log" >&2
+    status=1
+    continue
+  fi
+  printf '%s\n' "$result"
 done
+exit "$status"
