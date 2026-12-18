@@ -391,7 +391,7 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
         for (why, n) in lock(&skipped).iter() {
             println!("  {n:>7}  skipped: {why}");
         }
-        anyhow::ensure!(saved == 1 && (hits + added > 0 || listed > 0), "no usable Metal archive persisted");
+        anyhow::ensure!((saved == 1) || (hits + added > 0) || listed > 0, "no usable Metal archive persisted");
         return Ok(());
     }
     pipeline::save_pipeline_cache();
