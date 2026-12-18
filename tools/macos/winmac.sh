@@ -152,6 +152,12 @@ if [ "${1:-}" = run ] && [ "${2:-}" = --execute ] && [ "${WINMAC_GPU:-}" = metal
         *) echo "Expected WINMAC_PREWARM=auto, 0, 1, only or recent" >&2; exit 2 ;;
     esac
 fi
+# WINMAC_APP=1 runs the title as its own macOS app, target/<WINMAC_APP_NAME>.app
+# (default "WinMac Game"; tools/macos/game-app.sh): its own Dock icon and name,
+# and an app that permission lists and automation tools can name.
+if [ "${WINMAC_APP:-0}" = 1 ]; then
+    WINE=$(sh tools/macos/game-app.sh "$WINE" "${WINMAC_APP_NAME:-WinMac Game}")
+fi
 set --  "$WINE" "$target_dir/$TARGET/release/winmac.exe" "$@"
 if [ "${WINMAC_METAL:-0}" = 1 ]; then
     cargo build --quiet --release -p winmac-metal-host --target x86_64-apple-darwin
