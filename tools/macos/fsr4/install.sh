@@ -6,9 +6,9 @@
 # graphs every WINMAC_FSR4_MODE needs with the port's own tools, checks each on the GPU and builds the bridge in
 # target/metal-fsr4, which notes the folder in target/metal-fsr4/fsr4-root for the launchers.
 # An install of the v3.2 release from before (in ~/Library/Application Support/fsr4-native-macos, where the port's
-# own app keeps its files too, or in WinMac/fsr4-native-macos-v3.2) keeps working as it is, with the modes it had.
-# This script moves it to v4.7 when it is run again, and changes nothing until every step before the bridge is
-# done. WINMAC_FSR4_PORT=3.2 keeps (or installs) the v3.2 release instead.
+# own app keeps its files too, or in WinMac/fsr4-native-macos-v3.2) can be validated in place.
+# Run this script to validate an older installation. It installs v4.7 by default.
+# WINMAC_FSR4_PORT=3.2 keeps (or installs) the v3.2 release instead.
 # Safe to run again: a folder that is there already is kept, and only what is missing is made.
 # Needs macOS 26 or newer, Xcode's Metal toolchain (xcodebuild -downloadComponent MetalToolchain), Python 3, Rosetta
 # and the Windows compiler setup.sh installs. Nothing here is from the game. The model data is AMD's, as that
@@ -40,6 +40,19 @@ xcrun -f metal >/dev/null 2>&1 || { echo "fsr4: Xcode's Metal toolchain is missi
 if pgrep -f 'winmac[.]exe run' >/dev/null; then echo "fsr4: quit the game first" >&2; exit 1; fi
 
 case "$root" in /*) ;; *) echo "fsr4: WINMAC_FSR4_ROOT must be an absolute path" >&2; exit 1;; esac
+bridge="$repo/target/metal-fsr4"
+lock="$bridge/.install-lock"
+mkdir -p "$bridge"
+if ! mkdir "$lock"; then
+    echo "fsr4: cannot acquire the install lock ($lock)" >&2
+    exit 1
+fi
+tmp=
+trap 'if [ -n "$tmp" ]; then rm -rf "$tmp"; fi; rm -f "$lock/validated-modes" "$lock/fsr4-root"; rmdir "$lock"' EXIT
+trap 'exit 1' HUP INT TERM
+# A failed or interrupted revalidation must not leave the previous results active.
+rm -f "$bridge/validated-modes"
+
 if [ -d "$root/src" ]; then
     # Said here, before a minute of compiling inside a folder that is not this script's to change.
     if ! supported "$root"; then
@@ -53,7 +66,6 @@ if [ -d "$root/src" ]; then
     fi
 else
     tmp=$(mktemp -d)
-    trap 'rm -rf "$tmp"' EXIT
     echo "fsr4: downloading the port's v$port release ($size MB) into $root"
     curl -fL --retry 3 -o "$tmp/fsr4.zip" "$url"
     [ "$(shasum -a 256 "$tmp/fsr4.zip" | cut -d' ' -f1)" = "$sha" ] || { echo "fsr4: the download does not match its checksum" >&2; exit 1; }
@@ -99,26 +111,38 @@ if [ -f tools/fsr412/rg_heads_weights.py ] && [ -f src/fsr41x/fsr41x_reduced_gri
 fi
 
 cd "$repo"
-passed=0
+set --
+total=0
 for mode in $modes; do
-    if WINMAC_FSR4_ROOT="$root" WINMAC_FSR4=1 WINMAC_FSR4_MODE="$mode" sh "$here/smoke.sh" >/dev/null 2>"$repo/target/fsr4-smoke.log"; then
+    total=$((total + 1))
+    log="target/fsr4-smoke-$mode.log"
+    if WINMAC_FSR4_ROOT="$root" WINMAC_FSR4=1 WINMAC_FSR4_MODE="$mode" sh "$here/smoke.sh" >"$log" 2>&1; then
         echo "fsr4: $mode runs on this GPU"
-        passed=$((passed + 1))
+        set -- "$@" "$mode"
     else
-        echo "fsr4: $mode failed its check (target/fsr4-smoke.log); MetalFX temporal upscales if it is chosen" >&2
+        echo "fsr4: $mode failed its check ($log); MetalFX temporal upscales if it is chosen" >&2
     fi
 done
-if [ "$passed" = 0 ]; then
-    # Nothing to switch to: say why instead of building a bridge and calling it ready.
-    tail -n 5 "$repo/target/fsr4-smoke.log" >&2 || true
+if [ "$#" -eq 0 ]; then
     echo "fsr4: no model passed its check on this Mac, so FSR 4 is not set up; MetalFX temporal upscales as before" >&2
     exit 1
 fi
-WINMAC_FSR4_ROOT="$root" WINMAC_BUILD_FSR4=1 sh "$repo/tools/macos/metal-bridge.sh" "$repo/target/metal-fsr4" "$cc"
-# The bridge reads this folder at run time: the launchers and the updater take it from here.
-printf '%s\n' "$root" > "$repo/target/metal-fsr4/fsr4-root"
+WINMAC_FSR4_ROOT="$root" WINMAC_BUILD_FSR4=1 sh "$repo/tools/macos/metal-bridge.sh" "$bridge" "$cc"
+if [ ! -s "$bridge/x86_64-unix/winmac_metal.so" ] || [ ! -s "$bridge/x86_64-windows/winmac_metal.dll" ]; then
+    echo "fsr4: the bridge build did not produce both bridge files" >&2
+    exit 1
+fi
+# Keep the runtime note for launchers and the updater. Publish the validation record last.
+printf '%s\n' "$root" > "$lock/fsr4-root"
+mv "$lock/fsr4-root" "$bridge/fsr4-root"
+printf '%s\n' "$root" "$@" > "$lock/validated-modes"
+mv "$lock/validated-modes" "$bridge/validated-modes"
 case " $modes " in *" lite-rg "*) ;; *) echo "fsr4: this is the port's v3.2 release, without the reduced-grid modes (lite-rg, full-rg) of v4.7" ;; esac
 # A copy from before stays where it is: the other folder may be the port's own app's.
 old="$HOME/Library/Application Support/WinMac/fsr4-native-macos-v3.2"
 if [ "$root" != "$old" ] && [ -d "$old" ]; then echo "fsr4: the v3.2 copy in $old is not used any more and can be deleted (about 120 MB)"; fi
-echo "fsr4: ready. WinMac.app uses it by default (on M1 to M4 it costs more GPU time than on M5; Graphics, Upscaler has MetalFX temporal). On the command line put WINMAC_FSR4=1 in front of a launcher."
+if [ "$#" -eq "$total" ]; then
+    echo "fsr4: ready. WinMac.app uses it by default (on M1 to M4 it costs more GPU time than on M5; Graphics, Upscaler has MetalFX temporal). On the command line put WINMAC_FSR4=1 in front of a launcher."
+else
+    echo "fsr4: $# of $total modes passed validation. Only those modes are available."
+fi
