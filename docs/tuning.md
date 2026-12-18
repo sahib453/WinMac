@@ -47,7 +47,7 @@ Each change takes effect at once and is written at once to `settings.ini`. `defa
 | Frame generation | off, on | MetalFX frame interpolation, macOS 26 or newer. Doubles the frames shown; fast pans show streaks at the edges |
 | FG motion clean-up | off, on | Mended motion vectors for frame generation: less flicker behind fast-moving things |
 | Window scaling | nearest, linear, metalfx | How the picture is scaled to the window |
-| Frame-rate counter | off, on | The counter at the top: fps, frame time, CPU, memory, Metal pipeline progress, `FG` when frame generation runs |
+| Frame-rate counter | off, on, detail | The counter at the top: fps, frame time, CPU, memory, Metal pipeline progress, `FG` when frame generation runs |
 
 What frame generation costs: on a 24 GB M5 Pro standing in the city (1920x1080 output, a 3008x1632 window,
 one 100 s run each), frame generation took about 2.4 ms of GPU time for each real frame (32.7 ms with it off,
@@ -383,7 +383,7 @@ If memory is tight or textures turn to coloured noise:
 | `WINMAC_METAL_RETINA` | `1` | Draws at the display's own pixels. `0` if you get a black window |
 | `WINMAC_METAL_PRESENT_FILTER` | `nearest` | `linear` or `metalfx` scaling to the window |
 | `WINMAC_METAL_ASPECT_16_9` | `1` | **Graphics → Aspect ratio** applies on the next launch. **Fit 16:9** keeps the picture centered in windowed and fullscreen modes with black bars where needed. **Stretch to fill** (`0`) uses the entire window, which can distort the picture. |
-| `WINMAC_METAL_FPS_OVERLAY` | on | `0` hides the counter; `WINMAC_METAL_HUD_SCALE=1..6` sizes it |
+| `WINMAC_METAL_FPS_OVERLAY` | on | `0` hides the counter. `detail` shows frame pacing, GPU passes, CPU and memory usage and logs samples every 10 seconds. Timing every encoder adds overhead. Select Detailed before launch for program names, or switch live with F10. `WINMAC_METAL_HUD_SCALE=1..6` sizes it |
 | `WINMAC_METAL_NO_APP_NAP` | `1` | Keeps macOS App Nap away from the game's process only |
 | `WINMAC_METAL_CPU_TIMES` | unset | Set to `1` for five-second bridge reports. GPU intervals include MetalFX and presentation. “Before commit” is the part of idle time before the CPU submitted the next buffer. Pacing and loading can contribute. Scratch savings count cumulative requests, not resident memory. Unset to disable. |
 | `WINMAC_METAL_BUFFER_CACHE` | `1` | Keeps buffer view entries per recording thread while nothing moves; `0` off |

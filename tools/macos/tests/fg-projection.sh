@@ -13,6 +13,16 @@ trap 'rm -f "$tmp/test"; rmdir "$tmp"' EXIT
 #define OP(kind, words) ((u64)(kind) | ((u64)(words) << 16))
 int main(void)
 {
+    unsetenv("WINMAC_METAL_FPS_OVERLAY");
+    assert(fps_overlay_env() == 1);
+    setenv("WINMAC_METAL_FPS_OVERLAY", "0", 1);
+    assert(fps_overlay_env() == 0);
+    setenv("WINMAC_METAL_FPS_OVERLAY", "detail", 1);
+    assert(fps_overlay_env() == 3);
+    const u64 times[] = {1000000000, 1010000000, 1040000000};
+    struct detail_pace pace = detail_pace(times, 3, times[2]);
+    assert(pace.ms == 20 && pace.fps == 50 && pace.longest == 30);
+    unsetenv("WINMAC_METAL_FPS_OVERLAY");
     struct graphics_args g = {
         .kind = 1, .samples = 1, .fragment = 1,
         .colors = {MTLPixelFormatRGBA8Unorm}, .blend = {0x78284143}
@@ -82,6 +92,6 @@ int main(void)
 TEST
 } | /usr/bin/clang -mmacosx-version-min=15.0 -fobjc-arc -iquote tools/metal/frame-replay -iquote tools/metal/bridge -x objective-c - \
     tools/metal/bridge/dualsense.m -framework CoreAudio -framework GameController -framework CoreHaptics \
-    -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -o "$tmp/test"
+    -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework IOKit -framework CoreText -o "$tmp/test"
 "$tmp/test"
 echo "Frame projection pass checks passed"

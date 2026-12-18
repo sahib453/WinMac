@@ -193,9 +193,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_counter",
         page: Page::Picture,
         label: "Frame-rate counter",
-        about: "The counter in the window's top left corner, all of it: the frame rate and frame time (with frame generation making frames, the rate shown, marked FG), the Mac's CPU and the program's memory, and while Metal pipelines are being built, how many are pending and done.",
+        about: "On shows frame rate, frame time, CPU, memory and pipeline progress. Detail adds frame pacing and a GPU timing breakdown for reports. Timing each encoder can slow the game.",
         target: Target::FrameCounter,
-        choices: SWITCH,
+        choices: &[c("off", 0.0), c("on", 1.0), c("detail", 3.0)],
         when: When::Now,
     },
     Setting {

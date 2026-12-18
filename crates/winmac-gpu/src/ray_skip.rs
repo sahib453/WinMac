@@ -339,12 +339,30 @@ pub(crate) fn program_name(container: &[u8]) -> Option<String> {
 /// shader container's program name with its hash, when it is first seen, so
 /// that the hashes `WINMAC_METAL_GPU_TIMES` reports can be read as passes.
 pub(crate) fn log_name(stage: &str, hash: &str, container: &[u8]) {
-    if !names_on() {
+    if !names_on() && !detail_asked() {
         return;
     }
     if let Some(name) = program_name(container) {
-        tracing::info!(stage, hash, program = %name, "program first seen");
+        if names_on() {
+            tracing::info!(stage, hash, program = %name, "program first seen");
+        }
+        FOUND.lock().unwrap_or_else(|e| e.into_inner()).insert(hash.to_owned(), name);
     }
+}
+
+/// mac: the names [`log_name`] found, by hash.
+static FOUND: std::sync::Mutex<std::collections::BTreeMap<String, String>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// mac: the name of the program `hash`, or the hash where none is known (names are read from the containers only
+/// with `WINMAC_PROGRAM_NAMES=1` or the detailed counter asked for at the start).
+pub(crate) fn name_or_hash(hash: &str) -> String {
+    FOUND.lock().unwrap_or_else(|e| e.into_inner()).get(hash).cloned().unwrap_or_else(|| hash.to_owned())
+}
+
+/// mac: whether the run starts with the detailed counter (`WINMAC_METAL_FPS_OVERLAY=detail`).
+fn detail_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WINMAC_METAL_FPS_OVERLAY").is_ok_and(|v| matches!(v.trim(), "detail" | "3")))
 }
 
 /// mac: whether `WINMAC_PROGRAM_NAMES=1` is set (a diagnostic).

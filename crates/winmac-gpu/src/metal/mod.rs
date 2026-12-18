@@ -391,6 +391,13 @@ impl Metal {
         Ok(ComputePipeline { handle: a.handle, threads: a.threads })
     }
 
+    /// Tells the bridge which program a compute pipeline is, for its detailed counter.
+    pub(crate) fn name_pipeline(&self, handle: Handle, name: &str) {
+        let mut a = PanelArgs { op: 3, slot: handle, width: name.len() as u64, pixels: name.as_ptr() as u64, ..Default::default() };
+        // SAFETY: the entry's struct; `name` outlives the call, which copies it.
+        unsafe { self.bridge.call(Call::Panel, &mut a) };
+    }
+
     /// A render pipeline from a vertex (or, with `mesh`, a mesh) program and
     /// an optional fragment program, each a DXIL container that carries its
     /// own root signature.

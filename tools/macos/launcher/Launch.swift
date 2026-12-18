@@ -55,7 +55,7 @@ let display = [
     Option("METAL_RETINA", "Retina resolution", "1:On|0:Off", "Try Off if the window stays black."),
     Option("PREWARM", "Shader cache", "1:Rescan before launch|only:Prepare only|0:Off",
            "Prepare shaders before play when needed. Metal builds pipelines during gameplay."),
-    Option("METAL_FPS_OVERLAY", "Frame rate and pipeline progress"),
+    Option("METAL_FPS_OVERLAY", "Frame-rate counter", "1:On|detail:Detailed (for reports)|0:Off", "Detailed shows where the GPU time of a frame goes. Take a screenshot of it for a report."),
     Option("METAL_HUD_SCALE", "Counter size", "1|2|3|4|5|6"),
     Option("SETTINGS_MENU", "In-game settings (F10)")
 ]

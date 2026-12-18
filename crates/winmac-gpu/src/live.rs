@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 pub enum Live {
     /// MetalFX frame interpolation: 0 off, 1 on.
     FrameGeneration = 0,
-    /// The frame-rate counter: 0 off, 1 on.
+    /// The frame-rate counter: 0 off, 1 on, 3 detailed.
     FrameCounter = 1,
     /// The present filter: 0 nearest, 1 linear, 2 MetalFX spatial.
     PresentFilter = 2,

@@ -450,6 +450,7 @@ impl MetalPipeline {
             dump_compute(&shaders[0].hash, &c, host[0].0);
             return match m.compute_pipeline(&c) {
                 Ok(p) => {
+                    m.name_pipeline(p.handle, &crate::ray_skip::name_or_hash(&shaders[0].hash));
                     // With the bridge's GPU times: which program a pipeline it names is.
                     if names_handles() {
                         tracing::info!(handle = format_args!("{:#x}", p.handle), ?shaders, threads = ?p.threads, "metal: compute pipeline made");
