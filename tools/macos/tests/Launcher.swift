@@ -382,6 +382,11 @@ struct LauncherTests {
         let exe = temp.appendingPathComponent("Player's Game.exe")
         try peHeader().write(to: exe)
         var settings = Settings(exe: exe.path, folder: temp.path)
+        precondition(settings.environment["WINMAC_GAME_MODE"] == nil)
+        settings.values["WINMAC_GAME_MODE"] = "1"
+        precondition(settings.environment["WINMAC_GAME_MODE"] == "1")
+        precondition(settings.process(root: repo).environment?["WINMAC_GAME_MODE"] == "1")
+        settings.values.removeValue(forKey: "WINMAC_GAME_MODE")
         precondition(settings.environment["WINMAC_PREWARM"] == nil)
         settings.values["WINMAC_PREWARM"] = "only"
         precondition(settings.process(root: repo).environment?["WINMAC_PREWARM"] == "only")

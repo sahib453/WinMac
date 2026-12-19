@@ -17,6 +17,7 @@ struct Option: Identifiable {
         case "WINMAC_PREWARM": "Automatic (default)"
         case "WINMAC_KEYMAP": "PC (default)"
         case "WINMAC_KEYS": "On (default)"
+        case "WINMAC_GAME_MODE": "Off (default)"
         default: "Default"
         }
     }
@@ -101,6 +102,8 @@ let memoryOptions = [
     Option("METAL_TEX_MIP_DROP", "Texture levels to skip", "0|1|2|3", "Higher values save memory and soften textures."),
     Option("METAL_BUDGET_GB", "Metal budget (GB)", (4...48).map(String.init).joined(separator: "|")),
     Option("METAL_GOVERNOR", "Release unused textures"),
+    Option("GAME_MODE", "macOS Game Mode", "1:On|0:Off",
+           "Starts Wine inside a small games-category stub app so macOS can switch Game Mode on while the game is full screen. Needs macOS 14 or newer. A Dock icon named WinMac Game appears during play."),
     Option("METAL_NO_APP_NAP", "Prevent App Nap"),
     Option("METAL_NO_CACHE", "Bypass shader cache"),
     Option("DIAGNOSTICS", "Build with diagnostics")

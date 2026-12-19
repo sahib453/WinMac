@@ -182,6 +182,8 @@ for arg in "$@"; do
     set -- "$@" "$arg"
     shift
 done
+# Remember before $@ becomes the Wine command line whether this is a run of the title (for WINMAC_GAME_MODE below).
+case "${1:-}" in run) title_run=1 ;; *) title_run=0 ;; esac
 # Warm with the final launch environment, including the selected switch set.
 # Resolve the pack after Wine path conversion using the launcher executable path.
 start_prewarm_window() {
@@ -309,5 +311,10 @@ if [ "${WINMAC_METAL:-0}" = 1 ]; then
     export WINMAC_METAL_BOX="$target_dir/metal-box.txt"
     rm -f "$WINMAC_METAL_BOX" "${WINMAC_METAL_BOX%.txt}.claimed"
     set -- /usr/bin/env DYLD_INSERT_LIBRARIES="$target_dir/x86_64-apple-darwin/release/libwinmac_metal_host.dylib" "$@"
+fi
+# WINMAC_GAME_MODE=1: the title's Wine runs inside a stub app of the games category, so macOS can turn Game Mode
+# on for it (tools/macos/gamemode.sh). Only for a run of the title; translate and the probes start as before.
+if [ "${WINMAC_GAME_MODE:-0}" = 1 ] && [ "$title_run" = 1 ] && [ "$(uname -s)" = Darwin ]; then
+    set -- sh "$ROOT/tools/macos/gamemode.sh" "$@"
 fi
 exec "$@"

@@ -46,6 +46,8 @@ Every launcher ends in `tools/macos/winmac.sh`, which takes `winmac.exe`'s argum
 - `tools/macos/repro-native.sh <exe>` sets `WINMAC_GPU=metal`, the bridge built by `tools/macos/metal-bridge.sh` into `target/metal`, and the Series S profile (`WINMAC_CONSOLE=series-x` for Series X), then calls `play-main-mac.sh`.
 - `tools/macos/bench-native.sh` and `tools/macos/score-bench.sh` time a run; see [REPRODUCE.md](REPRODUCE.md).
 
+`WINMAC_GAME_MODE=1` (launcher: **Performance → macOS Game Mode**) runs Wine through `tools/macos/gamemode.sh`: a small stub app in the games category (`target/WinMac Game.app`) is started by LaunchServices and replaces itself with Wine by `execv()`, so the Wine process carries the games app's identity and macOS can turn Game Mode on while the title is full screen. It is off by default.
+
 [tuning.md](tuning.md) says which launcher to pick and what each setting trades.
 
 ### D3DMetal 4.0 beta 3 or newer
