@@ -180,7 +180,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 36
+#define ABI 37
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -4314,6 +4314,7 @@ enum {
     K_DRAIN = 42,    // WINMAC_DRAIN_BEFORE: commit the command buffer here; 1: and wait until the GPU has run it
     K_RESOLVE = 43,  // ResolveSubresource: multisample texture, slice, level, single-sample texture, slice, level
     K_CLEAR_RECT = 44, // target, first slice, level, slices, type (0 float, 1 unsigned, 2 signed), x|y, w|h, v0|v1, v2|v3
+    K_VISIBILITY = 45, // mode (0 disabled, 1 boolean, 2 counting), visibility buffer handle (0 if disabled), byte offset
  // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
 };
 
@@ -6154,13 +6155,16 @@ static NTSTATUS submit(void *p)
             dd.depthWriteEnabled = NO;
             default_depth = [device newDepthStencilStateWithDescriptor:dd];
         }
-        u64 pass_w = 0, pass_h = 0;
+        u64 pass_w = 0, pass_h = 0, pass_vis_buf = 0;
+#if defined(__aarch64__)
+        u64 vis_mode = 0, vis_off = 0;
+#endif
         MTLRenderPassDescriptor *fg_pass_desc = nil;
         unsigned fg_pipe_writes = 0, fg_draw_writes = 0;
         int fg_pipe_rev_z = -1, fg_draw_rev_z = -1;
 #if defined(__aarch64__)
 #define RESET_RENDER_SPLIT_STATE() do { cur_n_vp = 0; cur_n_sc = 0; memset(cur_rarg_kind, 0, sizeof(cur_rarg_kind)); memset(cur_vb, 0, sizeof(cur_vb)); } while (0)
-#define CLEAR_PASS_O() do { cur_pass_o = NULL; } while (0)
+#define CLEAR_PASS_O() do { cur_pass_o = NULL; vis_mode = 0; vis_off = 0; } while (0)
 #else
 #define RESET_RENDER_SPLIT_STATE() do {} while (0)
 #define CLEAR_PASS_O() do {} while (0)
@@ -6172,7 +6176,7 @@ static NTSTATUS submit(void *p)
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; }
 #define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; \
     if (fg_pass_desc) { fg_pass_note_m3_pass(fg_pass_desc, fg_draw_writes, fg_draw_rev_z); fg_pass_desc = nil; fg_draw_writes = 0; fg_draw_rev_z = -1; } \
-    render = nil; render_dirty = 0; render_need_barrier = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; CLEAR_PASS_O(); RESET_RENDER_CACHE(); }
+    render = nil; render_dirty = 0; render_need_barrier = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; pass_vis_buf = 0; CLEAR_PASS_O(); RESET_RENDER_CACHE(); }
 #define FLUSH_COMPUTE_BARRIER() do { if (compute_need_barrier) { [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]; if (profile_cpu) atomic_fetch_add(&bar_sent, 1); compute_need_barrier = 0; compute_dirty = 0; } } while (0)
 #define FLUSH_RENDER_BARRIER() do { if (render_need_barrier) { [render memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures afterStages:ALL_RENDER beforeStages:ALL_RENDER]; render_need_barrier = 0; render_dirty = 0; } } while (0)
 #define COMPUTE if (compute && compute_conc != want_conc) { END_COMPUTE } \
@@ -7513,6 +7517,20 @@ static NTSTATUS submit(void *p)
                 } else {
                     gt_cur = NULL;
                 }
+                pass_vis_buf = 0;
+#if defined(__aarch64__)
+                vis_mode = 0; vis_off = 0;
+#endif
+                for (u64 i = at + len; i < a->words;) {
+                    u64 h = w[i], l = (h >> 16) & 0xffff, k = h & 0xffff;
+                    if (l == 0 || k == K_END_PASS || k == K_PASS) break;
+                    if (k == K_VISIBILITY && l == 4 && w[i + 1] != 0 && w[i + 2] != 0) {
+                        pass_vis_buf = w[i + 2];
+                        pass.visibilityResultBuffer = OBJ(pass_vis_buf);
+                        break;
+                    }
+                    i += l;
+                }
                 render = [commands renderCommandEncoderWithDescriptor:pass];
                 ENC_LABEL(render, 'R')
                 if (!render) { ok = 0; break; }
@@ -7533,6 +7551,25 @@ static NTSTATUS submit(void *p)
             case K_END_PASS:
                 if (cur_begin) { prev_begin = cur_begin; adj = 1; }
                 END_RENDER
+                break;
+            case K_VISIBILITY:
+                if (len != 4 || !render) { ok = 0; break; }
+                if (pass_vis_buf) {
+                    if (o[0] == 0) {
+                        [render setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+#if defined(__aarch64__)
+                        vis_mode = 0; vis_off = 0;
+#endif
+                    } else if (o[1] == pass_vis_buf) {
+                        MTLVisibilityResultMode vm = (o[0] == 1)
+                            ? MTLVisibilityResultModeBoolean
+                            : MTLVisibilityResultModeCounting;
+                        [render setVisibilityResultMode:vm offset:o[2]];
+#if defined(__aarch64__)
+                        vis_mode = (u64)vm; vis_off = o[2];
+#endif
+                    }
+                }
                 break;
             case K_RENDER_PIPELINE:
                 if (len != 3 || !render) { ok = 0; break; }
