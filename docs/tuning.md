@@ -303,6 +303,7 @@ When `WINMAC_UPSCALER` or a custom render scale is applied without `WINMAC_OUTPU
 | `WINMAC_STEER_RAMP` | on | A / D steering ramps to full lock in about 110 ms; `0` is instant |
 | `WINMAC_STICK_DEADZONE` | `0.15` | A pad's stick dead zone |
 | `WINMAC_PAD_RUMBLE` | `0` | `1` turns XInput rumble on |
+| `WINMAC_SDL_MFI` | on | `0` stops SDL in Wine's HID bus handing pads to Apple GameController, for a Bluetooth pad macOS shows but the game does not (quit Wine first; [macOS reference](macos.md#wine-controllers)) |
 | `WINMAC_PROMPTS` | `auto` with native DualSense input on Metal unless using Xbox layout | `playstation` for fixed symbols or `auto` for live keyboard, PlayStation and Xbox prompts on the supported build. Legacy `switch` selects Nintendo and `0` follows the keyboard fallback. Use `xbox` for original icons |
 | `WINMAC_DUALSENSE` | `0` | `1` reads one DualSense via Apple GameController while present (native Metal only) |
 | `WINMAC_DUALSENSE_FEEDBACK` | `1` | With native DualSense, `0` disables grip vibration and all trigger effects |
