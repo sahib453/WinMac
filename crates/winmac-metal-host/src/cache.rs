@@ -264,6 +264,9 @@ fn store(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// (their keys hashed another format, so no lookup meets them again), and
 /// half-written `.tmp` files older than `stale`; returns how many files and
 /// bytes went. Only each file's first 8 bytes are read.
+///
+/// The configured root may resolve through symlinks. Below it, the sweep
+/// only visits real child directories and processes regular files.
 fn sweep(dir: &Path, stale: std::time::Duration) -> (u64, u64) {
     use std::io::Read;
     let (mut files, mut bytes) = (0, 0);
@@ -271,12 +274,18 @@ fn sweep(dir: &Path, stale: std::time::Duration) -> (u64, u64) {
         return (0, 0);
     };
     for sub in subdirs.flatten() {
+        if !sub.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(sub.path()) else {
             continue;
         };
         for e in entries.flatten() {
-            let path = e.path();
             let Ok(meta) = e.metadata() else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let path = e.path();
             let gone = match path.extension().and_then(|x| x.to_str()) {
                 Some("msc") => {
                     let mut head = [0u8; 8];
@@ -368,6 +377,45 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, ["keep.msc", "notes.txt", "short.msc"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_sweep_accepts_a_linked_root_and_leaves_internal_links() {
+        use std::os::unix::fs::symlink;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("winmac-msc-links-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let cache = dir.join("cache");
+        let sub = cache.join("ab");
+        let outside = dir.join("outside");
+        let root = dir.join("configured");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        symlink(&cache, &root).unwrap();
+        symlink(&outside, cache.join("cd")).unwrap();
+
+        let notes = outside.join("notes.txt");
+        std::fs::write(&notes, b"keep").unwrap();
+        let current = encode(&Ok(converted(None)));
+        let keep = sub.join("keep.msc");
+        std::fs::write(&keep, &current).unwrap();
+        symlink(&keep, sub.join("alias.msc")).unwrap();
+        let mut old = current.clone();
+        old[4..8].copy_from_slice(&1u32.to_le_bytes());
+        let obsolete = sub.join("old.msc");
+        std::fs::write(&obsolete, &old).unwrap();
+
+        assert_eq!(
+            sweep(&root, Duration::from_secs(3600)),
+            (1, old.len() as u64)
+        );
+        assert!(!obsolete.exists());
+        assert_eq!(std::fs::read(&keep).unwrap(), current);
+        assert_eq!(std::fs::read_link(cache.join("cd")).unwrap(), outside);
+        assert_eq!(std::fs::read_link(sub.join("alias.msc")).unwrap(), keep);
+        assert_eq!(std::fs::read(&notes).unwrap(), b"keep");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
