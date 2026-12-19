@@ -2879,6 +2879,7 @@ mod host {
             .filter(|&&(at, _, held)| (at..at + held).contains(&now))
             .map(|&(_, vk, _)| vk)
             .collect();
+        down.extend(file_keys());
         let mut menus = lock(menus);
         if !menus.is_empty() {
             let (frames, draws) = winmac_gpu::queue::last_presented();
@@ -2899,6 +2900,65 @@ mod host {
             }
         }
         down
+    }
+
+    /// Debugging aid: `WINMAC_KEYS_FILE=<path>` holds the keys written to
+    /// that file in the `WINMAC_KEYS` format (`<seconds>:<key>[:<held>]`,
+    /// by commas or lines), timed from when the file was first read or last
+    /// changed, so a test driver can steer a running title without its
+    /// window in front. The file is looked at every 100 ms. As in
+    /// macbox-gdk (`MACBOX_KEYS_FILE`).
+    fn file_keys() -> Vec<u8> {
+        use std::time::SystemTime;
+        struct FileScript {
+            checked: Instant,
+            modified: Option<SystemTime>,
+            start: Instant,
+            keys: Vec<(Duration, u8, Duration)>,
+        }
+        static PATH: LazyLock<Option<String>> = LazyLock::new(|| std::env::var("WINMAC_KEYS_FILE").ok());
+        static STATE: Mutex<Option<FileScript>> = Mutex::new(None);
+        let Some(path) = PATH.as_deref() else {
+            return Vec::new();
+        };
+        let mut state = lock(&STATE);
+        let due = state.as_ref().is_none_or(|f| f.checked.elapsed() >= Duration::from_millis(100));
+        if due {
+            let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+            match state.as_mut() {
+                Some(f) if f.modified == modified => f.checked = Instant::now(),
+                _ => {
+                    let text = std::fs::read_to_string(path).unwrap_or_default();
+                    let keys = text
+                        .split([',', '\n'])
+                        .filter_map(|entry| {
+                            let (at, key) = entry.split_once(':')?;
+                            let (key, held) = match key.split_once(':') {
+                                Some((key, held)) => {
+                                    (key, Duration::try_from_secs_f64(held.trim().parse().ok()?).ok()?)
+                                }
+                                None => (key, Duration::from_millis(200)),
+                            };
+                            Some((
+                                Duration::try_from_secs_f64(at.trim().parse().ok()?).ok()?,
+                                super::virtual_key(key)?,
+                                held,
+                            ))
+                        })
+                        .collect();
+                    *state = Some(FileScript { checked: Instant::now(), modified, start: Instant::now(), keys });
+                }
+            }
+        }
+        let Some(f) = state.as_ref() else {
+            return Vec::new();
+        };
+        let now = f.start.elapsed();
+        f.keys
+            .iter()
+            .filter(|&&(at, _, held)| (at..at + held).contains(&now))
+            .map(|&(_, vk, _)| vk)
+            .collect()
     }
 
     /// Returns the foreground window if it belongs to our process.
