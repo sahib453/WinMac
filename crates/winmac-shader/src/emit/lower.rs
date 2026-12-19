@@ -547,6 +547,8 @@ struct Lower<'a> {
     /// own value as a number (an opaque mask keyed by a dword it shares
     /// with another) would otherwise recurse until the stack overflows.
     balloting: Set<Value>,
+    /// Wave ORs that only steer a loop over each lane's own bits (`own_bits`).
+    own_bits: super::own_bits::OwnBits,
     /// Block writing each value.
     def_block: Map<Value, usize>,
     /// IR block being lowered.
@@ -688,37 +690,7 @@ const LANE_MASK: Why = "a lane mask read as data";
 /// closed takes it as clear (`structure`); any other read stops with this.
 const MASK_FLAG: Why = "the flag of a lane-mask operation read as data";
 
-/// Instructions that read a lane mask (not EXEC implicitly, not a lane's
-/// bit) as a number.
-fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
-    let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
-    let ops: Vec<&Operand> = match &i.fields {
-        // A mask operation (its result a mask) is no data use.
-        Fields::Sop { .. }
-            if i.writes
-                .iter()
-                .any(|&(r, w)| matches!(r, Reg::S(_)) && is_mask(w)) =>
-        {
-            return false;
-        }
-        Fields::Sop { src, .. } => src.iter().collect(),
-        Fields::Valu(v)
-            if !matches!(i.name(), "v_cndmask_b32") && !i.name().contains("_co_ci_") =>
-        {
-            v.src.iter().collect()
-        }
-        _ => return false,
-    };
-    ops.into_iter().any(|op| match *op {
-        // A pair may hold a number in its low word and a lane mask in its
-        // high word (the low word of a compare's result overwritten), so
-        // each word it reads is looked at.
-        Operand::Scalar { code, dwords } if code != NULL => (0..dwords)
-            .filter_map(|d| code.checked_add(d))
-            .any(|r| i.read(Reg::S(r)).is_some_and(is_mask)),
-        _ => false,
-    })
-}
+use super::own_bits::reads_mask_as_data;
 
 /// Where half `h` (dword h / 2, the high half when odd) of the parameter
 /// whose first element is in row `a` comes from, when the console packs
@@ -1140,10 +1112,16 @@ impl<'a> Lower<'a> {
             step: if halves { in_step_with(p, x.st, lockstep) } else { Vec::new() },
             half_words: None,
             level: 0,
-            alike: if halves {
-                computed_alike.unwrap_or_else(|| halves::lane_uniform_with(x, lockstep))
-            } else {
-                HashSet::new()
+            alike: {
+                let mut a = if halves {
+                    computed_alike.unwrap_or_else(|| halves::lane_uniform_with(x, lockstep))
+                } else {
+                    HashSet::new()
+                };
+                if halves {
+                    a.extend(super::own_bits::find(p, x.st).alike);
+                }
+                a
             },
             pops: matches!(x.native.io, StageIo::Ps { db_shader_control, .. }
                 if db_shader_control & 1 << 16 != 0),
@@ -1161,6 +1139,11 @@ impl<'a> Lower<'a> {
             ballots: Map::default(),
             half_ballots: Map::default(),
             balloting: Set::default(),
+            own_bits: if halves {
+                super::own_bits::find(p, x.st)
+            } else {
+                super::own_bits::OwnBits::default()
+            },
             def_block: p
                 .blocks
                 .iter()
@@ -1625,7 +1608,7 @@ impl<'a> Lower<'a> {
         for &(_, w) in &inst.writes {
             let val = if self.section_out.contains(&w) {
                 let shape = self.sections[&b][&start].shapes.get(&w).copied();
-                match shape.ok_or(UNKNOWN).and_then(|sh| self.shape(sh)) {
+                match shape.ok_or(UNKNOWN).and_then(|sh| self.shape(w, sh)) {
                     Ok(x) => Val::I32(x),
                     Err(why) => Val::Missing(why),
                 }
@@ -1640,7 +1623,7 @@ impl<'a> Lower<'a> {
     /// host's active lanes: the console's result with console lanes; on
     /// another wave size, what the HLSL wave operation the console compiler
     /// expanded gives on that wave.
-    fn shape(&mut self, shape: super::wave::Shape) -> Result<V, Why> {
+    fn shape(&mut self, value: Value, shape: super::wave::Shape) -> Result<V, Why> {
         use super::wave::{Op, Shape};
         const ACROSS: Why = "a wave reduction over both 32-lane halves (wave64 on a 32-lane host)";
         let (op, src, mask, ident, prefix) = match shape {
@@ -1745,13 +1728,15 @@ impl<'a> Lower<'a> {
         // operations), or by the Mac port's (`halves`) where that comes
         // first or nothing else answers ([`Lower::across_first`]); else the
         // reduction is refused, or with half-local reads it is the half's own.
-        let exact = !self.one_host_wave() && self.exchange_halves_in(self.cur_ir);
-        let across = !exact
+        let own = self.halves && self.own_bits.totals.contains(&value);
+        let exact = !own && !self.one_host_wave() && self.exchange_halves_in(self.cur_ir);
+        let across = !own
+            && !exact
             && self.halves
             && !self.one_host_wave()
             && self.across_first()
             && self.across_here();
-        if !exact && !across && self.halves && !self.one_host_wave() {
+        if !own && !exact && !across && self.halves && !self.one_host_wave() {
             self.same_half(ACROSS)?;
         }
         let c = self.cur;
