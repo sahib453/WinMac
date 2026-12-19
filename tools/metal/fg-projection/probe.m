@@ -17,6 +17,8 @@
 enum { W = 1920, H = 1080, IW = 960, IH = 544 };
 #elif defined(BALANCED)
 enum { W = 1920, H = 1080, IW = 1120, IH = 624 };
+#elif defined(TALL)
+enum { W = 1728, H = 1080, IW = 1008, IH = 624 };
 #elif defined(QUALITY)
 enum { W = 1920, H = 1080, IW = 1280, IH = 720 };
 #else
@@ -178,7 +180,7 @@ static double encode(BOOL useFx, BOOL reset, BOOL reverse)
         fx.nearPlane = 0.15;
         fx.farPlane = 10000;
         fx.fieldOfView = measuredFov;
-        fx.aspectRatio = 16.0 / 9.0;
+        fx.aspectRatio = (float)W / H;
         fx.depthReversed = reverse;
         fx.fence = gate;
         [fx encodeToCommandBuffer:c];

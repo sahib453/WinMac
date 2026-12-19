@@ -17,6 +17,7 @@ static BOOL fg_project_size(NSUInteger w, NSUInteger h, NSUInteger outW, NSUInte
     if (!w || !h || w > (1u << 20) / h) return NO;
     if (outW == 1920 && outH == 1080)
         return (w == 1120 && h == 624) || (w == 1280 && h == 720) || (fg_project_adaptive && w == 960 && h == 544);
+    if (outW == 1728 && outH == 1080) return w == 1008 && h == 624; // 16:10, Balanced
     return outW == 2560 && outH == 1440 && w == 1280 && h == 720;
 }
 
