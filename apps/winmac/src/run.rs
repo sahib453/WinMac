@@ -96,6 +96,18 @@ fn check_cpu_features() -> Result<()> {
     check_cpu_features_with(has_avx2, skip.as_deref())
 }
 
+fn launch_config(exe: &Path) -> Result<winmac_core::Config> {
+    let cfg = winmac_core::Config::load()?;
+    // The executable's parent supplies G: even when the configuration is stale.
+    if let Err(error) = crate::check_game_dir(&cfg) {
+        eprintln!(
+            "warning: {error}. Using the directory of the explicit executable {}",
+            exe.display()
+        );
+    }
+    Ok(cfg)
+}
+
 #[cfg(windows)]
 pub fn run(
     exe: &Path,
@@ -130,7 +142,7 @@ pub fn run(
             winmac_hle::modules::xmem::low_guards::install();
         }
     }
-    let cfg = winmac_core::Config::load()?;
+    let cfg = launch_config(exe)?;
     // Before the import registry is first used: it holds the module only
     // when the host's FidelityFX serves.
     winmac_hle::modules::fidelityfx::use_host_dir(cfg.fidelityfx_dir.as_deref());
@@ -1342,7 +1354,8 @@ mod cpu_check_tests {
 }
 
 #[cfg(not(windows))]
-pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<u32> {
+pub fn run(exe: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<u32> {
+    launch_config(exe)?;
     anyhow::bail!("running titles requires Windows")
 }
 
