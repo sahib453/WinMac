@@ -814,11 +814,24 @@ impl Lower<'_> {
         if threads > 128 || mesh.max_vertices > 256 || mesh.max_primitives > 256 {
             return Err("a mesh shader beyond the host's limits");
         }
-        let void = self.s.t.void;
-        let e = self.s.entry;
+        if self.mesh_plan.is_some() {
+            // Dynamic output counts (`WINMAC_MESH_EXACT`): defer
+            // `setMeshOutputCounts` and primitive pre-cull to the exit of the
+            // proven dominating block `plan.block`.
+            return Ok(());
+        }
         let p = set_mesh_counts(&mut self.s, mesh, threads);
+        self.mesh_pre_cull(mesh, p, threads > mesh.max_primitives);
+        Ok(())
+    }
+
+    /// Pre-culls each thread's primitive (`emitIndices(flat, 0, 0, 0)`) so
+    /// lanes that never export a primitive leave zero-area triangles.
+    pub(super) fn mesh_pre_cull(&mut self, _mesh: Mesh, p: V, check_bounds: bool) {
+        let void = self.s.t.void;
         let flat = self.mesh_thread();
-        let guard = (threads > mesh.max_primitives).then(|| self.s.m.cmp(e, pred::IULT, flat, p));
+        let c = self.cur;
+        let guard = check_bounds.then(|| self.s.m.cmp(c, pred::IULT, flat, p));
         let at = self.begin_guarded(guard);
         let z = self.s.m.i32(0);
         self.s.op(
@@ -830,6 +843,38 @@ impl Lower<'_> {
             &[flat, z, z, z],
         );
         self.end_guarded(at, &[]);
+    }
+
+    /// Emits `setMeshOutputCounts` with runtime counts at the exit of
+    /// `self.mesh_plan`'s dominating block, clamped to the declared maxima.
+    pub(super) fn mesh_counts_at(&mut self) -> Result<(), Why> {
+        let Some(plan) = self.mesh_plan else {
+            return Ok(());
+        };
+        let mesh = self.s.mesh.ok_or("mesh counts outside a mesh program")?;
+        let threads = self.s.threads.expect("mesh")[0];
+        let max_p = mesh.max_primitives.min(threads);
+        let counts = match (self.i32_of(plan.vertices), self.i32_of(plan.primitives)) {
+            (Ok(v), Ok(p)) => Some((v, p)),
+            _ => None,
+        };
+        let c = self.cur;
+        let void = self.s.t.void;
+        let Some((vr, pr)) = counts else {
+            self.mesh_plan = None;
+            let (v, p) = (self.s.m.i32(mesh.max_vertices), self.s.m.i32(max_p));
+            self.s.op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+            self.mesh_pre_cull(mesh, p, threads > max_p);
+            return Ok(());
+        };
+        let (mv, mp) = (self.s.m.i32(mesh.max_vertices), self.s.m.i32(max_p));
+        let v_in = self.s.m.cmp(c, pred::IULT, vr, mv);
+        let v = self.s.m.select(c, v_in, vr, mv);
+        let p_in = self.s.m.cmp(c, pred::IULT, pr, mp);
+        let p = self.s.m.select(c, p_in, pr, mp);
+        self.mesh_counts = Some((v, p));
+        self.s.op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        self.mesh_pre_cull(mesh, p, true);
         Ok(())
     }
 
