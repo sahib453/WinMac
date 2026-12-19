@@ -1905,6 +1905,15 @@ impl Pins {
         if other.handles.is_empty() {
             return;
         }
+        static REUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if self.handles.len() < other.handles.len()
+            && *REUSE.get_or_init(|| crate::switch::on("WINMAC_METAL_REUSE_PINS"))
+        {
+            std::mem::swap(&mut self.handles, &mut other.handles);
+            if other.handles.is_empty() {
+                return;
+            }
+        }
         let mut duplicates = Vec::new();
         for h in other.handles.drain() {
             if !self.handles.insert(h) {
