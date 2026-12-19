@@ -29,19 +29,47 @@ DEPS=(
 mkdir -p "$SRC" "$WORK"
 # Each tarball is tried from every mirror in turn, and a broken download is
 # resumed. The checksum decides what is kept, so a mirror cannot change it.
+verified() {
+  [[ -f $1 ]] && echo "$2  $1" | shasum -a 256 -c --quiet 2> /dev/null
+}
+
+download() {
+  local part="$1" sum="$2" name="$3" mirror resumed rc http
+  shift 3
+  verified "$part" "$sum" && return 0
+  for mirror in "$@"; do
+    while true; do
+      resumed=0
+      [[ -s $part ]] && resumed=1
+      echo "downloading $name from ${mirror}"
+      rc=0
+      http=$(curl -fL --retry 5 --retry-all-errors --connect-timeout 20 -C - \
+        -w '%{http_code}' -o "$part" "$mirror/$name") || rc=$?
+      if (( rc == 0 )); then
+        verified "$part" "$sum" && return 0
+        echo "checksum mismatch for $name from this mirror"
+      elif (( rc != 33 )) && [[ $http != 416 ]]; then
+        # Keep interrupted transfers for the next mirror or installer run.
+        break
+      fi
+      # Range rejected or wrong bytes. Retry only a resumed request from zero.
+      rm -f "$part" || return 1
+      (( resumed )) || break
+    done
+  done
+  return 1
+}
+
 for entry in $DEPS; do
   parts=(${=entry}); name="${parts[1]}"; sum="${parts[2]}"; file="$SRC/$name"
-  ok=0
-  for mirror in ${parts[3,-1]}; do
-    if [[ -f $file ]] && echo "$sum  $file" | shasum -a 256 -c --quiet 2> /dev/null; then ok=1; break; fi
-    echo "downloading $name from ${mirror}"
-    curl -fL --retry 5 --retry-all-errors --connect-timeout 20 -C - -o "$file.part" "$mirror/$name" || { rm -f "$file.part"; continue; }
-    mv "$file.part" "$file"
-    if echo "$sum  $file" | shasum -a 256 -c --quiet 2> /dev/null; then ok=1; break; fi
-    echo "checksum mismatch for $name from this mirror, trying the next one"
-    rm -f "$file"
-  done
-  (( ok )) || { echo "could not download $name from any mirror" >&2; exit 1; }
+  part="$file.part"
+  if ! verified "$file" "$sum"; then
+    download "$part" "$sum" "$name" "${parts[@]:2}" || {
+      echo "could not download $name from any mirror" >&2
+      exit 1
+    }
+    mv "$part" "$file"
+  fi
   tar -xf "$file" -C "$WORK"
 done
 
