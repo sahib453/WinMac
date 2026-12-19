@@ -787,12 +787,38 @@ struct LauncherTests {
         let arm64Setup = scripts.appendingPathComponent("setup-arm64.sh")
         try """
         [[ -f ./setup.sh ]] || exit 1
-        printf '%s\\n' "${GPTK_DMG-unset}" "${WINE_SIGNED_LOADER-unset}" "${WINE_PROVISIONING_PROFILE-unset}"
+        printf '%s\\n' "${GPTK_DMG-unset}" "${WINE_SIGNED_LOADER-unset}" "${WINE_PROVISIONING_PROFILE-unset}" "${WINMAC_ARM64_SEED_SAVES-unset}"
         """.write(to: arm64Setup, atomically: true, encoding: .utf8)
         let fakeLoader = temp.appendingPathComponent("wine.app")
         let fakeProf = temp.appendingPathComponent("test.provisionprofile")
         let arm64Run = try run(Settings.arm64SetupProcess(root: repo, dmg: image, signedLoader: fakeLoader, profile: fakeProf))
-        precondition(arm64Run == "\(image.path)\n\(fakeLoader.path)\n\(fakeProf.path)\n", arm64Run)
+        precondition(arm64Run == "\(image.path)\n\(fakeLoader.path)\n\(fakeProf.path)\n0\n", arm64Run)
+        let arm64SeedRun = try run(Settings.arm64SetupProcess(root: repo, dmg: image, signedLoader: fakeLoader, profile: fakeProf, seedSaves: true))
+        precondition(arm64SeedRun == "\(image.path)\n\(fakeLoader.path)\n\(fakeProf.path)\n1\n", arm64SeedRun)
+
+        precondition(Settings.rosettaDataDir(root: repo) == nil)
+        precondition(!Settings.arm64DataDirHasFiles(root: repo, crossArch: true))
+        precondition(!Settings.arm64DataDirHasFiles(root: repo, crossArch: false))
+        let rosUserData = repo.appendingPathComponent("target/wineprefix-play/drive_c/users/\(NSUserName())/AppData/Local/winmac/data")
+        try fm.createDirectory(at: rosUserData, withIntermediateDirectories: true)
+        precondition(Settings.rosettaDataDir(root: repo) == nil)
+        try Data("u".utf8).write(to: rosUserData.appendingPathComponent("save.dat"))
+        precondition(Settings.rosettaDataDir(root: repo)?.path == rosUserData.path)
+        let rosCxData = repo.appendingPathComponent("target/wineprefix-play/drive_c/users/crossover/AppData/Local/winmac/data")
+        try fm.createDirectory(at: rosCxData, withIntermediateDirectories: true)
+        precondition(Settings.rosettaDataDir(root: repo)?.path == rosUserData.path)
+        try Data("c".utf8).write(to: rosCxData.appendingPathComponent("save.dat"))
+        precondition(Settings.rosettaDataDir(root: repo)?.path == rosCxData.path)
+        let armCaData = repo.appendingPathComponent("target/wineprefix-arm64-play-crossarch/drive_c/users/\(NSUserName())/AppData/Local/winmac/data")
+        try fm.createDirectory(at: armCaData, withIntermediateDirectories: true)
+        precondition(!Settings.arm64DataDirHasFiles(root: repo, crossArch: true))
+        try Data("a".utf8).write(to: armCaData.appendingPathComponent("save.dat"))
+        precondition(Settings.arm64DataDirHasFiles(root: repo, crossArch: true))
+        precondition(!Settings.arm64DataDirHasFiles(root: repo, crossArch: false))
+        let armFexParent = repo.appendingPathComponent("target/wineprefix-arm64-play/drive_c/users/\(NSUserName())/AppData/Local/winmac")
+        try fm.createDirectory(at: armFexParent, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: armFexParent.appendingPathComponent("data").path, withDestinationPath: rosCxData.path)
+        precondition(Settings.arm64DataDirHasFiles(root: repo, crossArch: false))
 
         let checkScript = scripts.appendingPathComponent("build-wine-arm64.sh")
         try """

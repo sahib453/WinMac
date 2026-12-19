@@ -120,9 +120,9 @@ final class Session: ObservableObject {
     }
 
     /// The optional Native ARM64 Wine runtime, from the System page. Its log is kept in bench-logs like setup's.
-    func installARM64() {
+    func installARM64(seedSaves: Bool = false) {
         guard !running else { return }
-        run(Settings.arm64SetupProcess(root: root, dmg: arm64Dmg ?? dmg, signedLoader: arm64Loader, profile: arm64Profile), setup: true)
+        run(Settings.arm64SetupProcess(root: root, dmg: arm64Dmg ?? dmg, signedLoader: arm64Loader, profile: arm64Profile, seedSaves: seedSaves), setup: true)
     }
 
     private func run(_ p: Process, setup: Bool) {

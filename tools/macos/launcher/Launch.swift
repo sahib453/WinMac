@@ -803,17 +803,64 @@ struct Settings: Codable {
             && fm.fileExists(atPath: dir.appendingPathComponent("lib/wine/aarch64-windows/libcrossarchitecture.dll").path)
     }
 
+    /// Non-empty Rosetta saves/settings directory (`%LOCALAPPDATA%\winmac\data`) under `target/wineprefix-play`, if present.
+    static func rosettaDataDir(root: URL) -> URL? {
+        let fm = FileManager.default
+        let users = root.appendingPathComponent("target/wineprefix-play/drive_c/users")
+        guard let listed = try? fm.contentsOfDirectory(atPath: users.path) else { return nil }
+        var ordered: [String] = []
+        for preferred in ["crossover", NSUserName()] where listed.contains(preferred) && !ordered.contains(preferred) {
+            ordered.append(preferred)
+        }
+        for name in listed.sorted() where name != "Public" && !ordered.contains(name) {
+            ordered.append(name)
+        }
+        for user in ordered {
+            let dir = users.appendingPathComponent(user).appendingPathComponent("AppData/Local/winmac/data")
+            guard let attrs = try? fm.attributesOfItem(atPath: dir.path),
+                  attrs[.type] as? FileAttributeType == .typeDirectory,
+                  let entries = try? fm.contentsOfDirectory(atPath: dir.path),
+                  !entries.isEmpty else { continue }
+            return dir
+        }
+        return nil
+    }
+
+    /// Whether the target ARM64 Wine prefix already has files (or a symlink) at `%LOCALAPPDATA%\winmac\data`.
+    static func arm64DataDirHasFiles(root: URL, crossArch: Bool) -> Bool {
+        let fm = FileManager.default
+        let prefixName = crossArch ? "wineprefix-arm64-play-crossarch" : "wineprefix-arm64-play"
+        let users = root.appendingPathComponent("target/\(prefixName)/drive_c/users")
+        guard let listed = try? fm.contentsOfDirectory(atPath: users.path) else { return false }
+        let user: String
+        if listed.contains(NSUserName()) {
+            user = NSUserName()
+        } else if let first = listed.sorted().first(where: { $0 != "Public" }) {
+            user = first
+        } else {
+            return false
+        }
+        let dir = users.appendingPathComponent(user).appendingPathComponent("AppData/Local/winmac/data")
+        guard let attrs = try? fm.attributesOfItem(atPath: dir.path) else { return false }
+        if attrs[.type] as? FileAttributeType == .typeSymbolicLink { return true }
+        guard attrs[.type] as? FileAttributeType == .typeDirectory else { return true }
+        return !((try? fm.contentsOfDirectory(atPath: dir.path)) ?? []).isEmpty
+    }
+
     /// The optional Native ARM64 Wine install (System page): runs tools/macos/setup-arm64.sh.
-    static func arm64SetupProcess(root: URL, dmg: URL?, signedLoader: URL?, profile: URL?) -> Process {
+    static func arm64SetupProcess(root: URL, dmg: URL?, signedLoader: URL?, profile: URL?, seedSaves: Bool = false) -> Process {
         let p = Process()
         p.currentDirectoryURL = root
         p.executableURL = URL(fileURLWithPath: "/bin/zsh")
         p.arguments = [root.appendingPathComponent("tools/macos/setup-arm64.sh").path]
         var env = baseEnvironment
-        for key in ["GPTK_DMG", "WINE_SIGNED_LOADER", "WINE_PROVISIONING_PROFILE"] { env.removeValue(forKey: key) }
+        for key in ["GPTK_DMG", "WINE_SIGNED_LOADER", "WINE_PROVISIONING_PROFILE", "WINMAC_ARM64_SEED_SAVES"] {
+            env.removeValue(forKey: key)
+        }
         if let dmg { env["GPTK_DMG"] = dmg.path }
         if let signedLoader { env["WINE_SIGNED_LOADER"] = signedLoader.path }
         if let profile { env["WINE_PROVISIONING_PROFILE"] = profile.path }
+        env["WINMAC_ARM64_SEED_SAVES"] = seedSaves ? "1" : "0"
         p.environment = env
         return p
     }

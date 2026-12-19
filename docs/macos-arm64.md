@@ -98,6 +98,18 @@ By default, WinMac stores its shader translation cache (`shaders/`), `early-pipe
     tools/macos/repro-native.sh "/path/to/<title executable>.exe"
   ```
 
+### Carrying over saves from Rosetta
+
+Native ARM64 Wine uses its own Wine prefix (`target/wineprefix-arm64-play-crossarch` for CrossArchitecture, or `target/wineprefix-arm64-play` for FEX) and uses your macOS username (`$USER`) instead of CrossOver's `crossover` user, so saves live under `%LOCALAPPDATA%\winmac\data` separately from `target/wineprefix-play`.
+
+- **Confirmed one-time copy (`setup-arm64.sh` and `WinMac.app`):** When `setup-arm64.sh` initializes an empty ARM64 prefix and finds existing Rosetta saves under `target/wineprefix-play`, it prints the exact source and destination paths and asks for `[y/N]` confirmation before copying (in `WinMac.app`, the install/update alert offers explicit **"copy Rosetta saves"** vs **"without copying saves"** choices). In non-interactive shells, `setup-arm64.sh` never copies saves silently unless `WINMAC_ARM64_SEED_SAVES=1` is passed (`WINMAC_ARM64_SEED_SAVES=0` skips silently). If the ARM64 `data/` folder already has files (or is a symlink), setup always leaves it untouched so existing ARM64 saves are never overwritten or mixed, and the Rosetta prefix is never modified.
+- **Sharing one live save folder across Rosetta and ARM64:** Copy your `data` folder somewhere outside the repository (for example `~/Library/Application Support/WinMac/data`) and set `data_dir` under `[paths]` in `winmac.toml`:
+  ```toml
+  [paths]
+  data_dir = 'Z:\Users\<your-mac-username>\Library\Application Support\WinMac\data'
+  ```
+  *(Note: `controls.ini` still reads `%LOCALAPPDATA%\winmac\data\controls.ini` unless `WINMAC_CONTROLS_FILE` is set, while title saves and F10 `settings.ini` follow `data_dir`.)*
+
 ---
 
 ## Manual & advanced reference
@@ -143,6 +155,7 @@ When staging GPTK 4.0 beta 4 manually (preserving Apple code signatures with `di
 | `FEX_MULTIBLOCK=1`, `FEX_DISKCACHE=1`, `FEX_DISABLEL2CACHE=1`, `FEX_DISKCACHEMAXFILESIZE=4294967296` | Auto-set for ARM64 Wine; disabling FEX's L2 cache prevents 2,048-page cap thrashing on large executables |
 | `WINMAC_CACHE_DIR` | Override `%LOCALAPPDATA%\winmac\cache` (must be outside the repository; `winmac.sh` normalizes POSIX paths to `Z:\...`) to share the arch-independent DXIL shader cache (and, with a matching fat `WINMAC_MSC_LIB`, the `metal-cache-v2-*` pipeline archive) across Rosetta and ARM64 prefixes |
 | `WINMAC_ARM64_SEED_CACHE=0` | Skip automatic APFS copy-on-write seeding of a fresh ARM64 prefix cache from `target/wineprefix-play` in `setup-arm64.sh` |
+| `WINMAC_ARM64_SEED_SAVES` | `ask` (default): prompts `[y/N]` in interactive `setup-arm64.sh` runs to copy Rosetta saves/settings into an empty ARM64 prefix (skips without copying in non-interactive shells unless `1`; `0` skips). Always refuses to overwrite or mix into a non-empty ARM64 `data/` folder |
 
 ### Wine 12, FEX, and ARM64 Metal notes
 

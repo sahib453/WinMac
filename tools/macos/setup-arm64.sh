@@ -18,6 +18,7 @@ warn() { print -P "%F{yellow}note:%f $*" >&2; }
 die() { print -P "%F{red}error:%f $*" >&2; exit 1; }
 
 seeded_rosetta_cache=0
+seeded_rosetta_saves=0
 
 # Copy-on-write seed a fresh ARM64 prefix's WinMac cache from an existing
 # Rosetta prefix (target/wineprefix-play) so DXIL shaders/ and
@@ -89,6 +90,93 @@ seed_cache_from_rosetta() {
       say "merged $(( after - before )) new early-pipelines.txt entries from Rosetta prefix"
     fi
   fi
+}
+
+# Optionally copy Rosetta saves/settings (%LOCALAPPDATA%\winmac\data) into a
+# fresh, empty ARM64 prefix after explicit confirmation. Never overwrites or
+# mixes into an already-populated ARM64 data folder, and leaves Rosetta intact.
+seed_saves_from_rosetta() {
+  local pfx="$1"
+  local rosetta_pfx="${2:-$ROOT/target/wineprefix-play}"
+  local mode="${WINMAC_ARM64_SEED_SAVES:-ask}"
+  local auto_yes=0
+  case "$mode" in
+    0|no|off|false|NO|OFF|FALSE) return 0 ;;
+    1|yes|on|true|YES|ON|TRUE) auto_yes=1 ;;
+  esac
+  [[ -d $rosetta_pfx/drive_c/users ]] || return 0
+
+  local src="" cand=""
+  local -a entries
+  local -a candidates=(
+    "$rosetta_pfx/drive_c/users/crossover/AppData/Local/winmac/data"
+    "$rosetta_pfx/drive_c/users/${USER}/AppData/Local/winmac/data"
+  )
+  for cand in "$rosetta_pfx"/drive_c/users/*/AppData/Local/winmac/data(N/); do
+    [[ $cand == */Public/AppData/* ]] && continue
+    candidates+=("$cand")
+  done
+  for cand in "${candidates[@]}"; do
+    [[ -d $cand && ! -L $cand ]] || continue
+    entries=("$cand"/*(NDY1))
+    if (( ${#entries} )); then
+      src="$cand"
+      break
+    fi
+  done
+  [[ -n $src ]] || return 0
+
+  local dst_user="$pfx/drive_c/users/${USER}"
+  if [[ ! -d $dst_user && -d $pfx/drive_c/users ]]; then
+    for cand in "$pfx"/drive_c/users/*(N/); do
+      [[ ${cand:t} == Public ]] && continue
+      dst_user="$cand"
+      break
+    done
+  fi
+  local dst="$dst_user/AppData/Local/winmac/data"
+
+  if [[ -L $dst ]]; then
+    warn "ARM64 saves folder is a symlink ($dst); leaving it untouched"
+    return 0
+  fi
+  if [[ -e $dst && "${src:A}" == "${dst:A}" ]]; then
+    return 0
+  fi
+  if [[ -d $dst ]]; then
+    local -a dst_entries
+    dst_entries=("$dst"/*(NDY1))
+    if (( ${#dst_entries} )); then
+      warn "ARM64 saves/data folder already has files ($dst); leaving it untouched so nothing is overwritten or mixed"
+      return 0
+    fi
+  fi
+
+  if (( ! auto_yes )); then
+    if [[ -t 0 || ${WINMAC_ARM64_SEED_SAVES_FORCE_PROMPT:-0} == 1 ]]; then
+      say "found existing Rosetta saves/settings:"
+      print "  source:      $src"
+      print "  destination: $dst (currently empty; original Rosetta saves stay untouched)"
+      printf 'Copy Rosetta saves/settings into the empty ARM64 prefix? [y/N]: '
+      local reply=""
+      IFS= read -r reply || reply=""
+      case "$reply" in
+        y|Y|yes|YES) ;;
+        *)
+          warn "skipped copying Rosetta saves (re-run interactively or with WINMAC_ARM64_SEED_SAVES=1 tools/macos/setup-arm64.sh while the ARM64 data folder is empty, or set data_dir in winmac.toml to share saves)"
+          return 0
+          ;;
+      esac
+    else
+      warn "found existing Rosetta saves at $src; skipping automatic copy without confirmation. Re-run interactively or with WINMAC_ARM64_SEED_SAVES=1 tools/macos/setup-arm64.sh to copy into the empty ARM64 prefix, or set data_dir in winmac.toml to share saves."
+      return 0
+    fi
+  fi
+
+  mkdir -p "$dst"
+  cp -cnR "$src/." "$dst/" 2>/dev/null || cp -nR "$src/." "$dst/"
+  seeded_rosetta_saves=1
+  say "copied Rosetta saves/settings into $dst (original Rosetta saves left untouched)"
 }
 
 [[ ${WINMAC_SETUP_ARM64_SOURCE_ONLY:-0} != 1 ]] || return 0
@@ -501,10 +589,12 @@ if (( has_crossarch )); then
   say "configuring CrossArchitecture Wine prefix (target/wineprefix-arm64-play-crossarch)"
   configure_prefix "$ROOT/target/wineprefix-arm64-play-crossarch" "libcrossarchitecture.dll"
   seed_cache_from_rosetta "$ROOT/target/wineprefix-arm64-play-crossarch"
+  seed_saves_from_rosetta "$ROOT/target/wineprefix-arm64-play-crossarch"
 else
   say "configuring FEX Wine prefix (target/wineprefix-arm64-play)"
   configure_prefix "$ROOT/target/wineprefix-arm64-play" "xtajit64.dll"
   seed_cache_from_rosetta "$ROOT/target/wineprefix-arm64-play"
+  seed_saves_from_rosetta "$ROOT/target/wineprefix-arm64-play"
   warn "FEX is ready now. To upgrade to Apple CrossArchitecture.framework later, download Game Porting Toolkit 4.0 beta 4+ from https://developer.apple.com/download/all/?q=game%20porting%20toolkit into ~/Downloads and re-run tools/macos/setup-arm64.sh."
 fi
 
@@ -546,6 +636,9 @@ else
 fi
 print "Start the title on Native ARM64 Wine + Native Metal with:"
 print "  WINMAC_WINE_ARM64=1 tools/macos/repro-native.sh \"/path/to/<the game's executable>.exe\""
+if (( seeded_rosetta_saves )); then
+  print "Saves/settings copied from Rosetta into the new ARM64 prefix (your Rosetta prefix remains untouched)."
+fi
 if (( seeded_rosetta_cache )); then
   print "Tip: run 'WINMAC_WINE_ARM64=1 tools/macos/winmac.sh prebuild' (or System -> Prepare recent pipelines in WinMac.app) to pre-compile ARM64 Metal pipeline archives from the seeded Rosetta list."
 elif [[ -d $ROOT/target/wineprefix-play ]]; then

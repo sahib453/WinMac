@@ -223,6 +223,9 @@ struct SetupGuide: View {
         let activeGptk = s.arm64Dmg ?? s.dmg ?? prerequisites?.autoGptk
         let activeLoader = s.arm64Loader ?? prerequisites?.autoLoader
         let loaderTaskID = (installed || !supported) ? "" : "\(revision):\(activeLoader?.path ?? "")"
+        let targetCrossArch = crossArch || activeGptk != nil
+        let canCopySaves = Settings.rosettaDataDir(root: root) != nil
+            && !Settings.arm64DataDirHasFiles(root: root, crossArch: targetCrossArch)
         Panel {
             HStack {
                 Text("Native ARM64 Wine").font(.title3.bold())
@@ -350,10 +353,23 @@ struct SetupGuide: View {
             if !Task.isCancelled { loaderCheck = LoaderCheck(url: loader, problem: problem) }
         }
         .alert(installed ? "Update Native ARM64 Wine?" : "Install Native ARM64 Wine?", isPresented: $confirmARM64) {
-            Button("Cancel", role: .cancel) {}
-            Button(installed ? "Run setup" : "Install and build") { arm64Skipped = false; s.installARM64(); showSession() }
+            if canCopySaves {
+                Button(installed ? "Run setup and copy Rosetta saves" : "Install and copy Rosetta saves") {
+                    arm64Skipped = false; s.installARM64(seedSaves: true); showSession()
+                }
+                Button(installed ? "Run setup without copying saves" : "Install without copying saves") {
+                    arm64Skipped = false; s.installARM64(seedSaves: false); showSession()
+                }
+                Button("Cancel", role: .cancel) {}
+            } else {
+                Button("Cancel", role: .cancel) {}
+                Button(installed ? "Run setup" : "Install and build") {
+                    arm64Skipped = false; s.installARM64(seedSaves: false); showSession()
+                }
+            }
         } message: {
-            Text("This runs tools/macos/setup-arm64.sh from \(root.path). It installs Homebrew build tools, downloads llvm-mingw and the ARM64EC SDK, builds native ARM64 Wine 12 + FEX and the ARM64 Metal bridge, and leaves Rosetta 2 untouched. Allow about 20 minutes and 20 GB on the first run. If self-signing, allow the macOS Keychain prompt. Keep WinMac open.")
+            Text("This runs tools/macos/setup-arm64.sh from \(root.path). It installs Homebrew build tools, downloads llvm-mingw and the ARM64EC SDK, builds native ARM64 Wine 12 + FEX and the ARM64 Metal bridge, and leaves Rosetta 2 untouched. Allow about 20 minutes and 20 GB on the first run. If self-signing, allow the macOS Keychain prompt. Keep WinMac open."
+                 + (canCopySaves ? " Existing Rosetta saves were found in target/wineprefix-play. Copying them into the empty ARM64 prefix leaves your Rosetta saves untouched and never overwrites existing ARM64 saves." : ""))
         }
     }
 
