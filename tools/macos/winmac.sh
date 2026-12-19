@@ -21,10 +21,33 @@ ROOT="$PWD"
 TARGET=x86_64-pc-windows-gnullvm
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
 if [ -z "${WINE:-}" ]; then
-    WINE="$ROOT/target/wine-cx/bin/wine"
-    [ -x "$WINE" ] || WINE="$HOME/Library/Caches/winmac-macos/target/wine-cx/bin/wine"
+    prefix="$ROOT/target/wine-cx"
+    if [ ! -f "$prefix/bin/wine" ] || [ ! -x "$prefix/bin/wine" ]; then
+        cache="$HOME/Library/Caches/winmac-macos/target"
+        if [ -L "$cache" ] && [ ! -d "$cache" ]; then
+            echo "Wine cache link unavailable: $cache -> $(readlink "$cache")" >&2
+            echo "Reconnect the drive or run ./setup.sh from this checkout to refresh the link." >&2
+            exit 1
+        fi
+        prefix="$cache/wine-cx"
+    fi
+    WINE="$prefix/bin/wine"
+    # setup.sh stamps its x86_64 CrossOver build, but the stamp can outlive
+    # the library Wine needs before it can even start winmac.exe.
+    stamp="$prefix/.winmac-patches"
+    ntdll="$prefix/lib/wine/x86_64-unix/ntdll.so"
+    if [ -x "$WINE" ] && [ -f "$stamp" ] &&
+       ! { [ -f "$ntdll" ] && [ -r "$ntdll" ] && [ -s "$ntdll" ]; }; then
+        echo "Incomplete Wine installation: $ntdll is missing, unreadable or empty." >&2
+        echo "Check the drive and links. If the library needs repair, move $stamp aside" >&2
+        echo "and run ./setup.sh in the checkout that owns this Wine installation." >&2
+        exit 1
+    fi
 fi
-[ -x "$WINE" ] || { echo "no Wine at $WINE: run tools/macos/build-crossover-wine.sh first" >&2; exit 1; }
+[ -f "$WINE" ] && [ -x "$WINE" ] || {
+    echo "No executable Wine at $WINE. Check WINE or run ./setup.sh for the default installation." >&2
+    exit 1
+}
 [ -d "$(dirname "$WINE")/../lib/external/D3DMetal.framework" ] || {
     echo "D3DMetal is missing: copy the redist/lib folder of Apple's evaluation environment over $(dirname "$WINE")/../lib" >&2
     exit 1
