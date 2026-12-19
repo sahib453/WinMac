@@ -53,14 +53,24 @@ if [ -d "$root/src" ]; then
         exit 1
     fi
 else
-    tmp=$(mktemp -d)
+    # Stage on the destination volume so publication is a single rename.
+    parent=$(dirname "$root")
+    mkdir -p "$parent"
+    tmp=$(mktemp -d "$parent/.winmac-fsr4.XXXXXXXX")
     trap 'rm -rf "$tmp"' EXIT
     echo "fsr4: downloading the port's v$port release ($size MB) into $root"
     curl -fL --retry 3 -o "$tmp/fsr4.zip" "$url"
     [ "$(shasum -a 256 "$tmp/fsr4.zip" | cut -d' ' -f1)" = "$sha" ] || { echo "fsr4: the download does not match its checksum" >&2; exit 1; }
     unzip -q "$tmp/fsr4.zip" -d "$tmp/x"
-    mkdir -p "$(dirname "$root")"
-    mv "$tmp/x/fsr4-mac-v$port-crossover" "$root"
+    # mv would nest the release inside an existing directory without src.
+    # rename accepts an empty destination and leaves a nonempty one untouched.
+    python3 -I -c '
+import os, sys
+try:
+    os.rename(sys.argv[1], sys.argv[2])
+except OSError as error:
+    sys.exit(f"fsr4: cannot install into {sys.argv[2]}: {error.strerror}")
+' "$tmp/x/fsr4-mac-v$port-crossover" "$root"
 fi
 
 # The game's upscale has reversed depth, render-size motion without jitter and asks for auto exposure (ae1); the
