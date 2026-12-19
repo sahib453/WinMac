@@ -30,8 +30,8 @@
 //! Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
 //! EXPRESS OR IMPLIED.
 
-use std::sync::LazyLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{LazyLock, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
 
 /// mac (the GPU layer's
 /// `WINMAC_NMT_TEX=micro`): whole 256-byte micro tiles of a subresource
@@ -59,6 +59,51 @@ thread_local! {
     static TEST_OLD_WALK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Tests: this thread's detiles with whole micro tiles or without.
     static TEST_MICROTILES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Tests: force single-threaded `walk_blocks` for parity comparison.
+    static TEST_FORCE_SINGLE_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Process-wide budget of helper threads across concurrent large detiles.
+const DETILE_HELPERS: usize = 3;
+static DETILE_HELPERS_BUSY: AtomicUsize = AtomicUsize::new(0);
+
+fn detile_mt_from(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
+}
+
+/// Opt-out kill-switch `WINMAC_DETILE_MT=0` for multi-threaded row-band detile.
+fn detile_mt_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| detile_mt_from(std::env::var("WINMAC_DETILE_MT").ok().as_deref()))
+}
+
+struct Helpers<'a>(usize, &'a AtomicUsize);
+
+impl<'a> Helpers<'a> {
+    fn take(busy: &'a AtomicUsize, want: usize) -> Self {
+        if want == 0 {
+            return Helpers(0, busy);
+        }
+        let mut now = busy.load(Ordering::Relaxed);
+        loop {
+            let n = want.min(DETILE_HELPERS.saturating_sub(now));
+            if n == 0 {
+                return Helpers(0, busy);
+            }
+            match busy.compare_exchange_weak(now, now + n, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return Helpers(n, busy),
+                Err(seen) => now = seen,
+            }
+        }
+    }
+}
+
+impl Drop for Helpers<'_> {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            self.1.fetch_sub(self.0, Ordering::AcqRel);
+        }
+    }
 }
 
 fn microtiles() -> bool {
@@ -1157,10 +1202,10 @@ impl Layout {
         }
         match copy {
             Buffers::Detile { tiled, linear } => {
-                self.walk_blocks::<true>(tiled, linear, m, first, row_pitch, depth_pitch, row_range, y_base)
+                self.walk_blocks::<true>(tiled, linear, m, first, row_pitch, depth_pitch, row_range, y_base, need)
             }
             Buffers::Tile { tiled, linear } => {
-                self.walk_blocks::<false>(linear, tiled, m, first, row_pitch, depth_pitch, row_range, y_base)
+                self.walk_blocks::<false>(linear, tiled, m, first, row_pitch, depth_pitch, row_range, y_base, need)
             }
         }
         Ok(())
@@ -1183,9 +1228,11 @@ impl Layout {
         depth_pitch: usize,
         row_range: std::ops::Range<u32>,
         y_base: u32,
+        need: usize,
     ) {
         let table = self.table.expect("addressable tiled layout").0;
         let n = self.desc.element_bytes as usize;
+        let bytes = m.width as usize * n;
         let block_log2 = self.alignment.trailing_zeros();
         let block_bytes = self.alignment as usize;
         let bw = self.block[0] as usize;
@@ -1201,35 +1248,90 @@ impl Layout {
         // cache, bounds are checked once per block, and adjacent rows sharing
         // a 64-byte cache line are copied together in a single pass.
         let tile_cols = (m.width as usize).div_ceil(bw);
-        for z in 0..depth {
+        let by_start = r0 >> bh_l2;
+        let by_end = r1.div_ceil(bh);
+        let tile_rows = by_end - by_start;
+
+        let tile_row = |src: &[u8], dst: &mut [u8], dst_at: usize, z: u32, by: usize| {
             let (s, inner) = self.split(first + z);
             let base = (u64::from(s) * self.slice_size + m.offset) as usize;
             let z_off = table.axes[2][inner as usize] as usize;
             let linear_z = z as usize * depth_pitch;
+            let y0 = by * bh;
+            // mac: the rows of this block inside the range.
+            let rows = r0.max(y0) - y0..r1.min(y0 + bh) - y0;
+            let tile_row_base = base + ((by * blocks_per_row) << block_log2);
+            let lin_row = linear_z + (y0 + rows.start - y_base) * row_pitch - dst_at;
 
-            for by in (r0 >> bh_l2)..r1.div_ceil(bh) {
-                let y0 = by * bh;
-                // mac: the rows of this block inside the range.
-                let rows = r0.max(y0) - y0..r1.min(y0 + bh) - y0;
-                let tile_row_base = base + ((by * blocks_per_row) << block_log2);
-                let lin_row = linear_z + (y0 + rows.start - y_base) * row_pitch;
-
-                for bx in 0..tile_cols {
-                    let x0 = bx * bw;
-                    let tile_w = (m.width as usize - x0).min(bw);
-                    let block = BlockCopy {
-                        block_start: tile_row_base + (bx << block_log2),
-                        block_bytes,
-                        lin_base: lin_row + x0 * n,
-                        row_pitch,
-                        elem_bytes: n,
-                        z_off,
-                        table,
-                    };
-                    copy_block::<DETILE>(src, dst, &block, tile_w, rows.clone(), block_log2);
-                }
+            for bx in 0..tile_cols {
+                let x0 = bx * bw;
+                let tile_w = (m.width as usize - x0).min(bw);
+                let block = BlockCopy {
+                    block_start: tile_row_base + (bx << block_log2),
+                    block_bytes,
+                    lin_base: lin_row + x0 * n,
+                    row_pitch,
+                    elem_bytes: n,
+                    z_off,
+                    table,
+                };
+                copy_block::<DETILE>(src, dst, &block, tile_w, rows.clone(), block_log2);
             }
+        };
+
+        // Multi-threaded row-band detile for large (>= 16 MiB) whole subresources.
+        // Opt out with `WINMAC_DETILE_MT=0`.
+        const PARALLEL_MIN_BYTES: usize = 16 << 20;
+        let units = depth as usize * tile_rows;
+        let total = depth as usize * (r1 - r0) * bytes;
+        let allow_mt = DETILE && detile_mt_enabled() && r0 == 0 && y_base == 0 && units >= 8 && total >= PARALLEL_MIN_BYTES;
+        #[cfg(test)]
+        let allow_mt = allow_mt && !TEST_FORCE_SINGLE_THREAD.get();
+        let wanted = if allow_mt {
+            std::thread::available_parallelism()
+                .map_or(1, |p| p.get())
+                .min(4)
+                .min(total / (2 << 20))
+                .min(units)
+        } else {
+            1
+        };
+        let helpers = Helpers::take(&DETILE_HELPERS_BUSY, wanted.saturating_sub(1));
+        let workers = 1 + helpers.0;
+        if workers <= 1 {
+            for u in 0..units {
+                tile_row(src, dst, 0, (u / tile_rows) as u32, by_start + (u % tile_rows));
+            }
+            return;
         }
+        let unit_at = |u: usize| (u / tile_rows) * depth_pitch + (u % tile_rows) * bh * row_pitch;
+        let per_band = units.div_ceil(workers);
+        let tile_row = &tile_row;
+        std::thread::scope(|scope| {
+            let mut rest = &mut dst[..need];
+            let mut at = 0usize;
+            let mut u0 = 0usize;
+            while u0 < units {
+                let u1 = (u0 + per_band).min(units);
+                let band_end = if u1 < units { unit_at(u1) } else { need };
+                let (band, tail) = std::mem::take(&mut rest).split_at_mut(band_end - at);
+                rest = tail;
+                let band_start = at;
+                at = band_end;
+                let mut run = move || {
+                    for u in u0..u1 {
+                        tile_row(src, band, band_start, (u / tile_rows) as u32, u % tile_rows);
+                    }
+                };
+                if u1 < units {
+                    scope.spawn(run);
+                } else {
+                    run();
+                }
+                u0 = u1;
+            }
+        });
+        drop(helpers);
     }
 
     /// The walk before the macro-tile copies, a row (or two) at a time: for the mips
@@ -3958,5 +4060,92 @@ mod tests {
             let expected = Texture::new(&td).map(|t| t.planes[0].layout.desc.swizzle);
             assert_eq!(Texture::validate(&td), expected, "mismatch for {td:?}");
         }
+    }
+
+    #[test]
+    fn detile_mt_switch_defaults_on_and_disables_on_zero() {
+        assert!(detile_mt_from(None));
+        assert!(detile_mt_from(Some("")));
+        assert!(detile_mt_from(Some("1")));
+        assert!(detile_mt_from(Some("on")));
+        assert!(!detile_mt_from(Some("0")));
+    }
+
+    #[test]
+    fn detile_helpers_respect_global_budget_and_release_on_drop() {
+        let busy = AtomicUsize::new(0);
+        let h1 = Helpers::take(&busy, 2);
+        assert_eq!((h1.0, busy.load(Ordering::Acquire)), (2, 2));
+        let h2 = Helpers::take(&busy, 3);
+        assert_eq!((h2.0, busy.load(Ordering::Acquire)), (1, 3));
+        let h3 = Helpers::take(&busy, 1);
+        assert_eq!((h3.0, busy.load(Ordering::Acquire)), (0, 3));
+        drop(h1);
+        assert_eq!(busy.load(Ordering::Acquire), 1);
+        drop(h2);
+        drop(h3);
+        assert_eq!(busy.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn multithreaded_detile_matches_single_threaded_2d_and_3d() {
+        // 2D 2048x2048 RGBA8 (16 MiB) with padded row pitch.
+        let desc_2d = Desc {
+            dimension: Dimension::Tex2d,
+            width: 2048,
+            height: 2048,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_D,
+        };
+        let layout_2d = Layout::new(&desc_2d).expect("2D 16 MiB layout");
+        let tiled_2d: Vec<u8> = (0..layout_2d.size as usize)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xff) as u8)
+            .collect();
+        let row_pitch_2d = 2048 * 4 + 256;
+        let linear_len_2d = 2048 * row_pitch_2d;
+        let mut out_mt = vec![0xAAu8; linear_len_2d];
+        let mut out_st = vec![0xAAu8; linear_len_2d];
+        layout_2d
+            .detile(&tiled_2d, 0, 0, &mut out_mt, row_pitch_2d, 0)
+            .expect("mt 2D detile");
+        TEST_FORCE_SINGLE_THREAD.set(true);
+        let res_st = layout_2d.detile(&tiled_2d, 0, 0, &mut out_st, row_pitch_2d, 0);
+        TEST_FORCE_SINGLE_THREAD.set(false);
+        res_st.expect("st 2D detile");
+        assert_eq!(out_mt, out_st, "2D multi-threaded detile diverged from single-threaded");
+
+        // 3D 256x256x64 RGBA8 (16 MiB) with padded row and depth pitches.
+        let desc_3d = Desc {
+            dimension: Dimension::Tex3d,
+            width: 256,
+            height: 256,
+            depth: 64,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        };
+        let layout_3d = Layout::new(&desc_3d).expect("3D 16 MiB layout");
+        let tiled_3d: Vec<u8> = (0..layout_3d.size as usize)
+            .map(|i| ((i.wrapping_mul(17) ^ (i >> 5)) & 0xff) as u8)
+            .collect();
+        let row_pitch_3d = 256 * 4 + 128;
+        let depth_pitch_3d = 256 * row_pitch_3d + 512;
+        let linear_len_3d = 64 * depth_pitch_3d;
+        let mut out3_mt = vec![0x55u8; linear_len_3d];
+        let mut out3_st = vec![0x55u8; linear_len_3d];
+        layout_3d
+            .detile(&tiled_3d, 0, 0, &mut out3_mt, row_pitch_3d, depth_pitch_3d)
+            .expect("mt 3D detile");
+        TEST_FORCE_SINGLE_THREAD.set(true);
+        let res3_st = layout_3d.detile(&tiled_3d, 0, 0, &mut out3_st, row_pitch_3d, depth_pitch_3d);
+        TEST_FORCE_SINGLE_THREAD.set(false);
+        res3_st.expect("st 3D detile");
+        assert_eq!(out3_mt, out3_st, "3D multi-threaded detile diverged from single-threaded");
     }
 }
