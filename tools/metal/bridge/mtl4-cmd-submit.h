@@ -2450,9 +2450,39 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                         exp_r16 = unit_exp;
                                     }
                                 }
+                                id<MTLTexture> temporal_color = color_view;
+                                if (mfx_temporal_clamp_enabled()
+                                    && color_view.pixelFormat == MTLPixelFormatRGBA16Float
+                                    && (color_view.usage & MTLTextureUsageShaderRead) != 0) {
+                                    id<MTLComputePipelineState> cpso = mfx_temporal_clamp_pipeline();
+                                    id<MTLTexture> clamp_color = cpso ? mfx_ensure_private_tex(
+                                        &mfx_clamp_tex, &mfx_clamp_w, &mfx_clamp_h, &mfx_clamp_fmt, &mfx_clamp_usage,
+                                        color_view.width, color_view.height, MTLPixelFormatRGBA16Float,
+                                        MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | ts4.colorTextureUsage,
+                                        cb_retain) : nil;
+                                    if (clamp_color) {
+                                        M4_PREP_DISPATCH();
+                                        if (ok) {
+                                            if (compute_dirty) {
+                                                [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                                                             visibilityOptions:MTL4VisibilityOptionDevice];
+                                            }
+                                            [ce4 setComputePipelineState:cpso];
+                                            M4_RESET_C();
+                                            [at_c setTexture:color_view.gpuResourceID atIndex:0];
+                                            [at_c setTexture:clamp_color.gpuResourceID atIndex:1];
+                                            [ce4 dispatchThreadgroups:MTLSizeMake((color_view.width + 7) / 8, (color_view.height + 7) / 8, 1)
+                                                threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                                            ce4_stages_dirty |= MTLStageDispatch;
+                                            compute_dirty = 1;
+                                            [cb_retain addObject:clamp_color];
+                                            temporal_color = clamp_color;
+                                        }
+                                    }
+                                }
                                 M4_END_CE4();
                                 M4_END_R4();
-                                ts4.colorTexture = color_view;
+                                ts4.colorTexture = temporal_color;
                                 ts4.depthTexture = depth_tex;
                                 ts4.motionTexture = motion_tex;
                                 ts4.outputTexture = out_tex;
@@ -2569,10 +2599,40 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                     exp_r16 = unit_exp;
                                 }
                             }
+                            id<MTLTexture> temporal_color = color_view;
+                            if (mfx_temporal_clamp_enabled()
+                                && color_view.pixelFormat == MTLPixelFormatRGBA16Float
+                                && (color_view.usage & MTLTextureUsageShaderRead) != 0) {
+                                id<MTLComputePipelineState> cpso = mfx_temporal_clamp_pipeline();
+                                id<MTLTexture> clamp_color = cpso ? mfx_ensure_private_tex(
+                                    &mfx_clamp_tex, &mfx_clamp_w, &mfx_clamp_h, &mfx_clamp_fmt, &mfx_clamp_usage,
+                                    color_view.width, color_view.height, MTLPixelFormatRGBA16Float,
+                                    MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | mfx_temporal.colorTextureUsage,
+                                    cb_retain) : nil;
+                                if (clamp_color) {
+                                    M4_PREP_DISPATCH();
+                                    if (ok) {
+                                        if (compute_dirty) {
+                                            [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                                                         visibilityOptions:MTL4VisibilityOptionDevice];
+                                        }
+                                        [ce4 setComputePipelineState:cpso];
+                                        M4_RESET_C();
+                                        [at_c setTexture:color_view.gpuResourceID atIndex:0];
+                                        [at_c setTexture:clamp_color.gpuResourceID atIndex:1];
+                                        [ce4 dispatchThreadgroups:MTLSizeMake((color_view.width + 7) / 8, (color_view.height + 7) / 8, 1)
+                                            threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                                        ce4_stages_dirty |= MTLStageDispatch;
+                                        compute_dirty = 1;
+                                        [cb_retain addObject:clamp_color];
+                                        temporal_color = clamp_color;
+                                    }
+                                }
+                            }
                             // Flush Metal 4 work, run MetalFX Temporal / FSR 4 on retained Metal 3 CB via MTLSharedEvent, resume Metal 4.
                             M4_FLUSH_MID_CB(0);
                             if (!ok) break;
-                            mfx_temporal.colorTexture = color_view;
+                            mfx_temporal.colorTexture = temporal_color;
                             mfx_temporal.depthTexture = depth_tex;
                             mfx_temporal.motionTexture = motion_tex;
                             mfx_temporal.outputTexture = out_tex;
