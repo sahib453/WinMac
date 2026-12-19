@@ -81,7 +81,9 @@ pub fn uniform_tiles(program: &[u8], mode: &str) -> Result<Vec<u8>, String> {
     } else {
         result.extend_from_slice(&source[85756..2249318]);
     }
-    if matches!(mode, "ballot" | "votes-before" | "votes-after") {
+    if mode == "lighting" {
+        result = ballot::light_list(&ballot::rewrite(&result, "ballot")?)?;
+    } else if matches!(mode, "ballot" | "votes-before" | "votes-after") {
         result = ballot::rewrite(&result, mode)?;
     }
     result.resize(result.len().next_multiple_of(32) + 32, 0);

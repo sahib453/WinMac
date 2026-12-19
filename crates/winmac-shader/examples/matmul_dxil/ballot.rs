@@ -27,7 +27,37 @@ fn barrier(out: &mut Vec<u8>, next: usize) {
     record(out, 34, [0, 32768, 37, next + 367, next + 310, next + 311]);
 }
 
-fn exchange(out: &mut Vec<u8>, base: usize, predicate: usize, slot: usize) -> [usize; 2] {
+pub fn light_list(source: &[u8]) -> Result<Vec<u8>, String> {
+    let mut result = Vec::with_capacity(source.len());
+    let mut cursor = 0;
+    for base in [6122, 6340, 6422, 41674, 41740] {
+        let mut template = Vec::new();
+        exchange_prefix(&mut template, base, base - 1, LOCKSTEP);
+        record(
+            &mut template,
+            43,
+            [0, 31, base + 6 + LOCKSTEP, base + 6 + 350, base + 6 + 350],
+        );
+        record(&mut template, 20, [1, 3, 3, 0]);
+        record(&mut template, 2, [1, base + 8 + 348, 10]);
+        barrier(&mut template, base + 9);
+        record(&mut template, 28, [1, base + 9 + 350, 33]);
+        let start = cursor
+            + source[cursor..]
+                .windows(template.len())
+                .position(|window| window == template)
+                .ok_or_else(|| format!("Unexpected light-list vote at value {base}"))?;
+        result.extend_from_slice(&source[cursor..start]);
+        for offset in 0..10 {
+            copy_i32(&mut result, base + offset, base - 1);
+        }
+        cursor = start + template.len();
+    }
+    result.extend_from_slice(&source[cursor..]);
+    Ok(result)
+}
+
+fn exchange_prefix(out: &mut Vec<u8>, base: usize, predicate: usize, slot: usize) {
     record(
         out,
         34,
@@ -40,6 +70,10 @@ fn exchange(out: &mut Vec<u8>, base: usize, predicate: usize, slot: usize) -> [u
     record(out, 43, [0, 31, base + 5 + slot, base + 5 + 350, 1]);
     record(out, 44, [1, 5, 3, 0]);
     barrier(out, base + 6);
+}
+
+fn exchange(out: &mut Vec<u8>, base: usize, predicate: usize, slot: usize) -> [usize; 2] {
+    exchange_prefix(out, base, predicate, slot);
     if slot == LOCKSTEP {
         record(
             out,
