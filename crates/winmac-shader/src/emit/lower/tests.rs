@@ -2047,8 +2047,8 @@ fn the_dwords_of_one_scalar_load_are_read_four_a_call_when_wide() {
 /// and a load whose last dword is at `0xffff_fffc`, four a call.
 #[test]
 fn a_scalar_load_wrapping_past_32_bits_is_read_a_dword_a_call() {
-    // (dwords, the calls the switch makes)
-    for (count, calls) in [(4, 4), (8, 5), (16, 7)] {
+    // (dwords, the calls the switch makes; non-wrapping suffix chunks are widened)
+    for (count, calls) in [(4, 3), (8, 4), (16, 6)] {
         let narrow = scalar_load_raw_loads(count, -4, false);
         let wide = scalar_load_raw_loads(count, -4, true);
         let offsets: Vec<u32> = (0..count).map(|k| (4 * k).wrapping_sub(4)).collect();

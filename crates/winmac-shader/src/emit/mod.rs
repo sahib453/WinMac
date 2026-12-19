@@ -320,8 +320,10 @@ mod mark_tests;
 mod mask_flag_tests;
 #[cfg(test)]
 mod mask_join_tests;
+mod counted;
 mod deltas;
 mod rect;
+mod threading;
 pub use container::sign as sign_container;
 pub use deltas::{VERTEX_DELTA_TOP, VERTEX_DELTAS, needs_vertex_deltas, vertex_delta_gs};
 pub use rect::{rectangle_gs, right_angle};
@@ -1576,7 +1578,29 @@ fn emit_pruned(
         }
     }
     HALF_READS.with(|r| r.borrow_mut().clear());
-    let made = emit_form(input, options, keep);
+    let mut made = emit_form(input, options, keep);
+    if matches!(made, Err(ShaderError::Unsupported { .. })) {
+        let edges = threading::constant_edges(input.p, input.st);
+        if !edges.is_empty()
+            && let Ok(tp) = crate::ir::thread_edges(input.p, &edges)
+            && let Ok(tst) = crate::structure::structure(&tp)
+            && let Ok(tio) = crate::io::raise(&tp, input.native)
+            && let Ok(tres) =
+                crate::resource::track(&tp, &input.native.layout, input.native.stage, Some(&tst))
+        {
+            let threaded = EmitInput {
+                c: input.c,
+                native: input.native,
+                p: &tp,
+                st: &tst,
+                io: &tio,
+                res: &tres,
+            };
+            if let Ok(ok) = emit_form(&threaded, options, keep) {
+                made = Ok(ok);
+            }
+        }
+    }
     if keep.is_none() {
         let reads = HALF_READS.with(|r| std::mem::take(&mut *r.borrow_mut()));
         set_halves_report("form", &reads);

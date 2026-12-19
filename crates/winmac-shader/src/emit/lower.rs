@@ -41,7 +41,7 @@ mod known;
 pub(crate) mod lds_order;
 pub(crate) mod lds_rounds;
 mod mac;
-mod mesh;
+pub(super) mod mesh;
 mod quad_swap;
 mod thread_counts;
 mod together;
@@ -1873,13 +1873,18 @@ impl<'a> Lower<'a> {
                 self.s.m.new_block()
             });
         }
-        // Loop headers count iterations (`LOOP_LIMIT`).
+        // Loop headers count iterations (`LOOP_LIMIT`), except loops proven to
+        // count to a literal within `counted::FOLLOWED` passes.
+        let mut counted = None;
         for &b in &order {
-            let header = p.blocks[b]
-                .preds
-                .iter()
-                .any(|&q| self.block[q].is_some() && self.rpo[b] <= self.rpo[q]);
-            if header {
+            let back = |q: usize| self.block[q].is_some() && self.rpo[b] <= self.rpo[q];
+            let header = p.blocks[b].preds.iter().any(|&q| back(q));
+            if header
+                && counted
+                    .get_or_insert_with(|| super::counted::Counted::new(p))
+                    .passes(b, back)
+                    .is_none()
+            {
                 let blk = self.block[b].expect("reachable");
                 let phi = self.s.m.phi(blk, self.s.t.i32);
                 self.counters.insert(b, (phi, Vec::new()));

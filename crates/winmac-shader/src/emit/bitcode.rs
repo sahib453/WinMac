@@ -582,6 +582,13 @@ impl Module {
                     u.sampler_heap |= sampler;
                 }
                 u.wave |= name.starts_with("dx.op.wave") || name.starts_with("dx.op.quad");
+                u.discard |= name == "dx.op.discard";
+                u.uav_writes |= name.starts_with("dx.op.rawBufferStore")
+                    || name.starts_with("dx.op.bufferStore")
+                    || name.starts_with("dx.op.textureStore")
+                    || name.starts_with("dx.op.atomicBinOp")
+                    || name.starts_with("dx.op.atomicCompareExchange")
+                    || name.starts_with("dx.op.bufferUpdateCounter");
             }
         }
         u
@@ -1837,6 +1844,10 @@ pub struct Uses {
     pub int64: bool,
     /// Live native half or i16, after pruning.
     pub native16: bool,
+    /// Live `dx.op.discard`.
+    pub discard: bool,
+    /// Live UAV store, atomic, or counter update.
+    pub uav_writes: bool,
 }
 
 /// Kept globals/functions and 0-based live instruction offsets computed in one pass.

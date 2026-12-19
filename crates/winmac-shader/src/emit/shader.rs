@@ -760,6 +760,10 @@ impl Shader {
         if passes != 0 {
             self.m.optimise(passes);
         }
+        if self.pixel {
+            self.m.dedup_discards();
+        }
+        self.m.dedup_barriers();
         // The flags of what lowering made, as the module writes it: what only
         // unread values or never-taken edges used is not written.
         let uses = self.m.uses();
@@ -771,6 +775,13 @@ impl Shader {
             (flags::NATIVE16, uses.native16),
         ] {
             self.flags = if used { self.flags | flag } else { self.flags & !flag };
+        }
+        // Recover hardware early depth-stencil (`[[early_fragment_tests]]`) on
+        // opaque pixel shaders that have no live discard, UAV writes, ROVs,
+        // depth/stencil/coverage exports, or soft-clip inputs when
+        // `WINMAC_EARLY_DEPTH_RECOVER=1`.
+        if self.can_recover_early_depth(&uses) && early_depth_recover() {
+            self.flags |= flags::EARLY_DEPTH_STENCIL;
         }
         // UAVs outside pixel and compute programs (the write and read marks
         // of vertex, geometry and mesh programs), as DXC counts them: UAV
@@ -1211,6 +1222,21 @@ impl Shader {
         self.m.replace_const(old, new);
     }
 
+    fn can_recover_early_depth(&self, uses: &super::bitcode::Uses) -> bool {
+        self.pixel
+            && !uses.discard
+            && !uses.uav_writes
+            && (self.flags & (flags::ROVS | flags::STENCIL_REF)) == 0
+            && !self
+                .outputs
+                .iter()
+                .any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
+            && !self
+                .inputs
+                .iter()
+                .any(|e| e.kind == 0 && e.name == super::lower::mesh::CLIP_NAME)
+    }
+
     fn signature_md(&mut self, elements: Vec<SigElement>) -> Option<Md> {
         if elements.is_empty() {
             return None;
@@ -1250,6 +1276,16 @@ impl Shader {
         }
         Some(self.m.md_node(list))
     }
+}
+
+fn early_depth_recover() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("WINMAC_EARLY_DEPTH_RECOVER").as_deref(),
+            Ok("1" | "true" | "on" | "yes")
+        )
+    })
 }
 
 #[cfg(all(test, windows))]
