@@ -88,6 +88,7 @@ let inputOptions = [
     Option("PROMPTS", "Button prompts", "auto:Follow input|keyboard:Keyboard|xbox:Xbox|playstation:PlayStation|nintendo:Nintendo",
            "Native DualSense input follows the last device used by default. Xbox layout keeps Xbox icons. Custom icons require a supported game build."),
     Option("HOST_PADS", "Game controllers", "1:On|0:Off", "Pair a DualSense, Xbox or other SDL-compatible controller with macOS before play."),
+    Option("NATIVE_ANY_PAD", "Other controllers natively", "1:On|0:Off", "With DualSense native input on, also reads a DualShock 4 or another controller that macOS pairs but the game does not see."),
     Option("ONE_PAD", "Combine keyboard and controllers", "1:On|0:Off", "On by default. Turn off to expose separate controllers."),
     Option("MOUSE_PAD", "Mouse look"),
     Option("MOUSE_SENS", "Mouse speed", "0.5|0.75|1|1.25|1.5|1.75|2|2.5|3"),

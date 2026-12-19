@@ -305,6 +305,7 @@ When `WINMAC_UPSCALER` or a custom render scale is applied without `WINMAC_OUTPU
 | `WINMAC_PAD_RUMBLE` | `0` | `1` turns XInput rumble on |
 | `WINMAC_PROMPTS` | `auto` with native DualSense input on Metal unless using Xbox layout | `playstation` for fixed symbols or `auto` for live keyboard, PlayStation and Xbox prompts on the supported build. Legacy `switch` selects Nintendo and `0` follows the keyboard fallback. Use `xbox` for original icons |
 | `WINMAC_DUALSENSE` | `0` | `1` reads one DualSense via Apple GameController while present (native Metal only) |
+| `WINMAC_NATIVE_ANY_PAD` | `0` | With `WINMAC_DUALSENSE=1` and no DualSense connected, `1` reads any other standard pad GameController sees (a DualShock 4, an Xbox pad) the same way, for pads Wine's XInput does not list on macOS. Rumble only; the touchpad, triggers and light effects stay DualSense-only |
 | `WINMAC_DUALSENSE_FEEDBACK` | `1` | With native DualSense, `0` disables grip vibration and all trigger effects |
 | `WINMAC_DUALSENSE_SPLIT` | `0` | Send low-frequency rumble to the left grip and high-frequency rumble to the right when both are available |
 | `WINMAC_DUALSENSE_PULSES` | `0` | Preserve short grip vibrations between polls and during player startup. See [DualSense diagnostics](macos.md#dualsense-diagnostics) |

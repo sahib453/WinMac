@@ -118,7 +118,16 @@ static void count_request(FeedbackStats *s, const Sample *a)
 
 // GameInput bit order, matching gameinput.rs. Create and touchpad click both
 // mean View. The OS keeps the PS button. Up on the thumbsticks is positive.
-static Sample read_pad(GCDualSenseGamepad *p)
+// macOS port: any standard pad reads the same way (a DualShock 4 here: Wine's XInput lists none on macOS). Only
+// a DualSense or a DualShock has the touchpad click.
+static GCControllerButtonInput *touchpad_button(GCExtendedGamepad *p)
+{
+    if ([p isKindOfClass:GCDualSenseGamepad.class]) return ((GCDualSenseGamepad *)p).touchpadButton;
+    if ([p isKindOfClass:GCDualShockGamepad.class]) return ((GCDualShockGamepad *)p).touchpadButton;
+    return nil;
+}
+
+static Sample read_pad(GCExtendedGamepad *p)
 {
     GCControllerButtonInput *buttons[] = {
         p.buttonMenu, p.buttonOptions, p.buttonA, p.buttonB, p.buttonX, p.buttonY,
@@ -132,7 +141,7 @@ static Sample read_pad(GCDualSenseGamepad *p)
     };
     for (unsigned i = 0; i < sizeof(buttons) / sizeof(buttons[0]); i++)
         if (buttons[i].isPressed) s.buttons |= 1ULL << i;
-    if (p.touchpadButton.isPressed) s.buttons |= 2;
+    if (touchpad_button(p).isPressed) s.buttons |= 2;
     return s;
 }
 
@@ -698,12 +707,14 @@ static void release_pad(void)
 {
     post_usb((UsbRequest){0});
     report_feedback(CACurrentMediaTime(), true);
-    GCDualSenseGamepad *p = (id)controller.extendedGamepad;
-    if (applied[0].kind) [p.leftTrigger setModeOff];
-    if (applied[1].kind) [p.rightTrigger setModeOff];
+    if ([controller.extendedGamepad isKindOfClass:GCDualSenseGamepad.class]) {
+        GCDualSenseGamepad *p = (id)controller.extendedGamepad;
+        if (applied[0].kind) [p.leftTrigger setModeOff];
+        if (applied[1].kind) [p.rightTrigger setModeOff];
+        left_trigger(p.leftTrigger, 0, 0);
+        right_trigger(p.rightTrigger, 0, 0);
+    }
     memset(applied, 0, sizeof(applied));
-    left_trigger(p.leftTrigger, 0, 0);
-    right_trigger(p.rightTrigger, 0, 0);
     trigger_dirty = false;
     stop_handles();
     if (colored && old_color) controller.light.color = old_color;
@@ -715,20 +726,45 @@ static void release_pad(void)
 
 static unsigned native_count;
 
+// macOS port: a DualSense first; with none, `WINMAC_NATIVE_ANY_PAD=1` takes any other standard pad (a DualShock 4,
+// an Xbox pad) the same way, without the DualSense-only effects.
+static bool any_pad_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("WINMAC_NATIVE_ANY_PAD"); on = v && !strcmp(v, "1"); }
+    return on;
+}
+
+static bool usable_pad(GCController *c)
+{
+    if ([c.extendedGamepad isKindOfClass:GCDualSenseGamepad.class]) return true;
+    return any_pad_enabled() && c.extendedGamepad != nil;
+}
+
 static void select_pad(NSArray<GCController *> *pads)
 {
     native_count = 0;
     for (GCController *c in pads)
         if ([c.extendedGamepad isKindOfClass:GCDualSenseGamepad.class]) native_count++;
-    if ([controller.extendedGamepad isKindOfClass:GCDualSenseGamepad.class] &&
-        [pads containsObject:controller]) return;
+    bool have_dualsense = native_count > 0;
+    if (controller && [pads containsObject:controller] && usable_pad(controller) &&
+        ([controller.extendedGamepad isKindOfClass:GCDualSenseGamepad.class] || !have_dualsense)) return;
     if (controller) {
         release_pad();
         controller = nil;
-        fprintf(stderr, "winmac_metal: DualSense disconnected\n");
+        fprintf(stderr, "winmac_metal: native pad disconnected\n");
     }
-    for (GCController *c in pads) {
-        if (![c.extendedGamepad isKindOfClass:GCDualSenseGamepad.class]) continue;
+    for (int pass = 0; pass < 2 && !controller; pass++) for (GCController *c in pads) {
+        bool dualsense = [c.extendedGamepad isKindOfClass:GCDualSenseGamepad.class];
+        if (pass == 0 ? !dualsense : (dualsense || !usable_pad(c))) continue;
+        if (!dualsense) {
+            controller = c;
+            generation++;
+            split = separate_grips(c.haptics.supportedLocalities);
+            fprintf(stderr, "winmac_metal: native pad connected (%s, rumble %s)\n", c.vendorName.UTF8String ?: "unnamed",
+                    !c.haptics.supportedLocalities.count ? "unavailable" : split ? "left/right motors" : "combined");
+            break;
+        }
         controller = c;
         generation++;
         split = separate_grips(c.haptics.supportedLocalities);
@@ -926,8 +962,9 @@ static void tick(void)
     if (!focused && was_focused) release_pad();
     was_focused = focused;
     GCDualSenseGamepad *p = (id)controller.extendedGamepad;
-    Sample s = focused ? read_pad(p) : (Sample){0};
-    if (focused && active_tuning.touchpad) {
+    bool dualsense = [p isKindOfClass:GCDualSenseGamepad.class];
+    Sample s = focused ? read_pad((GCExtendedGamepad *)p) : (Sample){0};
+    if (focused && active_tuning.touchpad && dualsense) {
         GCControllerDirectionPad *one = p.touchpadPrimary, *two = p.touchpadSecondary;
         float x = one.xAxis.value, y = one.yAxis.value, u = two.xAxis.value, v = two.yAxis.value;
         bool click = p.touchpadButton.isPressed;
@@ -962,9 +999,9 @@ static void tick(void)
     } else {
         handles(out.motors[0], out.motors[1], now);
     }
-    if (!game_trigger(p.leftTrigger, 0, brake_level))
+    if (dualsense && !game_trigger(p.leftTrigger, 0, brake_level))
         left_trigger(p.leftTrigger, out.motors[2], brake_level);
-    if (!game_trigger(p.rightTrigger, 1, notch_level))
+    if (dualsense && !game_trigger(p.rightTrigger, 1, notch_level))
         right_trigger(p.rightTrigger, out.motors[3], notch_level);
     static bool audio_active;
     if (active_tuning.audio || audio_active) {
