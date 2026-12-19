@@ -4,6 +4,19 @@ set -euo pipefail
 cd "$(dirname "$0")/../../.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+# Run only the launcher step with a stand-in build command. A setup
+# started from the System page must leave the running launcher intact.
+mkdir "$work/setup"
+sed -n '/^# Leave the running app intact/,$p' setup.sh >"$work/setup/launcher-step"
+(
+    cd "$work/setup"
+    echo 'echo built >> calls' > "Build Launcher.command"
+    for skip in 1 0; do
+        WINMAC_SKIP_LAUNCHER_BUILD=$skip /bin/zsh -efc 'say() { :; }; source ./launcher-step' >/dev/null
+        if [[ $skip == 1 ]]; then test ! -e calls; else test "$(cat calls)" = built; fi
+    done
+)
+echo "Setup builds the launcher once and skips it from System"
 script="$PWD/WinMac.app/Contents/Resources/update.sh"
 version=$(plutil -extract CFBundleShortVersionString raw WinMac.app/Contents/Info.plist)
 stage="$work/WinMac"
@@ -16,9 +29,10 @@ cp setup.sh .winmac-root "$live/"
 touch "$live/WinMac.app/old" "$live/tools/local" "$live/winmac.toml" "$live/target/save"
 if command -v x86_64-w64-mingw32-gcc >/dev/null; then
     cp tools/macos/metal-bridge.sh "$stage/tools/macos/"
-    mkdir -p "$stage/tools/metal/"{bridge,frame-replay}
-    cp tools/metal/frame-replay/frame-capture.h "$stage/tools/metal/frame-replay/"
-    cp tools/metal/bridge/{shadow-blur,hair-exchange}.h "$stage/tools/metal/bridge/"
+    mkdir -p "$stage/tools/metal/"{bridge,frame-replay,fg-projection}
+    cp tools/metal/fg-projection/projected.h "$stage/tools/metal/fg-projection/"
+    cp tools/metal/frame-replay/*capture.h "$stage/tools/metal/frame-replay/"
+    cp tools/metal/bridge/*.h tools/metal/bridge/dualsense.m tools/metal/bridge/dualsense-volume.m tools/metal/bridge/msc-worker.c "$stage/tools/metal/bridge/"
     mkdir "$live/target/metal"
     # An installed FSR 4 bridge is built again too (where its runtime folder is on this Mac).
     if [[ -d "$HOME/Library/Application Support/fsr4-native-macos/src" ]]; then
@@ -45,8 +59,15 @@ test -f "$live"/.winmac-backup-*/files/tools/local
 test -f "$live/winmac.toml"
 test -f "$live/target/save"
 if [[ -d $live/target/metal ]]; then
+    test -x "$live/target/metal/gpu-family"
+    test -x "$live/target/metal-speaker-trial/gpu-family"
+    test -x "$live/target/metal/x86_64-unix/dualsense-volume"
     test -s "$live/target/metal/x86_64-unix/winmac_metal.so"
     test -s "$live/target/metal/x86_64-windows/winmac_metal.dll"
+    test -x "$live/target/metal-speaker-trial/x86_64-unix/dualsense-volume"
+    test -s "$live/target/metal-speaker-trial/x86_64-unix/winmac_metal.so"
+    test -s "$live/target/metal-speaker-trial/x86_64-windows/winmac_metal.dll"
+    ! cmp -s "$live/target/"{metal,metal-speaker-trial}/x86_64-unix/winmac_metal.so || exit 1
 fi
 if [[ -d $live/target/metal-fsr4 ]]; then
     test -s "$live/target/metal-fsr4/x86_64-unix/winmac_metal.so"
@@ -76,3 +97,30 @@ git -C "$work/checkout" restore setup.sh
 bash "$script" "$work/checkout" "$work/update.zip" "v$version"
 test -f "$work/checkout/new"
 codesign --verify --strict "$work/checkout/WinMac.app"
+
+# A checkout that holds the release already (here one commit past it) with an older launcher: nothing of the release
+# is installed and the launcher is built from the checkout's own sources.
+touch "$work/checkout/local"
+git -C "$work/checkout" add local
+git -C "$work/checkout" commit -qm ahead
+head=$(git -C "$work/checkout" rev-parse HEAD)
+rm -rf "$work/checkout/WinMac.app"
+mkdir "$work/checkout/WinMac.app"
+if bash "$script" "$work/checkout" "$work/update.zip" "v$version" 2> "$work/ahead.err"; then exit 1; fi
+grep -q "already has v$version" "$work/ahead.err"
+printf '#!/bin/bash\ntouch WinMac.app/built\n' > "$work/checkout/Build Launcher.command"
+bash "$script" "$work/checkout" "$work/update.zip" "v$version"
+test -f "$work/checkout/WinMac.app/built"
+test ! -e "$work/checkout/WinMac.app/Contents"
+test "$(git -C "$work/checkout" rev-parse HEAD)" = "$head"
+test ! -e "$work/checkout/.winmac-update"
+
+# Histories that each have a commit the other lacks are still refused.
+touch "$repo/next"
+git -C "$repo" add next
+git -C "$repo" commit -qm next
+git -C "$repo" tag -f "v$version" > /dev/null
+if bash "$script" "$work/checkout" "$work/update.zip" "v$version" 2> "$work/split.err"; then exit 1; fi
+grep -q "Update it manually" "$work/split.err"
+test "$(git -C "$work/checkout" rev-parse HEAD)" = "$head"
+echo "PASS launcher-update"

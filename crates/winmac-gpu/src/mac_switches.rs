@@ -269,6 +269,71 @@ pub(crate) fn fast_flush() -> bool {
     })
 }
 
+/// Whether float min/max/med3 lower directly to DXIL `FMin`/`FMax` without
+/// bitcast denormal flushes or signed-zero ordering
+/// (`winmac_shader::emit::Options::fast_minmax`). Only with
+/// `WINMAC_FAST_MINMAX=1` (off by default).
+pub(crate) fn fast_minmax() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_FAST_MINMAX").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "WINMAC_FAST_MINMAX=1: float min/max/med3 lower directly to DXIL FMin/FMax without bitcast flushes or signed-zero fix-ups"
+            );
+        }
+        on
+    })
+}
+
+/// Whether exact shorter f16 roundings apply
+/// (`winmac_shader::emit::Options::f16_lean`, `lower::f16_lean`): only with
+/// `WINMAC_F16_LEAN=1`. Produces the same bits as the default exact forms.
+pub(crate) fn f16_lean() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_F16_LEAN").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "WINMAC_F16_LEAN=1: f16 narrowing by f32 addition, fused f16 multiply-adds through a round-to-odd sum"
+            );
+        }
+        on
+    })
+}
+
+/// Whether f16 additions, subtractions, multiplications and multiply-adds use
+/// native binary16 arithmetic (`winmac_shader::emit::Options::native_f16`,
+/// `lower::native16`): only with `WINMAC_NATIVE_F16=1`.
+pub(crate) fn native_f16() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_NATIVE_F16").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "WINMAC_NATIVE_F16=1: f16 sums, products and multiply-adds use native binary16 arithmetic"
+            );
+        }
+        on
+    })
+}
+
+/// Whether `WINMAC_HALVES_WHOLE_WAVE=1` preserves non-trivial opened
+/// `s_cbranch_execz` skips as threadgroup-uniform lockstep branches instead of
+/// flattening them (`winmac_shader::emit::Options::halves_group_skip`).
+pub(crate) fn group_skip() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_HALVES_GROUP_SKIP").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "WINMAC_HALVES_GROUP_SKIP=1: opened execz skips run as threadgroup-uniform lockstep branches so empty groups skip the body"
+            );
+        }
+        on
+    })
+}
+
 /// Whether the analysis of values one per console wave in halves leaves out three
 /// lane-dependent inputs (`v_div_fmas`'s VCC, the inline sources 251-254
 /// and attributes, a MAC's accumulator and `v_swap_b32`'s other side;
@@ -646,6 +711,56 @@ pub(crate) fn dispatch_batch_at(b: bool) -> bool {
     crate::ab::flag_at("WINMAC_DISPATCH_BATCH", b, asked, |v| dispatch_rule(Some(v)))
 }
 
+/// Whether a compute program's walks of a ray-tracing structure are translated as host ray queries
+/// (`winmac_shader::emit::Options::ray_queries`, `winmac_shader::emit::queries`): `WINMAC_RAY_QUERIES=1`, or
+/// `WINMAC_RAY_QUERIES=<hash>[,<hash>...]` for those programs only (16 hex digits each, as `shader translated`
+/// lines print them), to try one program at a time. Off by default. Only a program whose every walk the
+/// translator explains is taken. Needs the host structures (`WINMAC_METAL_RT`).
+pub(crate) fn ray_queries() -> bool {
+    let (all, only) = ray_queries_rule();
+    *all || !only.is_empty()
+}
+
+/// [`ray_queries`] for the program in `container`. A program `WINMAC_SHADER_REPLACE` names takes its
+/// replacement, which fits the translation that walks, not the one that traces: it is not one.
+pub(crate) fn ray_queries_for(container: &[u8]) -> bool {
+    let (all, only) = ray_queries_rule();
+    if !*all && only.is_empty() {
+        return false;
+    }
+    let hash = blake3::hash(container).to_hex()[..16].to_owned();
+    // (The replacements are the Windows build's, and the tests'.)
+    #[cfg(any(windows, test))]
+    let replaced = crate::shader_replace::names(&hash);
+    #[cfg(not(any(windows, test)))]
+    let replaced = false;
+    (*all || only.contains(&hash)) && !replaced
+}
+
+fn ray_queries_rule() -> &'static (bool, Vec<String>) {
+    static RULE: OnceLock<(bool, Vec<String>)> = OnceLock::new();
+    RULE.get_or_init(|| {
+        let value = std::env::var("WINMAC_RAY_QUERIES").unwrap_or_default();
+        let value = value.trim();
+        let all = value == "1";
+        let only: Vec<String> = if all {
+            Vec::new()
+        } else {
+            value
+                .split(',')
+                .map(|h| h.trim().to_owned())
+                .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+                .collect()
+        };
+        if all {
+            tracing::info!("WINMAC_RAY_QUERIES=1: walks of a ray-tracing structure the translator explains are translated as host ray queries");
+        } else if !only.is_empty() {
+            tracing::info!(programs = ?only, "WINMAC_RAY_QUERIES: walks are translated as host ray queries in these programs only");
+        }
+        (all, only)
+    })
+}
+
 /// Whether every BVH node test misses without reading the node
 /// (`winmac_shader::emit::Options::bvh_miss`): `WINMAC_BVH_MISS=1`. Off by default. This line holds the structure
 /// builder back, so the title's reflection rays walk memory that was never
@@ -916,11 +1031,11 @@ pub(crate) fn wide_loads() -> bool {
         let on = match env.as_deref() {
             Some(v) => shader_opt_wide(Some(v)),
             None => {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 {
                     crate::metal::on()
                 }
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "macos")))]
                 {
                     false
                 }
@@ -1029,6 +1144,19 @@ pub(crate) fn f16_host() -> bool {
         let on = setting(std::env::var("WINMAC_F16_HOST").ok().as_deref(), false);
         if on {
             tracing::info!("WINMAC_F16_HOST=1: 16-bit float results go through the host's conversion, fused f16 multiply-adds through an f32 multiply-add");
+        }
+        on
+    })
+}
+
+/// Explicit opt-in for verified Metal Shader Converter / GPU pairs. A DXIL
+/// half cast is distinct from the legacy, potentially truncating conversion.
+pub(crate) fn native_f16_rne() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("WINMAC_METAL_F16_RNE").is_ok_and(|v| v == "1");
+        if on {
+            tracing::info!("WINMAC_METAL_F16_RNE=1: native half narrowing for nearest-even results");
         }
         on
     })

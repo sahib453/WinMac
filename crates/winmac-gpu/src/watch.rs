@@ -85,10 +85,12 @@ pub fn fault_tracking() -> bool {
     *ON
 }
 
-/// Whether tracking runs under Rosetta, so the stores Rosetta cannot resume
-/// after a fault must be rewritten at load time (`winmac_loader::masked`).
+/// Whether tracking runs under Wine on macOS (Rosetta 2 or native ARM64 Wine +
+/// CrossArch/FEX), where unpatched 256-bit AVX masked stores cannot safely resume
+/// after a `PAGE_READONLY` write fault and must be rewritten at load time
+/// (`winmac_loader::masked`).
 pub fn stores_need_patching() -> bool {
-    fault_tracking() && rosetta()
+    fault_tracking() && wine_darwin()
 }
 
 /// `fault_tracking` from the variable's value and the default.
@@ -100,27 +102,88 @@ fn decide(var: Option<&str>, default: bool) -> bool {
     }
 }
 
-/// Whether x86-64 code here runs under Rosetta: Wine on macOS, whose
-/// x86-64 Wine only runs that way on the Apple silicon Macs D3DMetal needs.
-pub fn rosetta() -> bool {
-    use std::ffi::{CStr, c_char};
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-    type HostVersion = unsafe extern "C" fn(*mut *const c_char, *mut *const c_char);
-    // SAFETY: ntdll is always loaded and both names end with a NUL. Wine's
-    // `wine_get_host_version` (cdecl, two out pointers) sets them to static
-    // strings: the host's `uname` system name and release.
-    unsafe {
-        let Some(f) = GetProcAddress(
-            GetModuleHandleA(c"ntdll.dll".as_ptr().cast()),
-            c"wine_get_host_version".as_ptr().cast(),
-        ) else {
+/// Whether this process is running under Wine on macOS (either x86-64 Wine
+/// under Rosetta 2, or native ARM64 Wine + CrossArch/FEX).
+pub fn wine_darwin() -> bool {
+    static DARWIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DARWIN.get_or_init(|| {
+        use std::ffi::{CStr, c_char};
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        type HostVersion = unsafe extern "C" fn(*mut *const c_char, *mut *const c_char);
+        // SAFETY: ntdll is always loaded and both names end with a NUL. Wine's
+        // `wine_get_host_version` (cdecl, two out pointers) sets them to static
+        // strings: the host's `uname` system name and release.
+        unsafe {
+            let Some(f) = GetProcAddress(
+                GetModuleHandleA(c"ntdll.dll".as_ptr().cast()),
+                c"wine_get_host_version".as_ptr().cast(),
+            ) else {
+                return false;
+            };
+            let f: HostVersion = std::mem::transmute(f);
+            let (mut sysname, mut release) = (std::ptr::null(), std::ptr::null());
+            f(&mut sysname, &mut release);
+            !sysname.is_null() && CStr::from_ptr(sysname) == c"Darwin"
+        }
+    })
+}
+
+/// Whether this process is running under native ARM64 Wine on macOS
+/// (Wine 11.23+ / 12.0+ with ARM64EC/CrossArch/FEX) rather than x86-64 Wine under Rosetta 2.
+pub fn native_arm64_wine() -> bool {
+    static ARM64: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ARM64.get_or_init(|| {
+        if !wine_darwin() {
             return false;
-        };
-        let f: HostVersion = std::mem::transmute(f);
-        let (mut sysname, mut release) = (std::ptr::null(), std::ptr::null());
-        f(&mut sysname, &mut release);
-        !sysname.is_null() && CStr::from_ptr(sysname) == c"Darwin"
-    }
+        }
+        match std::env::var("WINMAC_WINE_ARM64").ok().as_deref() {
+            Some("1") => return true,
+            Some("0") => return false,
+            _ => {}
+        }
+        if cfg!(target_arch = "arm64ec") {
+            return true;
+        }
+        use std::ffi::c_void;
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        type IsWow64Process2Fn = unsafe extern "system" fn(*mut c_void, *mut u16, *mut u16) -> i32;
+        const IMAGE_FILE_MACHINE_ARM64: u16 = 0xAA64;
+        // SAFETY: kernel32 is always loaded; `IsWow64Process2` is queried dynamically
+        // so older Wine builds without it return `false`.
+        unsafe {
+            let Some(f) = GetProcAddress(
+                GetModuleHandleA(c"kernel32.dll".as_ptr().cast()),
+                c"IsWow64Process2".as_ptr().cast(),
+            ) else {
+                return false;
+            };
+            let f: IsWow64Process2Fn = std::mem::transmute(f);
+            let (mut proc_machine, mut native_machine) = (0u16, 0u16);
+            f(-1isize as *mut c_void, &mut proc_machine, &mut native_machine) != 0
+                && native_machine == IMAGE_FILE_MACHINE_ARM64
+        }
+    })
+}
+
+/// Whether x86-64 code here runs under Rosetta 2: Wine on macOS without a
+/// native ARM64 Wine host.
+pub fn rosetta() -> bool {
+    wine_darwin() && !native_arm64_wine()
+}
+
+/// Whether this process is running under Apple's CrossArchitecture.framework
+/// x86-64 translator (`libcrossarchitecture.dll`) inside native ARM64 Wine.
+pub fn crossarch() -> bool {
+    static CROSSARCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CROSSARCH.get_or_init(|| {
+        if !native_arm64_wine() {
+            return false;
+        }
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
+        // SAFETY: `GetModuleHandleA` with a static NUL-terminated name only
+        // inspects the loaded module list.
+        unsafe { !GetModuleHandleA(c"libcrossarchitecture.dll".as_ptr().cast()).is_null() }
+    })
 }
 
 /// The unit tracked and copied: 64 KiB, the console's page. Finer units
@@ -290,9 +353,143 @@ pub(crate) struct Tracked {
     untracked: Vec<(usize, usize)>,
 }
 
+// A 48-bit byte address has 32 bits of 64 KiB page number. Split them 9/9/14:
+// one root, sparse directories and 2 KiB leaves, each covering 1 GiB.
+// GUARDS supplies synchronization. Single-bit removal retains leaves for
+// re-arming after write faults. Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
+const FANOUT: usize = 512;
+const LEAF_PAGES: usize = 1 << 14;
+const DIR_PAGES: usize = FANOUT * LEAF_PAGES;
+const PAGE_LIMIT: usize = FANOUT * DIR_PAGES;
+type PageLeaf = [u64; LEAF_PAGES / 64];
+type PageDirectory = [Option<Box<PageLeaf>>; FANOUT];
+
+struct PageBits {
+    roots: [Option<Box<PageDirectory>>; FANOUT],
+    len: usize,
+}
+
+impl PageBits {
+    const fn new() -> Self {
+        Self { roots: [const { None }; FANOUT], len: 0 }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn leaf(&self, page: usize) -> Option<&PageLeaf> {
+        let dir = self.roots.get(page / DIR_PAGES)?.as_ref()?;
+        dir[page / LEAF_PAGES % FANOUT].as_deref()
+    }
+
+    #[inline]
+    fn contains(&self, &page: &usize) -> bool {
+        self.leaf(page).is_some_and(|leaf| leaf[page % LEAF_PAGES / 64] & (1 << (page % 64)) != 0)
+    }
+
+    #[inline]
+    fn insert(&mut self, page: usize) {
+        let Some(root) = self.roots.get_mut(page / DIR_PAGES) else { return };
+        let dir = root.get_or_insert_with(|| Box::new([const { None }; FANOUT]));
+        let leaf = dir[page / LEAF_PAGES % FANOUT].get_or_insert_with(|| Box::new([0; LEAF_PAGES / 64]));
+        let word = &mut leaf[page % LEAF_PAGES / 64];
+        let mask = 1 << (page % 64);
+        self.len += usize::from(*word & mask == 0);
+        *word |= mask;
+    }
+
+    #[inline]
+    fn remove(&mut self, &page: &usize) -> bool {
+        let Some(Some(dir)) = self.roots.get_mut(page / DIR_PAGES) else { return false };
+        let Some(leaf) = &mut dir[page / LEAF_PAGES % FANOUT] else { return false };
+        let word = &mut leaf[page % LEAF_PAGES / 64];
+        let mask = 1 << (page % 64);
+        let had = *word & mask != 0;
+        *word &= !mask;
+        self.len -= usize::from(had);
+        had
+    }
+
+    // Half-open spans cut at a directory, leaf or word boundary. Never fold
+    // out-of-range probes onto a valid address.
+    #[inline]
+    fn spans(first: usize, last: usize, width: usize) -> impl Iterator<Item = (usize, usize)> {
+        (first / width..last.min(PAGE_LIMIT).div_ceil(width))
+            .map(move |i| (first.max(i * width), last.min((i + 1) * width)))
+    }
+
+    #[inline]
+    fn words(first: usize, last: usize) -> impl Iterator<Item = (usize, u64)> {
+        Self::spans(first, last, 64).map(|(lo, hi)| {
+            let mask = (u64::MAX << (lo % 64)) & (u64::MAX >> (63 - (hi - 1) % 64));
+            (lo % LEAF_PAGES / 64, mask)
+        })
+    }
+
+    fn insert_range(&mut self, first: usize, last: usize) {
+        if first >= last {
+            return;
+        }
+        for (a, b) in Self::spans(first, last, DIR_PAGES) {
+            let dir = self.roots[a / DIR_PAGES].get_or_insert_with(|| Box::new([const { None }; FANOUT]));
+            for (lo, hi) in Self::spans(a, b, LEAF_PAGES) {
+                let leaf = dir[lo / LEAF_PAGES % FANOUT].get_or_insert_with(|| Box::new([0; LEAF_PAGES / 64]));
+                for (i, mask) in Self::words(lo, hi) {
+                    self.len += (mask & !leaf[i]).count_ones() as usize;
+                    leaf[i] |= mask;
+                }
+            }
+        }
+    }
+
+    fn any(&self, first: usize, last: usize) -> bool {
+        self.visit(first, last, |_, _| true)
+    }
+
+    // Visit only nonempty words in address order, stopping on the first hit.
+    fn visit(&self, first: usize, last: usize, mut hit: impl FnMut(usize, u64) -> bool) -> bool {
+        if first >= last || self.is_empty() {
+            return false;
+        }
+        for (a, b) in Self::spans(first, last, DIR_PAGES) {
+            let Some(dir) = &self.roots[a / DIR_PAGES] else { continue };
+            for (lo, hi) in Self::spans(a, b, LEAF_PAGES) {
+                let Some(leaf) = &dir[lo / LEAF_PAGES % FANOUT] else { continue };
+                for (i, mask) in Self::words(lo, hi) {
+                    let bits = leaf[i] & mask;
+                    if bits != 0 && hit(lo / LEAF_PAGES * LEAF_PAGES + i * 64, bits) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn for_each(&self, first: usize, last: usize, mut f: impl FnMut(usize)) {
+        self.visit(first, last, |base, bits| {
+            Self::each_bit(base, bits, &mut f);
+            false
+        });
+    }
+
+    fn each_bit(base: usize, mut bits: u64, mut f: impl FnMut(usize)) {
+        while bits != 0 {
+            f(base + bits.trailing_zeros() as usize);
+            bits &= bits - 1;
+        }
+    }
+}
+
 struct Guards {
     /// Blocks (pages) we made read-only.
-    protected: BTreeSet<usize>,
+    protected: PageBits,
     /// The trackers holding each page.
     holders: BTreeMap<usize, Vec<Arc<Changed>>>,
     /// Pages `[first, last)` of writes the guards do not see that are under
@@ -451,7 +648,7 @@ fn forget_faulted(first: usize, last: usize) {
 /// `WINMAC_NMT_COPIES` asks for it ([`guards_read`]); everything else, and
 /// everything without the switch, takes it for writing ([`guards`]).
 static GUARDS: std::sync::RwLock<Guards> = std::sync::RwLock::new(Guards {
-    protected: BTreeSet::new(),
+    protected: PageBits::new(),
     holders: BTreeMap::new(),
     busy: Vec::new(),
     alias_of: BTreeMap::new(),
@@ -2649,7 +2846,7 @@ fn protect_asked(
         let run_ends = &ends[first..=i];
         i += 1;
         if set(run[0], run[run.len() - 1] + 1) {
-            g.protected.extend(run);
+            g.protected.insert_range(run[0], run[run.len() - 1] + 1);
             for page in run {
                 g.exempt.remove(page);
             }
@@ -2742,7 +2939,7 @@ impl RuntimeRegions {
 /// in every tracker holding them. True if one of `[first, last)` was
 /// guarded.
 fn changed(g: &mut Guards, first: usize, last: usize, save: bool) -> bool {
-    let guarded = g.protected.range(first..last).next().is_some();
+    let guarded = g.protected.any(first, last);
     let others: Vec<usize> = g.alias_of.range(first..last).flat_map(|(_, o)| o.iter().copied()).collect();
     #[cfg(feature = "diagnostics")]
     {
@@ -2766,7 +2963,8 @@ fn changed(g: &mut Guards, first: usize, last: usize, save: bool) -> bool {
 
 /// Gives write access back to the pages of `[first, last)` we guarded.
 fn open_guarded(g: &mut Guards, first: usize, last: usize) {
-    let guarded: Vec<usize> = g.protected.range(first..last).copied().collect();
+    let mut guarded = Vec::new();
+    g.protected.for_each(first, last, |p| guarded.push(p));
     // In runs: one protection change for consecutive pages (a run across
     // two views fails, and goes page by page).
     let mut i = 0;
@@ -2914,7 +3112,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     crate::texback::remapped(at, len);
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     let touches = |g: &Guards| {
-        g.protected.range(first..last).next().is_some()
+        g.protected.any(first, last)
             || g.holders.range(first..last).next().is_some()
             || g.alias_of.range(first..last).next().is_some()
             || g.vetted.range(first..last).next().is_some()
@@ -3596,8 +3794,16 @@ pub(crate) mod tests {
         assert!(decide(None, true));
         assert!(!decide(None, false));
         assert!(!decide(Some("2"), false));
-        // Stores are patched exactly when tracking runs under Rosetta.
-        assert_eq!(stores_need_patching(), fault_tracking() && rosetta());
+        // Stores are patched whenever tracking runs under Wine on macOS.
+        assert_eq!(stores_need_patching(), fault_tracking() && wine_darwin());
+    }
+
+    #[test]
+    fn crossarch_detection_matches_loaded_module() {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
+        // SAFETY: static NUL-terminated module name; read-only PEB lookup.
+        let loaded = unsafe { !GetModuleHandleA(c"libcrossarchitecture.dll".as_ptr().cast()).is_null() };
+        assert_eq!(crossarch(), native_arm64_wine() && loaded);
     }
 
     /// A write-watched allocation of `pages` pages (as the runtime's pools),
@@ -3656,7 +3862,7 @@ pub(crate) mod tests {
         }
         let (first, last) = (p / PAGE, (p + len).div_ceil(PAGE));
         let g = guards();
-        g.protected.range(first..last).next().is_some()
+        g.protected.any(first, last)
             || g.holders.range(first..last).next().is_some()
     }
 
@@ -5163,5 +5369,53 @@ pub(crate) mod tests {
         assert!(!guards().protected.contains(&(alias_c / PAGE)));
         drop(tc2);
         title_memory_remapped(alias_c, PAGE);
+    }
+
+    #[test]
+    fn page_bits_operations_and_boundaries() {
+        let mut bits = PageBits::new();
+        assert!(bits.is_empty());
+        assert_eq!(bits.len(), 0);
+        assert!(!bits.any(0, PAGE_LIMIT));
+
+        // Cross word (64), leaf (16384), and directory (512 * 16384) boundaries.
+        let ranges = [
+            (60, 70),
+            (LEAF_PAGES - 3, LEAF_PAGES + 5),
+            (DIR_PAGES - 2, DIR_PAGES + 3),
+        ];
+        for &(lo, hi) in &ranges {
+            bits.insert_range(lo, hi);
+        }
+        // Re-inserting overlapping ranges keeps len accurate.
+        bits.insert_range(62, 68);
+        bits.insert(LEAF_PAGES);
+        let expected_len: usize = ranges.iter().map(|&(lo, hi)| hi - lo).sum();
+        assert_eq!(bits.len(), expected_len);
+        assert!(!bits.is_empty());
+
+        for &(lo, hi) in &ranges {
+            assert!(!bits.contains(&(lo - 1)));
+            assert!(bits.contains(&lo));
+            assert!(bits.contains(&(hi - 1)));
+            assert!(!bits.contains(&hi));
+            assert!(bits.any(lo - 1, lo + 1));
+            assert!(!bits.any(lo - 10, lo));
+            let mut got = Vec::new();
+            bits.for_each(lo - 2, hi + 2, |p| got.push(p));
+            assert_eq!(got, (lo..hi).collect::<Vec<_>>());
+        }
+
+        // Remove individual bits and verify count and membership.
+        assert!(bits.remove(&65));
+        assert!(!bits.remove(&65));
+        assert!(!bits.contains(&65));
+        assert_eq!(bits.len(), expected_len - 1);
+
+        // Out-of-range probes above PAGE_LIMIT never panic or fold onto valid pages.
+        bits.insert(PAGE_LIMIT);
+        assert!(!bits.contains(&PAGE_LIMIT));
+        assert!(!bits.remove(&PAGE_LIMIT));
+        assert!(!bits.any(PAGE_LIMIT, usize::MAX));
     }
 }

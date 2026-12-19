@@ -65,7 +65,7 @@ impl Lower<'_> {
     /// Whether f16 results go through the host's conversion
     /// ([`super::Mac::f16_host`]; the module notes).
     pub(super) fn f16_host(&self) -> bool {
-        self.x.mac.f16_host || forced("WINMAC_F16_HOST")
+        !self.x.mac.native_f16_rne && (self.x.mac.f16_host || forced("WINMAC_F16_HOST"))
     }
 
     /// [`Lower::narrow16`] through the host's conversion: `f` as an f16 in

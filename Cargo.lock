@@ -244,6 +244,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "fast-bcpack"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "36114b8e8d6cb7ce2321b4374279e3d2f4160b83ddd597f693a46bfa581bd75f"
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -935,7 +941,7 @@ dependencies = [
 
 [[package]]
 name = "winmac"
-version = "0.1.7"
+version = "0.1.11"
 dependencies = [
  "anyhow",
  "blake3",
@@ -950,27 +956,32 @@ dependencies = [
  "winmac-loader",
  "winmac-pe",
  "winmac-shader",
+ "winmac-ultrawide",
 ]
 
 [[package]]
 name = "winmac-core"
-version = "0.1.7"
+version = "0.1.11"
 dependencies = [
  "anyhow",
  "serde",
  "tempfile",
  "thiserror",
  "toml",
+ "tracing",
  "tracing-subscriber",
 ]
 
 [[package]]
 name = "winmac-formats"
-version = "0.1.7"
+version = "0.1.11"
+dependencies = [
+ "fast-bcpack",
+]
 
 [[package]]
 name = "winmac-game"
-version = "0.1.7"
+version = "0.1.11"
 dependencies = [
  "memchr",
  "miniz_oxide",
@@ -985,7 +996,7 @@ dependencies = [
 
 [[package]]
 name = "winmac-gpu"
-version = "0.1.7"
+version = "0.1.11"
 dependencies = [
  "anyhow",
  "blake3",
@@ -997,6 +1008,7 @@ dependencies = [
  "tracing-subscriber",
  "windows",
  "windows-sys",
+ "winmac-core",
  "winmac-formats",
  "winmac-gpu",
  "winmac-metal-proto",
@@ -1006,8 +1018,10 @@ dependencies = [
 
 [[package]]
 name = "winmac-hle"
-version = "0.1.7"
+version = "0.1.11"
 dependencies = [
+ "blake3",
+ "fast-bcpack",
  "miniz_oxide",
  "opus-pure",
  "tempfile",
@@ -1026,7 +1040,7 @@ dependencies = [
 
 [[package]]
 name = "winmac-loader"
-version = "0.1.7"
+version = "0.1.11"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1041,7 +1055,7 @@ dependencies = [
 
 [[package]]
 name = "winmac-metal-host"
-version = "0.1.7"
+version = "0.1.11"
 dependencies = [
  "blake3",
  "block2",
@@ -1054,7 +1068,7 @@ dependencies = [
 
 [[package]]
 name = "winmac-metal-proto"
-version = "0.1.7"
+version = "0.1.11"
 dependencies = [
  "windows",
  "windows-sys",
@@ -1062,7 +1076,7 @@ dependencies = [
 
 [[package]]
 name = "winmac-pe"
-version = "0.1.7"
+version = "0.1.11"
 dependencies = [
  "object",
  "thiserror",
@@ -1070,7 +1084,7 @@ dependencies = [
 
 [[package]]
 name = "winmac-pipeline"
-version = "0.1.7"
+version = "0.1.11"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1081,7 +1095,7 @@ dependencies = [
 
 [[package]]
 name = "winmac-shader"
-version = "0.1.7"
+version = "0.1.11"
 dependencies = [
  "miniz_oxide",
  "thiserror",
@@ -1092,6 +1106,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "winmac-ultrawide"
+version = "0.1.11"
+dependencies = [
+ "miniz_oxide",
+]
+
+[[package]]
 name = "winnow"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1099,7 +1120,7 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "xtask"
-version = "0.1.7"
+version = "0.1.11"
 dependencies = [
  "anyhow",
  "clap",

@@ -4,10 +4,19 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-export WINMAC_FSR4_ROOT="${WINMAC_FSR4_ROOT:-$HOME/Library/Application Support/fsr4-native-macos}"
+# The folder install.sh built the bridge against, where it noted one.
+noted=$(cat "$here/../../../target/metal-fsr4/fsr4-root" 2>/dev/null || true)
+export WINMAC_FSR4_ROOT="${WINMAC_FSR4_ROOT:-${noted:-$HOME/Library/Application Support/fsr4-native-macos}}"
 export WINMAC_FSR4="${WINMAC_FSR4:-1}"
+arch="${WINMAC_BRIDGE_ARCH:-x86_64}"
+case "$arch" in
+    arm64|aarch64) arch=arm64 ;;
+    x86_64) ;;
+    *) echo "unsupported WINMAC_BRIDGE_ARCH: $arch" >&2; exit 2 ;;
+esac
+export WINMAC_BRIDGE_ARCH="$arch"
 sh "$here/build.sh" "$WINMAC_FSR4_ROOT" "$tmp/adapter.o"
-/usr/bin/clang++ -arch x86_64 -std=c++17 -fobjc-arc -mmacosx-version-min=26.0 -O2 \
+/usr/bin/clang++ -arch "$arch" -std=c++17 -fobjc-arc -mmacosx-version-min=26.0 -O2 \
     -I"$tmp" -framework Foundation -framework Metal -framework MetalFX \
     "$tmp/adapter.o" -x objective-c++ - -o "$tmp/probe" <<'PROBE'
 #include "winmac_fsr4.h"
@@ -34,7 +43,8 @@ int main() {
         CHECK(q);
         constexpr int W=1280, H=720, OW=1920, OH=1080;
         const std::string mode = getenv("WINMAC_FSR4");
-        fprintf(stderr, "Testing %s on %s\n", mode.c_str(), d.name.UTF8String);
+        const char *fsr_mode = getenv("WINMAC_FSR4_MODE");
+        fprintf(stderr, "Testing %s on %s\n", (fsr_mode && *fsr_mode) ? fsr_mode : mode.c_str(), d.name.UTF8String);
         id<MTLTexture> color = tex(d, MTLPixelFormatRGBA16Float, W, H);
         id<MTLTexture> depth = tex(d, MTLPixelFormatR32Float, W, H);
         id<MTLTexture> motion = tex(d, MTLPixelFormatRG16Float, W, H);

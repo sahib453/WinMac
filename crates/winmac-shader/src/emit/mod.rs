@@ -330,6 +330,8 @@ mod memory_tests;
 #[cfg(test)]
 mod mesh_probe_tests;
 mod mesh_size;
+mod postfx;
+pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
 #[cfg(all(test, target_os = "macos"))]
 mod msc_tests;
 #[cfg(test)]
@@ -352,7 +354,9 @@ pub mod validator;
 mod valu_tests;
 #[cfg(all(test, windows))]
 mod waterfall_tests;
+pub mod queries;
 mod walk;
+pub use walk::group_skip_stats;
 #[cfg(test)]
 mod walk_tests;
 #[cfg(test)]
@@ -863,6 +867,20 @@ pub struct Options {
     /// on the midpoint of two f16s (one f16 ulp; `lower::host16` says when).
     /// The shader cache keys on it. Mac.
     pub f16_host: bool,
+    /// The backend guarantees native float-to-half RNE with gradual underflow.
+    /// Only known nearest-even sites are eligible. Takes precedence over f16_host.
+    pub native_f16_rne: bool,
+    /// f16 additions, subtractions, multiplications and multiply-adds as native
+    /// binary16 arithmetic where the program rounds to nearest even
+    /// (`lower::native16`; `WINMAC_NATIVE_F16=1`): exact where the host's
+    /// binary16 ALU rounds once to nearest even and keeps denormals. The shader
+    /// cache keys on it. Mac.
+    pub native_f16: bool,
+    /// Shorter exact f16 roundings (`lower::f16_lean`; `WINMAC_F16_LEAN=1`):
+    /// nearest-even narrowing via f32 addition and fused `v_fma_f16` through a
+    /// round-to-odd sum. Produces the same bits. The shader cache keys on it.
+    /// Mac.
+    pub f16_lean: bool,
     /// Quad permutations of pixel and mesh programs (DPP `quad_perm`,
     /// `ds_swizzle_b32` within the quad) as one `QuadOp` where the pattern
     /// swaps lanes across X, Y or the diagonal, one `QuadReadLaneAt` where
@@ -876,6 +894,11 @@ pub struct Options {
     /// `WINMAC_BVH_MISS`). For hosts where the title's
     /// structures are never built. The shader cache keys on it. Mac.
     pub bvh_miss: bool,
+    /// A compute program's walks of a ray-tracing structure as host ray
+    /// queries, where every walk of the program is one the translator
+    /// explains in full ([`queries`]; `WINMAC_RAY_QUERIES`). Off by
+    /// default. The shader cache keys on it. Mac.
+    pub ray_queries: bool,
     /// The BVH node test by node kind (`lower::bvh`, `Mac::bvh_branch`,
     /// `WINMAC_BVH_BRANCH`): 0 as before, 1 a branch per kind, 2 that
     /// and the box bounds decoded per layout. Mode 3 also simplifies
@@ -931,6 +954,12 @@ pub struct Options {
     /// before it came (`WINMAC_HALVES_WHOLE_WAVE_LDS` lists the programs
     /// that keep it; mac, `notes/far-ray.md`). The shader cache keys on it.
     pub halves_whole_wave_no_lds: bool,
+    /// With [`Options::halves_whole_wave`]: preserve non-trivial opened
+    /// `s_cbranch_execz` skips as threadgroup-uniform lockstep branches
+    /// (`GroupCond::AnyTrueUnmasked(EXEC)`) instead of flattening them, so
+    /// thread groups with `EXEC == 0` in all lanes skip the body in hardware
+    /// (`WINMAC_HALVES_GROUP_SKIP=1`). The shader cache keys on it. Mac.
+    pub halves_group_skip: bool,
     /// A vector buffer load (`buffer_load_dword*`) through a descriptor the
     /// program builds around its own constant table (`s_getpc_b64`) reads
     /// the table's dwords, 0 past its byte count (`lower::code_table`).
@@ -1021,6 +1050,10 @@ pub struct Options {
     /// is a constant. The same results, bit for bit. Mac (in the spirit of
     /// [`Options::fast_math`]). The shader cache keys on it.
     pub fast_flush: bool,
+    /// Lower float min/max/med3 directly to DXIL `FMin`/`FMax` without bitcast
+    /// denormal flushes or `-0`/`+0` sign ordering (`WINMAC_FAST_MINMAX=1`).
+    /// Off by default; the shader cache keys on it. Mac.
+    pub fast_minmax: bool,
     pub reflection_limit: Option<u32>,
     /// With [`Options::view_marks`]: no read marks (module notes, "Read
     /// marks"); write marks as before. The host then never learns which
@@ -1190,7 +1223,7 @@ fn prepare_for(container: &[u8], thread_counts: bool) -> Result<Prepared<'_>, Sh
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
+    let mut native = crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             matches!(
@@ -1202,6 +1235,10 @@ fn prepare_for(container: &[u8], thread_counts: bool) -> Result<Prepared<'_>, Sh
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
+    // The screen effects [`with_postfx_strips`] leaves out, in the console code before
+    // anything reads it: every form and retry starts from this program.
+    // Nothing changes unless a strip is asked.
+    postfx::apply(&mut native);
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let (mut p, mut st) = crate::range::build(&native.patched_code(), native.wave64, native.vgprs)?;
@@ -1520,6 +1557,13 @@ fn emit_pruned(
     let _clean = shader::CleanScope::new(options.shader_clean);
     // Mac (`Options::halves_walk`): the program with its hand-overs opened
     // to every lane, where that makes it exact.
+    // Mac (`Options::ray_queries`): the program with its walks of a
+    // ray-tracing structure as host ray queries.
+    if keep.is_none()
+        && let Some(traced) = queries::form(input, options)
+    {
+        return Ok(traced);
+    }
     if keep.is_none() {
         HALVES_WHY.with(|r| r.borrow_mut().clear());
         if let Some(exact) = walk::exact(input, options) {
@@ -1644,6 +1688,12 @@ fn emit_form_with(
             lds: options.halves_shared_lds,
         },
         mac: lower::Mac {
+            native_metal: options.host_wave32 && {
+                static METAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *METAL.get_or_init(|| {
+                    std::env::var("WINMAC_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("metal"))
+                })
+            },
             early_depth: options.early_depth,
             lock_helpers: options.atomic_lock_helpers,
             lock_keys: options.atomic_lock_keys,
@@ -1656,6 +1706,9 @@ fn emit_form_with(
             across: options.halves_across,
             wide_loads: options.wide_loads,
             f16_host: options.f16_host,
+            native_f16_rne: options.native_f16_rne,
+            native_f16: options.native_f16,
+            f16_lean: options.f16_lean,
             quad_swap: options.quad_swap,
             bvh_miss: options.bvh_miss,
             bvh_branch: options.bvh_branch,
@@ -1672,6 +1725,7 @@ fn emit_form_with(
             fast_first: options.halves_fast_first,
             exec_half_ballot: options.halves_exec_ballot,
             fast_flush: options.fast_flush,
+            fast_minmax: options.fast_minmax,
             reflection_limit: options.reflection_limit,
             no_read_marks: options.no_read_marks,
             no_write_marks: options.no_write_marks,

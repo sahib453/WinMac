@@ -63,6 +63,14 @@ struct Bindings {
 
     var buttons: [String] { actions.filter { $0.hasPrefix("pad_") }.compactMap { defaults[$0] } }
     var changed: [String] { actions.filter { values[$0] != saved[$0] } }
+    /// Keyboard and mouse actions the file binds to something other than today's default. A later release's new
+    /// defaults never replace these; the launcher offers to reset them instead.
+    var customized: [String] { actions.filter { !$0.hasPrefix("pad_") && !Self.same(saved[$0], defaults[$0]) } }
+
+    static func same(_ a: String?, _ b: String?) -> Bool {
+        let keys = { (v: String?) in (v ?? "").uppercased().components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespaces) } }
+        return keys(a) == keys(b)
+    }
 
     func valid(_ action: String) -> Bool {
         let value = (values[action] ?? "").trimmingCharacters(in: .whitespaces).uppercased()
@@ -78,8 +86,14 @@ struct Bindings {
         let newline = original.contains("\r\n") ? "\r\n" : "\n"
         var lines = original.components(separatedBy: newline)
         for key in changed {
-            let line = key + " = " + values[key]!.trimmingCharacters(in: .whitespaces).uppercased()
-            if let index = lines.lastIndex(where: { Self.entry($0)?.0 == key }) {
+            // A binding put back to its default is written commented out, so later defaults reach it.
+            let value = values[key]!.trimmingCharacters(in: .whitespaces).uppercased()
+            let isDefault = Self.same(value, defaults[key])
+            let line = key + " = " + value
+            if isDefault {
+                // Every line for it, or an earlier one would take over.
+                for index in lines.indices where Self.entry(lines[index])?.0 == key { lines[index] = "; " + lines[index] }
+            } else if let index = lines.lastIndex(where: { Self.entry($0)?.0 == key }) {
                 let comment = lines[index].firstIndex(of: ";").map { " " + lines[index][$0...] } ?? ""
                 lines[index] = line + comment
             } else {
@@ -87,6 +101,19 @@ struct Bindings {
             }
         }
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try lines.joined(separator: newline).write(to: file, atomically: true, encoding: .utf8)
+    }
+
+    /// Comments out every keyboard and mouse binding in the file, so each key follows the current default.
+    /// Options (sensitivity and the rest) and controller mappings stay as they are.
+    func resetKeys() throws {
+        guard try Self.read(file) == original else { throw CocoaError(.fileWriteFileExists) }
+        guard !original.isEmpty else { return }
+        let newline = original.contains("\r\n") ? "\r\n" : "\n"
+        let lines = original.components(separatedBy: newline).map { line in
+            guard let key = Self.entry(line)?.0, !key.hasPrefix("pad_"), defaults[key] != nil else { return line }
+            return "; " + line
+        }
         try lines.joined(separator: newline).write(to: file, atomically: true, encoding: .utf8)
     }
 }

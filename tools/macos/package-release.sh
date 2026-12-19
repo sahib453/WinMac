@@ -43,6 +43,9 @@ ditto -x -k "$zip" unpacked
     swiftc -module-cache-path "$work/build/launcher-cache" tools/macos/launcher/Update.swift \
         tools/macos/tests/Updates.swift -o "$work/test-updates"
     "$work/test-updates"
+    swiftc -module-cache-path "$work/build/launcher-cache" tools/macos/launcher/Launch.swift \
+        tools/macos/launcher/CommunityModel.swift tools/macos/tests/CommunityTests.swift -o "$work/test-community"
+    "$work/test-community"
     bash tools/macos/tests/launcher-update.sh
 )
 shasum -a 256 "$zip" > "$zip.sha256"

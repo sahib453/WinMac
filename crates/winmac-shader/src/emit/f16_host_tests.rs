@@ -84,7 +84,7 @@ fn step_value(h: u16) -> f64 {
 
 /// The f32 `x` rounded to f16, to nearest even (IEEE 754, f16 denormals
 /// kept, 65,520 and above to infinity), NaN as [`nan16`].
-fn rne16(x: f32) -> u16 {
+pub(super) fn rne16(x: f32) -> u16 {
     let bits = x.to_bits();
     let sign = (bits >> 16 & 0x8000) as u16;
     if x.is_nan() {
@@ -753,6 +753,15 @@ fn the_switch_narrows_through_the_hosts_conversion() {
             "{what}: the exact form converts in integers"
         );
         assert_eq!(host.f16_calls, [conversions, fmads], "{what}");
+        let native = lowered(&body, Mac { native_f16_rne: true, ..Mac::default() });
+        // No legacy narrowing or changes to the FP32 multiply-add count.
+        assert_eq!(native.f16_calls, exact.f16_calls, "{what}");
+        // Scalar fused FMA still uses narrow16 for its NaN fallback.
+        if body[0] == ROUND16_TOWARD_ZERO {
+            assert_eq!(native.dxil, exact.dxil, "{what}");
+        } else {
+            assert!(native.shape.instructions < exact.shape.instructions, "{what}");
+        }
         // The exact rounding is some 20 to 50 operations a result.
         let saved = exact.shape.instructions - host.shape.instructions;
         assert!(
@@ -776,11 +785,10 @@ fn the_switch_leaves_other_programs_alone() {
         vec![vop1(0x00B, 0, v1)],                    // v_cvt_f32_f16: exact either way
         vop3(0x14B, 0, [v1, v2, v(3)], false).to_vec(), // v_fma_f32
     ] {
-        assert_eq!(
-            lowered(&body, mac(false)).dxil,
-            lowered(&body, mac(true)).dxil,
-            "{body:08x?}"
-        );
+        let exact = lowered(&body, mac(false)).dxil;
+        assert_eq!(exact, lowered(&body, mac(true)).dxil, "{body:08x?}");
+        let native = Mac { native_f16_rne: true, ..Mac::default() };
+        assert_eq!(exact, lowered(&body, native).dxil, "{body:08x?}");
     }
 }
 
@@ -789,10 +797,12 @@ fn the_switch_leaves_other_programs_alone() {
 /// GPU's `legacyF32ToF16` gives for every input of [`conversion_inputs`],
 /// and whether the switch's forms then match the exact ones. Ignored: it is
 /// a measurement, run on purpose.
-#[cfg(windows)]
 mod gpu {
+    use super::super::HostShader;
+    #[cfg(windows)]
     use super::super::host::{Dispatch, Host, Root, Stride, View};
-    use super::super::{HostShader, validator};
+    #[cfg(windows)]
+    use super::super::validator;
     use super::*;
 
     /// VOP2 `op vdst, src0, vsrc1`.
@@ -897,6 +907,7 @@ mod gpu {
             view_marks: l.view_marks,
             host_reads: Default::default(),
         };
+        #[cfg(windows)]
         if let Ok(mut v) =
             validator::Validator::load(validator::Validator::default_path().as_deref())
         {
@@ -906,6 +917,71 @@ mod gpu {
         shader
     }
 
+    fn cases() -> [(&'static str, Vec<u32>); 3] {
+        let conversions = (1..=4).map(|i| vop1(0x00A, i + 4, v(i))).collect::<Vec<_>>();
+        let mut arithmetic = vop3p(0x0E, 5, [v(1), v(2), v(3)]).to_vec();
+        arithmetic.extend(vop3p(0x10, 6, [v(1), v(2), 128]));
+        arithmetic.extend(vop3(0x34B, 7, [v(1), v(2), v(3)], false));
+        arithmetic.extend(vop3(0x132, 8, [v(3), v(4), 0], false));
+        [
+            ("rtz", [&[ROUND16_TOWARD_ZERO][..], &conversions].concat()),
+            ("rne", conversions),
+            ("arithmetic", arithmetic),
+        ]
+    }
+
+    #[test]
+    fn native_rne_respects_modes_and_live_results() {
+        if forced() {
+            return;
+        }
+        let native = Mac { native_f16_rne: true, ..Mac::default() };
+        let cvt = vop1(0x00A, 5, v(1));
+        for mode in 1..=3 {
+            let body = [ROUND16_TOWARD_ZERO & !12 | mode << 2, cvt];
+            assert_eq!(probe(&body, native).dxil, probe(&body, Mac::default()).dxil);
+        }
+        // s_setreg_b32 hwreg(MODE, 2, 2), s6. The rounding mode now
+        // depends on a runtime input and is unknown to the translator.
+        let dynamic = [0xB986_0881, cvt];
+        assert_eq!(probe(&dynamic, native).dxil, probe(&dynamic, Mac::default()).dxil);
+        let dead = probe(&[cvt, vop1(0x001, 5, 128)], native);
+        let container = crate::Container::parse(&dead.dxil).unwrap();
+        let features = container.part(crate::FourCC::SFI0).unwrap().data;
+        assert_eq!(u64::from_le_bytes(features.try_into().unwrap()) & 0x40000, 0);
+        let both = Mac { f16_host: true, ..native };
+        for (_, body) in cases() {
+            assert_eq!(probe(&body, both).dxil, probe(&body, native).dxil);
+        }
+    }
+
+    #[test]
+    fn native_rne_flags_hashes_and_modes() {
+        use crate::{Container, FourCC};
+        use super::super::container;
+        if forced() {
+            return;
+        }
+        for (name, body) in cases() {
+            let baseline = probe(&body, Mac::default());
+            let native = probe(&body, Mac { native_f16_rne: true, ..Mac::default() });
+            let bytes = &native.dxil;
+            assert_eq!(baseline.dxil == *bytes, name == "rtz");
+            assert_eq!(bytes[4..20], container::hash(&bytes[20..]));
+            let c = Container::parse(bytes).unwrap();
+            let part = |tag| c.part(tag).unwrap().data;
+            let features = u64::from_le_bytes(part(FourCC::SFI0).try_into().unwrap());
+            assert_eq!(features & 0x40000 != 0, name != "rtz");
+            assert_eq!(part(FourCC::HASH), container::shader_hash(part(FourCC::DXIL)));
+            if let Some(dir) = std::env::var_os("WINMAC_F16_TEST_DIR") {
+                let dir = std::path::Path::new(&dir);
+                std::fs::write(dir.join(format!("{name}-integer.dxil")), &baseline.dxil).unwrap();
+                std::fs::write(dir.join(format!("{name}-native.dxil")), bytes).unwrap();
+            }
+        }
+    }
+
+    #[cfg(windows)]
     /// `shader` over `inputs` (four dwords a thread): v5..v8 of each.
     fn run(host: &Host, shader: &HostShader, inputs: &[[u32; 4]]) -> Vec<[u32; 4]> {
         let (root, pso) = host.compute_pipeline(shader).expect("pipeline");
@@ -942,6 +1018,7 @@ mod gpu {
     }
 
     /// Which kind of conversion input `x` is, for the table.
+    #[cfg(windows)]
     fn class(x: u32) -> &'static str {
         let f = f32::from_bits(x);
         let a = f64::from(f.abs());
@@ -973,6 +1050,7 @@ mod gpu {
     /// Prints, for each kind of input, how many results the GPU gave to
     /// nearest even, toward zero, or otherwise; the first few of the last
     /// two; and returns the inputs that are not nearest even (NaNs aside).
+    #[cfg(windows)]
     fn conversion_table(label: &str, xs: &[u32], got: &[u16], want: fn(f32) -> u16) -> Vec<String> {
         use std::collections::BTreeMap;
         let mut rows = BTreeMap::<&str, [usize; 4]>::new();
@@ -1028,6 +1106,7 @@ mod gpu {
     /// does instead.
     #[test]
     #[ignore]
+    #[cfg(windows)]
     fn host_f16_forms_on_this_gpu() {
         let _one = super::super::valu_tests::ONE_AT_A_TIME
             .lock()

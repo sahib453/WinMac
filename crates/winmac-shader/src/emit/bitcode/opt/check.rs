@@ -511,6 +511,7 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
                         Cast::SExt => signed(bits(from_ty).unwrap_or(64), x) as u64,
                         Cast::FpToUi => f() as u64,
                         Cast::FpToSi => f() as i64 as u64,
+                        Cast::FpTrunc => u64::from(crate::emit::f16_host_tests::rne16(f())),
                         Cast::UiToFp => u64::from((x as f32).to_bits()),
                         Cast::SiToFp => {
                             u64::from((signed(bits(from_ty).unwrap_or(64), x) as f32).to_bits())

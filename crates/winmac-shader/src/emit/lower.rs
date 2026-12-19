@@ -30,11 +30,13 @@ mod bvh;
 mod code_table;
 mod pages;
 mod exchange;
+mod f16_lean;
 mod f64_cvt;
 mod f64_sum;
 mod fast_math;
 mod halves;
 mod host16;
+mod native16;
 mod known;
 pub(crate) mod lds_order;
 pub(crate) mod lds_rounds;
@@ -57,8 +59,11 @@ pub(crate) use mac::take_uav_size_queries;
 #[cfg(test)]
 pub(crate) use quad_swap::{QuadForm, quad_form, swizzle_pattern};
 pub(crate) use code_table::take_code_table_loads;
+pub(crate) use together::together_blocks;
 pub(crate) use uav_order::take_halves_order;
-use barriers::{in_step, split_wave_barriers, split_wave_barriers_in};
+#[cfg(test)]
+use barriers::split_wave_barriers;
+use barriers::{in_step_with, split_wave_barriers_in, split_wave_barriers_with};
 use mesh::prune_signature;
 
 type Why = &'static str;
@@ -153,6 +158,12 @@ pub(crate) struct Lowered {
     /// typed size query with `Options::typed_gap` takes the view's gap off.
     #[cfg(test)]
     pub size_queries: [usize; 2],
+    /// Whether cross-threadgroup device synchronization was detected.
+    #[cfg(test)]
+    pub device_sync: bool,
+    /// Mode arguments of written `dx.op.barrier` calls.
+    #[cfg(test)]
+    pub barrier_modes: Vec<Option<i64>>,
     /// What the written module holds, for structural tests.
     #[cfg(test)]
     pub shape: Shape,
@@ -422,6 +433,10 @@ struct Lower<'a> {
     params: Map<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
+    /// Mac (`Options::ray_queries`): each ray query's handle, by the code
+    /// offset of the instruction that stands for it (`lower::bvh`): the
+    /// loads of its committed hit's fields read it.
+    query_handles: Vec<(usize, V)>,
     /// Mac (prep115, with `Mac::host_read_marks`): the read marks written
     /// last, by heap index, and the block the code went on in after each
     /// ([`Lower::mark_view_read`]): a read of the same index while the code
@@ -434,6 +449,7 @@ struct Lower<'a> {
     root_srv_reads: BTreeMap<u8, Option<u32>>,
     samplers: Vec<[u32; 4]>,
     descriptors: Map<(Site, bool), &'a Source>,
+    uav_image_loads: Set<(Site, u8)>,
     scalar: Map<Site, Address>,
     exports: Map<Site, &'a Export>,
     interps: Map<Site, &'a Interp>,
@@ -872,26 +888,7 @@ impl<'a> Lower<'a> {
                 Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. }
             ) && (i.name().contains("store") || i.name().contains("atomic"))
         });
-        let device_sync = {
-            let has_glc_mem = insts().any(|i| {
-                let n = i.name();
-                !n.contains("atomic")
-                    && match &i.fields {
-                        Fields::Buffer { cache, .. }
-                        | Fields::Flat { cache, .. }
-                        | Fields::Smem { cache, .. } => cache.glc,
-                        _ => false,
-                    }
-            });
-            let has_cache_inv =
-                insts().any(|i| matches!(i.name(), "buffer_gl0_inv" | "buffer_gl1_inv"));
-            let has_vscnt = insts().any(|i| i.name() == "s_waitcnt_vscnt");
-            let has_mem_atomic = insts().any(|i| {
-                let n = i.name();
-                n.starts_with("buffer_atomic_") || n.starts_with("global_atomic_")
-            });
-            has_glc_mem || has_cache_inv || (has_vscnt && has_mem_atomic)
-        };
+        let device_sync = barriers::needs_device_sync(p, writes_uavs);
         let root_memory = x.res.scalar.iter().any(|s| matches!(s.1.param, MEMORY | USER_DATA))
             || insts().any(|i| i.name().starts_with("image_bvh"))
             || x.res.scalar.iter().any(|s| x.mac.root_as_memory(&x.native.layout, s.1.param));
@@ -955,7 +952,9 @@ impl<'a> Lower<'a> {
                                 if matches!(v.src.first(), Some(&Operand::Vector { reg, .. })
                                     if !i.read(Reg::V(reg)).is_some_and(|val| {
                                         computed_alike
-                                            .get_or_insert_with(|| halves::lane_uniform(x))
+                                            .get_or_insert_with(|| {
+                                                halves::lane_uniform_with(x, lockstep)
+                                            })
                                             .contains(&val)
                                     }))
                         )
@@ -968,7 +967,7 @@ impl<'a> Lower<'a> {
                 // shortcut: a read in divergent code of what divergent code
                 // wrote gets no barrier (none could be placed there); the
                 // program then runs as before.
-                if let Some(b) = split_wave_barriers(p, x.st) {
+                if let Some(b) = split_wave_barriers_with(p, x.st, lockstep) {
                     split_barriers = b;
                     synced = true;
                 }
@@ -983,7 +982,7 @@ impl<'a> Lower<'a> {
                 }
             }
             // Mac: across loop rounds, past lanes that leave (`lds_rounds`).
-            if !synced && let Some(b) = lds_rounds::wanted(x, group, s.lds_dwords) {
+            if !synced && let Some(b) = lds_rounds::wanted_with(x, group, s.lds_dwords, lockstep) {
                 (split_barriers, synced, unordered) = (b, true, None);
             }
             if let Some(plan) = lockstep {
@@ -1009,7 +1008,7 @@ impl<'a> Lower<'a> {
             // across 32-lane host waves (`uav_order`),
             // counted for the log, ordered with `halves_order`.
             let order = uav_order::applies(x)
-                .then(|| uav_order::analyze(p, x.st, x.native, x.res, &split_barriers))
+                .then(|| uav_order::analyze_with(p, x.st, x.native, x.res, &split_barriers, lockstep))
                 .flatten();
             uav_order::note(order.as_ref());
             // Ordered with group barriers that fence UAVs too (title memory
@@ -1103,6 +1102,7 @@ impl<'a> Lower<'a> {
             user_data: None,
             read_marked: Vec::new(),
             user_reads: BTreeMap::new(),
+            query_handles: Vec::new(),
             root_views: Map::default(),
             root_srv_reads: BTreeMap::new(),
             samplers: Vec::new(),
@@ -1112,6 +1112,7 @@ impl<'a> Lower<'a> {
                 .iter()
                 .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
                 .collect(),
+            uav_image_loads: barriers::uav_image_loads(p, &x.res.descriptors),
             scalar: x.res.scalar.iter().copied().collect(),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
             interps: x.io.interps.iter().map(|(s, i)| (*s, i)).collect(),
@@ -1136,11 +1137,11 @@ impl<'a> Lower<'a> {
             halves_refused,
             relabelled: None,
             exchange: Default::default(),
-            step: if halves { in_step(p, x.st) } else { Vec::new() },
+            step: if halves { in_step_with(p, x.st, lockstep) } else { Vec::new() },
             half_words: None,
             level: 0,
             alike: if halves {
-                computed_alike.unwrap_or_else(|| halves::lane_uniform(x))
+                computed_alike.unwrap_or_else(|| halves::lane_uniform_with(x, lockstep))
             } else {
                 HashSet::new()
             },
@@ -1255,6 +1256,44 @@ impl<'a> Lower<'a> {
         let name = inst.name();
         if !name.starts_with("global_load_") {
             return self.flat_write(inst, b, i);
+        }
+        // Mac (`Options::ray_queries`): a load of a field of the hit a
+        // walk committed, through the node pointer it left: the query's
+        // own field.
+        if let Some(plan) = super::queries::current() {
+            let at = inst.machine.offset;
+            // A candidate's, inside its walk's own loop.
+            if let Some((q, field)) = plan.queries.iter().find_map(|q| {
+                let inside = q.query.candidates.as_ref().and_then(|c| c.fields.iter().find(|f| f.0 == at));
+                inside.map(|f| (q.query.at, f.1))
+            }) {
+                return self.query_field(inst, &[(q, 0)], field, true, None, b, i);
+            }
+            // The committed hit's: of each query that names the load. More
+            // than one (walks that share the code after them) are told
+            // apart per lane by the node pointer the address is made of.
+            let of: Vec<(usize, u32, crate::ir::sites::Field)> = plan
+                .queries
+                .iter()
+                .filter_map(|q| q.query.fields.iter().find(|f| f.0 == at).map(|f| (q.query.at, q.id, f.1)))
+                .collect();
+            if let Some(&(_, _, field)) = of.first() {
+                if of.iter().any(|o| o.2 != field) {
+                    return Err("a load that is different fields of two queries' hits");
+                }
+                let queries: Vec<(usize, u32)> = of.iter().map(|o| (o.0, o.1)).collect();
+                let pointer = plan.pointers.iter().find(|x| x.0 == at).map(|x| x.1);
+                // (The bottom level's address is 0 whichever query, and so
+                // are a node's order bytes and a bottom level's frame.)
+                use crate::ir::sites::Field;
+                let fixed = matches!(field, Field::InstanceBase | Field::TriangleOrder | Field::BottomFrame);
+                if queries.len() > 1 && pointer.is_none() && !fixed {
+                    #[cfg(test)]
+                    eprintln!("field {:?} at {:#x} is of queries {:x?} with no pointer", field, at, queries);
+                    return Err("a committed field of more than one query with no pointer to tell them by");
+                }
+                return self.query_field(inst, &queries, field, false, pointer, b, i);
+            }
         }
         let coherent = cache.glc || self.device_sync;
         let rest = &name["global_load_".len()..];
@@ -1932,7 +1971,8 @@ impl<'a> Lower<'a> {
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
-        let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
+        // With the host structures a query traces (`lower::bvh`), root SRVs to the host.
+        let root_srvs = self.s.root_srvs.iter().chain(&self.s.structures).map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let root_srv_bytes = self
             .root_srv_reads
@@ -2029,6 +2069,10 @@ impl<'a> Lower<'a> {
                 self.s.m.written_calls("dx.op.getDimensions"),
                 self.s.m.written_bins(Bin::Sub),
             ],
+            #[cfg(test)]
+            device_sync: self.device_sync,
+            #[cfg(test)]
+            barrier_modes: self.s.m.int_call_args("dx.op.barrier", 1),
             #[cfg(test)]
             shape: {
                 let (blocks, instructions, branches) = self.s.m.written_shape();
@@ -2999,6 +3043,9 @@ impl<'a> Lower<'a> {
     /// -0 ordered below +0 (RDNA2 ISA, `v_max_f32`), where the compare and
     /// select DXIL specifies gives either zero.
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
+        if self.x.mac.fast_minmax {
+            return self.binary(if max { 35 } else { 36 }, a, b);
+        }
         let r = match self.max_min_known(max, a, b) {
             Some(r) => r,
             None => {
@@ -3049,6 +3096,9 @@ impl<'a> Lower<'a> {
         if self.f16_host() {
             return self.narrow16_host(f);
         }
+        if !self.x.mac.native_f16_rne && self.mode16 == Some(0) && self.f16_lean() {
+            return self.narrow16_rne(f);
+        }
         let rtz = self.mode16 == Some(3);
         let c = self.cur;
         let x = self.as_int(f);
@@ -3059,6 +3109,32 @@ impl<'a> Lower<'a> {
         let sign = self.s.m.bin(c, Bin::And, t, m);
         let m = k(self, 0x7FFF_FFFF);
         let a = self.s.m.bin(c, Bin::And, x, m);
+        let r = if self.x.mac.native_f16_rne && self.mode16 == Some(0) {
+            // Only the magnitude changes. Keep the original sign (even for
+            // zero) and the payload logic below. Do not narrow the producer.
+            let half = self.s.m.half();
+            let i16t = self.s.m.int(16);
+            let h = self.s.m.cast(c, Cast::FpTrunc, f, half);
+            let bits = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+            let bits = self.s.m.cast(c, Cast::ZExt, bits, self.s.t.i32);
+            let mask = k(self, 0x7FFF);
+            self.s.m.bin(c, Bin::And, bits, mask)
+        } else {
+            self.half_magnitude(a, rtz, k13, k31)
+        };
+        let infinity = k(self, 0x7F80_0000);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
+        let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
+        let payload = self.s.m.bin(c, Bin::And, payload, low10);
+        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+        let r = self.s.m.select(c, is_nan, nan, r);
+        self.s.m.bin(c, Bin::Or, r, sign)
+    }
+
+    fn half_magnitude(&mut self, a: V, rtz: bool, k13: V, k31: V) -> V {
+        let c = self.cur;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         // Normal halves: the exponent rebased, the mantissa rounded.
         let bias = k(self, 0x3800_0000);
         let rebased = self.s.m.bin(c, Bin::Sub, a, bias);
@@ -3111,22 +3187,16 @@ impl<'a> Lower<'a> {
         };
         let min_normal = k(self, 0x3880_0000);
         let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
-        let r = self.s.m.select(c, small, den, normal);
-        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
-        // A NaN keeps the top of its payload, quieted (as the RX 6700 XT,
-        // RDNA2 like the console, converts).
-        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
-        let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
-        let payload = self.s.m.bin(c, Bin::And, payload, low10);
-        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
-        let r = self.s.m.select(c, is_nan, nan, r);
-        self.s.m.bin(c, Bin::Or, r, sign)
+        self.s.m.select(c, small, den, normal)
     }
 
     /// Fused f16 multiply-add with one nearest-even rounding. The product
     /// of two finite f16s is exact in f32. TwoSum recovers the error of the
     /// f32 addition so a rounded sum at an f16 midpoint can be resolved.
     fn fma_f16(&mut self, a: V, b: V, addend: V, clamp: bool) -> V {
+        if self.f16_lean() {
+            return self.fma_f16_odd(a, b, addend, clamp);
+        }
         let c = self.cur;
         let m = &mut self.s.m;
         let product = m.bin(c, Bin::Mul, a, b);
@@ -3256,6 +3326,9 @@ impl<'a> Lower<'a> {
     /// minimum of the three instead (the host's minimum skips NaNs, so that
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
+        if self.x.mac.fast_minmax {
+            return self.med3_fast_minmax(a, b, third);
+        }
         let c = self.cur;
         let (a, b, third) = (self.ftz(a), self.ftz(b), self.ftz(third));
         let lo = self.max_min_flushed(false, a, b);
@@ -5024,6 +5097,18 @@ impl<'a> Lower<'a> {
             unreachable!()
         };
         let name = inst.name();
+        // Mac (`Options::ray_queries`): the root pointer of a structure a
+        // query traces. No console structure is in memory, and a root not
+        // above 0 skips the walk: 1, and an empty host structure is the
+        // query's own miss.
+        if let Some(plan) = super::queries::current()
+            && plan.roots.contains(&inst.machine.offset)
+            && let Some(Operand::Scalar { code, .. }) = data
+        {
+            let one = self.s.m.i32(1);
+            self.write(inst, Reg::S(*code), one, None);
+            return Ok(());
+        }
         if let Some(a) = self.scalar.get(&site).copied().filter(|a| a.param == CODE) {
             return self.code_smem(inst, a);
         }
@@ -7421,6 +7506,27 @@ impl<'a> Lower<'a> {
             }
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
+                if name == "v_med3_f32" && self.x.mac.native_metal
+                    && self.src0.is_none() && v.sdwa.is_none() && v.dpp.is_none()
+                    && v.abs == 0 && v.neg == 0 && v.opsel == 0 && !v.clamp && v.omod == 0
+                {
+                    let arg = |k| scalar_constant(v.src[k]);
+                    if let (Some(lo), Some(hi)) = (
+                        (0..3).find(|&k| arg(k) == Some(0)),
+                        (0..3).find(|&k| arg(k) == Some(0x3f80_0000)),
+                    ) {
+                        let x = self.ftz([a, bb, cc][3 - lo - hi]);
+                        let zero = self.s.m.f32(0);
+                        let one = self.s.m.f32(0x3f80_0000);
+                        // Ordered comparisons send NaNs and either zero to +0.
+                        let positive = self.s.m.cmp(c, pred::OGT, x, zero);
+                        let high = self.s.m.cmp(c, pred::OGE, x, one);
+                        let r = self.s.m.select(c, high, one, x);
+                        let r = self.s.m.select(c, positive, r, zero);
+                        self.note_flushed(r);
+                        return float(self, r);
+                    }
+                }
                 let r = match name {
                     "v_max3_f32" => {
                         let t = self.max_min(true, a, bb);
@@ -8250,6 +8356,9 @@ impl<'a> Lower<'a> {
             let f = self.fsrc(inst, 0)?;
             return float_result(self, f);
         }
+        if let Some(res) = self.try_native16_scalar(inst, name, guard) {
+            return res;
+        }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
             let r = match name {
@@ -8566,6 +8675,9 @@ impl<'a> Lower<'a> {
             return Err("modifiers on a packed integer operation");
         }
         let c = self.cur;
+        if let Some(res) = self.try_native16_packed(inst, op, n, float, guard) {
+            return res;
+        }
         let mut halves = Vec::new();
         for high in [false, true] {
             let mut xs = Vec::new();
@@ -9117,6 +9229,19 @@ impl<'a> Lower<'a> {
                     self.as_int(x)
                 };
                 let mask = self.src(inst, 1)?;
+                // Sign-symmetric classes on the actual post-modifier bits.
+                if !f16 && self.x.mac.native_metal
+                    && let Some(mask) = self.s.m.int_value(mask).map(|v| v & 1023)
+                    && matches!(mask, 516 | 504) // both infinities or all finite values
+                {
+                    let abs = self.s.m.i32(0x7fff_ffff);
+                    let mag = self.s.m.bin(c, Bin::And, x, abs);
+                    let inf = self.s.m.i32(0x7f80_0000);
+                    let p = if mask == 516 { pred::EQ } else { pred::IULT };
+                    let r = self.s.m.cmp(c, p, mag, inf);
+                    self.lane_bits_for(inst, r);
+                    return Ok(());
+                }
                 let k = |l: &mut Self, v: u32| l.s.m.i32(v);
                 let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
                     (10, 15, 0x1F, 0x03FF, 0x0200)
@@ -9783,6 +9908,7 @@ impl<'a> Lower<'a> {
             d16,
             tfe,
             lwe,
+            cache,
             ..
         } = &inst.fields
         else {
@@ -9856,11 +9982,16 @@ impl<'a> Lower<'a> {
             .copied()
             .ok_or("an untracked image")?;
         let store = name.starts_with("image_store");
+        let is_atomic = name.starts_with("image_atomic_");
         let uav = store
+            || is_atomic
+            || (name != "image_load_mip" && barriers::has_source_load_key(src, &self.uav_image_loads))
             || self
                 .used_kind(src)
                 .is_some_and(|u| u.kind == ResourceType::Uav);
-        let props = (kind | if uav { 0x1000 } else { 0 }, 0x409);
+        let coherent = (!is_atomic && uav && cache.glc) || (self.device_sync && uav);
+        let coh_bit = if coherent { 0x4000 } else { 0 };
+        let props = (kind | if uav { 0x1000 } else { 0 } | coh_bit, 0x409);
         if let Some(op) = name.strip_prefix("image_atomic_") {
             // DXIL's atomic operations on a 32-bit integer texture UAV; the
             // old value returns with glc. Sub is the add of the negation.
@@ -9876,9 +10007,6 @@ impl<'a> Lower<'a> {
                 "swap" => 8,
                 "cmpswap" => u32::MAX,
                 _ => return Err(name),
-            };
-            let Fields::Image { cache, .. } = &inst.fields else {
-                unreachable!()
             };
             // 16-bit coordinates (a16) are read as `addr_val` reads them.
             if *d16 {
@@ -9953,8 +10081,14 @@ impl<'a> Lower<'a> {
                     (value, self.s.m.bool(false))
                 };
                 let at = self.begin_guarded(guard);
+                if self.device_sync && cache.glc {
+                    self.barrier_with(self.cur, 2);
+                }
                 let (lo, hi) = self
                     .atomic64_of_writers(h, &cs, coords, op, value, compare, cache.glc, not_rep);
+                if self.device_sync && cache.glc {
+                    self.barrier_with(self.cur, 2);
+                }
                 let r = self.end_guarded(at, &[(lo, old[0]), (hi, old[1])]);
                 if cache.glc {
                     for (k, x) in (0..).zip(r) {
@@ -9968,8 +10102,11 @@ impl<'a> Lower<'a> {
                 // host device must support both (D3D12 options 9 and 11).
                 self.s.flags |= flags::INT64 | flags::ATOMIC64_TYPED | flags::ATOMIC64_HEAP;
             }
-            let h = self.handle(site, src, false, (kind | 0x1000, 0x105))?;
+            let h = self.handle(site, src, false, (kind | 0x1000 | coh_bit, 0x105))?;
             let at = self.begin_guarded(guard);
+            if self.device_sync && cache.glc {
+                self.barrier_with(self.cur, 2);
+            }
             let (ty, suffix) = if wide {
                 (i64t, "i64")
             } else {
@@ -10002,6 +10139,9 @@ impl<'a> Lower<'a> {
                     &args,
                 )
             };
+            if self.device_sync && cache.glc {
+                self.barrier_with(self.cur, 2);
+            }
             let r = if wide {
                 let (lo, hi) = self.split64(r);
                 vec![lo, hi]
@@ -10658,10 +10798,11 @@ impl<'a> Lower<'a> {
             .s
             .op(c, "getDimensions", Attr::ReadOnly, dims_t, 72, &[h, level]);
         let offset = (a.len() == 4).then(|| a[0]);
+        let mut size = [zero; 2];
         let mut first = [zero; 2];
         for (k, at) in [(0, 26), (1, 18)] {
-            let size = self.s.m.extract(c, d, k as u32);
-            first[k] = self.gather_first(a[a.len() - 3 + k], size);
+            size[k] = self.s.m.extract(c, d, k as u32);
+            first[k] = self.gather_first(a[a.len() - 3 + k], size[k]);
             if let Some(o) = offset {
                 // Bits at..at+5 of the offset word sign-extended.
                 let left = self.s.m.i32(at);
@@ -10678,6 +10819,9 @@ impl<'a> Lower<'a> {
         let Operand::Vector { reg, .. } = *data else {
             return Err("an image result");
         };
+        // The level's size: a texel outside reads 0 (the border), and is clamped
+        // before the load because Metal leaves out-of-bounds texture reads undefined
+        // (causing screen-edge occlusion culling to vary frame to frame).
         for (k, (x, y)) in [
             (first[0], next[1]),
             (next[0], next[1]),
@@ -10687,6 +10831,12 @@ impl<'a> Lower<'a> {
         .into_iter()
         .enumerate()
         {
+            // Unsigned compare: negative coordinates are outside too.
+            let ix = self.s.m.cmp(c, pred::IULT, x, size[0]);
+            let iy = self.s.m.cmp(c, pred::IULT, y, size[1]);
+            let inside = self.s.m.bin(c, Bin::And, ix, iy);
+            let x = self.s.m.select(c, inside, x, zero);
+            let y = self.s.m.select(c, inside, y, zero);
             let args = [h, level, x, y, iu, iu, iu, iu];
             let r = self.s.op(
                 c,
@@ -10698,6 +10848,7 @@ impl<'a> Lower<'a> {
             );
             let v = self.s.m.extract(c, r, dmask.trailing_zeros());
             let v = self.as_int(v);
+            let v = self.s.m.select(c, inside, v, zero);
             self.write(inst, Reg::V(reg + k as u8), v, guard);
         }
         Ok(())

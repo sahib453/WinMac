@@ -1,6 +1,8 @@
-# Ray-traced lighting on the Mac GPU's ray-tracing hardware, for the bundled or custom tracing replacements
-# (shaders/replace/README.md). Not run by itself: play-main-mac.sh reads it first, on the native Metal backend
-# (WINMAC_GPU=metal, as repro-native.sh and play-logged.sh start it), when replacements are present, unless RAYS=0.
+# Ray-traced lighting on the Mac GPU's ray-tracing hardware. The title's own ray programs trace by their
+# translation (WINMAC_RAY_QUERIES, crates/winmac-gpu/src/mac_switches.rs): no shader files are needed. A folder
+# of replacement shaders of your own is taken with WINMAC_SHADERS_DIR=<folder> (shaders/replace/README.md).
+# Not run by itself: play-main-mac.sh reads it first, on the native Metal backend (WINMAC_GPU=metal, as
+# repro-native.sh and play-logged.sh start it), with RAYS=1 or RAYS=hybrid, or when a folder is given, unless RAYS=0.
 # It uses play-main-mac.sh's d() and arguments. Any switch set before the launcher wins.
 # The mixed, far-field screen-probe pass needs the title's BVH and its
 # address views. Metal builds the other representation alongside it.
@@ -22,14 +24,23 @@ d WINMAC_METAL_RT_REFIT 1
 d WINMAC_METAL_RT_COPY 1
 d WINMAC_METAL_RT_COMPACT 1
 d WINMAC_METAL_RT_ORDERED 1
-d WINMAC_METAL_RT_POSITIONS_MB 256
-# The replacements taken: every program with a tracing replacement in shaders/replace (each <hash>.compute.views),
-# or, with RAYS_PLUS=1, every replacement there. WINMAC_SHADER_REPLACE=<hash>[,<hash>...] set before the launcher
-# names them yourself (needed with WINMAC_SHADER_REPLACE_DIR).
-replace_dir="$(dirname "$0")/../../shaders/replace"
-# The nested pack is selected only by the hardware launcher. Locally
-# installed shaders in the top-level folder retain automatic selection.
+# The positions' pool: 512 MiB on Macs with 24 GB or more, 256 MiB below. At full crowd, traffic and draw scale a
+# city drive peaked at 276 MiB (#250, M4 Max 36 GB): 256 refused 141 copies, frames took 106-261 ms for minutes and
+# interiors went black on return; 512 refused none. The Series X profile also passes 256 (#230, ~360 MiB peak).
+if [ "$(sysctl -n hw.memsize 2> /dev/null || echo 0)" -ge 25769803776 ]; then
+  d WINMAC_METAL_RT_POSITIONS_MB 512
+else
+  d WINMAC_METAL_RT_POSITIONS_MB 256
+fi
+# Replacements are taken only from a folder you give: WINMAC_SHADERS_DIR=<folder of sources>, which the build
+# compiles (apps/winmac/build.rs; build again after changing it). Every program with a tracing replacement there
+# (each <hash>.compute.views, in the folder or its rt/) is taken, or, with RAYS_PLUS=1, every replacement there.
+# WINMAC_SHADER_REPLACE=<hash>[,<hash>...] set before the launcher names them yourself (needed with a folder of
+# compiled shaders, WINMAC_SHADER_REPLACE_DIR). A program with a replacement taken runs it; every other ray
+# program traces by its translation.
+replace_dir="${WINMAC_SHADERS_DIR:-}"
 picked=$(
+  [ -n "$replace_dir" ] || exit 0
   for source in "$replace_dir"/*.compute.views "$replace_dir"/rt/*.compute.views; do
     [ -f "$source" ] || continue
     name=${source##*/}
@@ -55,6 +66,11 @@ if [ "${RAYS_PLUS:-}" != 1 ] && [ -n "$picked" ]; then
   done
 fi
 [ -n "$picked" ] && d WINMAC_SHADER_REPLACE "$picked"
+# The title's ray programs as host ray queries. Not for RAYS=hybrid, where one pass walks the title's own structure
+# and the rest need replacements. WINMAC_RAY_QUERIES=0 set before the launcher leaves tracing to replacements alone.
+if [ "${RAYS:-}" != hybrid ]; then
+  d WINMAC_RAY_QUERIES 1
+fi
 # With the console's structure builder not called, tracing counts as held back, so the launcher's WINMAC_RAY_SKIP
 # (default activate,shadow) would leave out the screen probes' ray choice in every frame; 0 runs it. And the two
 # stand-ins for rays that never hit are off: WINMAC_AMBIENT (an even fill light) and WINMAC_ALPHA_LIGHT (clears the

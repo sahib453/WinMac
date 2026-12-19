@@ -20,9 +20,10 @@ launch() {
 }
 for f in 1007 1008; do
     indirect=_
-    if [ "$f" = 1008 ]; then indirect=2; fi
+    if [ "$f" = 1008 ]; then indirect=4; fi
     test "$(launch FAMILY=$f)" = '_ _ _'
     test "$(launch FAMILY=$f EXPECT_INDIRECT=$indirect WINMAC_APPLE78=1)" = '1280x720 _ 0'
+    test "$(launch FAMILY=$f EXPECT_INDIRECT=2 WINMAC_METAL_DIRECT_INDIRECT_COMPUTE=2 WINMAC_APPLE78=1)" = '1280x720 _ 0'
     test "$(launch FAMILY=$f EXPECT_INDIRECT=1 WINMAC_METAL_DIRECT_INDIRECT_COMPUTE=1 WINMAC_APPLE78=1 WINMAC_OUTPUT=1664x936 WINMAC_UPSCALER_MODE=quality WINMAC_METAL_RETINA=1)" = '1664x936 quality 1'
 done
 for f in 0 1006 1009 1010 1011; do

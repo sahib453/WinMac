@@ -10,6 +10,7 @@
 set -eu
 ROOT="${0:A:h}"
 cd "$ROOT"
+[[ -f $ROOT/tools/macos/host-banner.sh ]] && sh "$ROOT/tools/macos/host-banner.sh" "$ROOT" >&2 || true
 say() { print -P "%F{cyan}==>%f $*"; }
 die() { print -P "%F{red}error:%f $*" >&2; exit 1; }
 
@@ -138,23 +139,47 @@ version_out=$(tools/macos/winmac.sh --version) || {
   [[ -n "$version_out" ]] && print -r -- "$version_out" >&2
   die "WinMac failed to build or start under Wine. Run tools/macos/winmac.sh --version to see why"
 }
+# Native ARM64 CLI for zero-Wine offline shader warming and pipeline prebuilding.
+cargo build --quiet --release -p winmac || echo "Native ARM64 prebuilder build failed; offline prebuild will fall back to Wine." >&2
 
-# 8. The bridge to Metal for the native backend (tools/macos/repro-native.sh). Built
-# again when tools/macos/metal-bridge.sh is newer than the stub it made, or when the
-# SDK or compiler differs from the one it recorded: a bridge built before an SDK with
-# MetalFX frame interpolation leaves frame generation unavailable.
-bridge=target/metal/x86_64-windows/winmac_metal.dll
-bridge_toolchain=target/metal/x86_64-unix/winmac_metal.toolchain
-if [[ ! -f $bridge || tools/macos/metal-bridge.sh -nt $bridge || ! -f $bridge_toolchain ||
-      "$(sh tools/macos/metal-bridge.sh --toolchain)" != "$(<$bridge_toolchain)" ]]; then
-  say "building the Metal bridge"
+# 8. The native Metal bridge includes the controller implementation.
+# Track both halves of the bridge and exclude the separate test fixtures. A bridge is
+# also built again when the SDK or compiler differs from the one it recorded: a bridge
+# built before an SDK with MetalFX frame interpolation leaves frame generation unavailable.
+bridge_needs_build() {
+  local dll=$1/x86_64-windows/winmac_metal.dll
+  local so=$1/x86_64-unix/winmac_metal.so
+  local arm64=$1/arm64-unix/winmac_metal.dylib
+  local dir=$1
+  shift
+  local input
+  [[ -s $dll && -s $so ]] || return 0
+  [[ -s $dir/x86_64-unix/winmac_metal.toolchain &&
+     "$(sh tools/macos/metal-bridge.sh --toolchain)" == "$(<$dir/x86_64-unix/winmac_metal.toolchain)" ]] || return 0
+  [[ $dir != target/metal || -s $arm64 ]] || return 0
+  for input in tools/macos/metal-bridge.sh tools/metal/bridge/dualsense*.m \
+               tools/metal/bridge/*.h tools/metal/bridge/msc-worker.c \
+               tools/metal/fg-projection/projected.h tools/metal/frame-replay/*capture.h "$@"; do
+    [[ $input -nt $so || $input -nt $dll || ( $dir == target/metal && $input -nt $arm64 ) ]] && return 0
+  done
+  return 1
+}
+for bridge in target/metal target/metal-speaker-trial; do
+  bridge_needs_build "$bridge" || continue
+  say "building $bridge"
   mingw_cc="$BREW/bin/x86_64-w64-mingw32-gcc"
-  [[ -x $mingw_cc ]] || die "no $mingw_cc: brew install mingw-w64 and run ./setup.sh again"
-  sh tools/macos/metal-bridge.sh target/metal "$mingw_cc" || die "the Metal bridge failed to build"
-fi
+  if [[ $bridge == target/metal ]]; then
+    [[ -x $mingw_cc ]] || die "no $mingw_cc: brew install mingw-w64 and run ./setup.sh again"
+    sh tools/macos/metal-bridge.sh "$bridge" "$mingw_cc" || die "$bridge failed to build"
+  elif ! sh tools/macos/metal-bridge.sh "$bridge" "$mingw_cc" --speaker-trial; then
+    # Keep the launcher from picking up a partially rebuilt optional bridge.
+    rm -f "$bridge/x86_64-windows/winmac_metal.dll"
+    print -u2 "The optional DualSense speaker bridge failed to build. Continuing without controller audio."
+  fi
+done
 # The optional FSR 4 bridge (tools/macos/fsr4/install.sh), where it is installed: built again with the same rule.
 fsr_bridge=target/metal-fsr4/x86_64-windows/winmac_metal.dll
-if [[ -f $fsr_bridge && ( tools/macos/metal-bridge.sh -nt $fsr_bridge || tools/macos/fsr4/build.sh -nt $fsr_bridge ) ]]; then
+if [[ -f $fsr_bridge ]] && bridge_needs_build target/metal-fsr4 tools/macos/fsr4/build.sh; then
   say "building the FSR 4 Metal bridge"
   sh tools/macos/fsr4/install.sh || echo "the FSR 4 bridge failed to build; MetalFX temporal upscales until sh tools/macos/fsr4/install.sh succeeds" >&2
 fi

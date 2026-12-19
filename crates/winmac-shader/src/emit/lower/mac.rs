@@ -122,6 +122,8 @@ use super::*;
 /// default): the translation is what it was without them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Mac {
+    /// Native Metal with 32-lane host waves.
+    pub native_metal: bool,
     /// Pixel programs that ask for the depth test before the shader get
     /// the early depth-stencil flag (`emit::Options::early_depth`; the
     /// module notes).
@@ -199,6 +201,15 @@ pub(crate) struct Mac {
     /// where the host rounds to nearest even and keeps f16 denormals, but
     /// for a fused multiply-add whose f32 sum lands on an f16 midpoint.
     pub f16_host: bool,
+    /// The backend guarantees native float-to-half RNE with gradual underflow.
+    /// Only known nearest-even sites are eligible. Takes precedence over f16_host.
+    pub native_f16_rne: bool,
+    /// Native binary16 arithmetic ([`super::native16`],
+    /// `emit::Options::native_f16`).
+    pub native_f16: bool,
+    /// Shorter exact f16 roundings ([`super::f16_lean`],
+    /// `emit::Options::f16_lean`).
+    pub f16_lean: bool,
     /// Quad permutations that are a swap, a broadcast or the identity as
     /// one quad operation or none ([`super::quad_swap`],
     /// `emit::Options::quad_swap`). Exact.
@@ -267,6 +278,10 @@ pub(crate) struct Mac {
     /// value clamped, a converted integer, a constant ([`super::fast_math`],
     /// "Values known flushed"; `emit::Options::fast_flush`).
     pub fast_flush: bool,
+    /// Lower float min/max/med3 directly to DXIL `FMin`/`FMax` without
+    /// bitcast denormal flushes or signed-zero ordering
+    /// (`emit::Options::fast_minmax`, `WINMAC_FAST_MINMAX=1`).
+    pub fast_minmax: bool,
     pub reflection_limit: Option<u32>,
     /// With [`Parts::view_marks`](super::Parts): image reads of texture
     /// views taken from the heap set no read marks

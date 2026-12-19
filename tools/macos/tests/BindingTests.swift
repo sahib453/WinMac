@@ -33,8 +33,19 @@ struct BindingTests {
         map.values["move_up"] = map.defaults["move_up"]
         try map.save()
         let updated = try load()
-        precondition(updated.original == fixture.replacingOccurrences(of: "MOVE_UP = R", with: "move_up = W"))
-        precondition(updated.values["move_up"] == "W")
+        // Put back to its default, the line is commented out so a later default reaches it.
+        precondition(updated.original == fixture.replacingOccurrences(of: "MOVE_UP = R", with: "; MOVE_UP = R"))
+        precondition(updated.values["move_up"] == "W" && updated.customized.isEmpty)
+
+        // A user's own keys are kept over the defaults and reported; Reset keys comments them out only.
+        let custom = "sensitivity = 2\njump = X\nlook_behind = n\npad_b = none\naim_key = mouse2\n"
+        try custom.write(to: map.file, atomically: true, encoding: .utf8)
+        let mine = try load()
+        precondition(mine.values["jump"] == "X" && mine.customized == ["jump", "look_behind"])
+        try mine.resetKeys()
+        let reset = try load()
+        precondition(reset.customized.isEmpty && reset.values["pad_b"] == "NONE" && reset.values["jump"] == "B")
+        precondition(reset.original == "sensitivity = 2\n; jump = X\n; look_behind = n\npad_b = none\n; aim_key = mouse2\n")
         print("Binding editor tests passed")
     }
 }

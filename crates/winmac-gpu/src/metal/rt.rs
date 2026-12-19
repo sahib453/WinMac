@@ -43,9 +43,10 @@
 //! address is built at again or a build there is refused. An update is a full build; a copy
 //! shares its source's structure (`crate::rt`).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use super::bridge::RtDesc;
@@ -453,6 +454,67 @@ pub(crate) enum Kept {
 
 /// The Metal structures by name: the title address the console's structure is built at.
 static MAP: RwLock<BTreeMap<u64, Arc<Built>>> = RwLock::new(BTreeMap::new());
+/// Bumped on every mutation to [`MAP`] so per-thread lookup caches invalidate without locking.
+static MAP_GEN: AtomicU64 = AtomicU64::new(1);
+
+const LIVE_CACHE_LEN: usize = 4;
+
+struct LiveCache {
+    epoch: u64,
+    next: usize,
+    entries: [(u64, Weak<Built>); LIVE_CACHE_LEN],
+}
+
+impl LiveCache {
+    fn new() -> Self {
+        Self {
+            epoch: 0,
+            next: 0,
+            entries: std::array::from_fn(|_| (0, Weak::new())),
+        }
+    }
+
+    fn get(&mut self, epoch: u64, at: u64) -> Option<Arc<Built>> {
+        if self.epoch != epoch {
+            self.clear(epoch);
+            return None;
+        }
+        for (key, weak) in &self.entries {
+            if *key == at {
+                return weak.upgrade();
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, epoch: u64, at: u64, built: &Arc<Built>) {
+        if self.epoch != epoch {
+            self.clear(epoch);
+        }
+        for (key, weak) in &mut self.entries {
+            if *key == at {
+                *weak = Arc::downgrade(built);
+                return;
+            }
+        }
+        let slot = self.next;
+        self.next = (self.next + 1) % LIVE_CACHE_LEN;
+        self.entries[slot] = (at, Arc::downgrade(built));
+    }
+
+    fn clear(&mut self, epoch: u64) {
+        self.epoch = epoch;
+        self.next = 0;
+        for (key, weak) in &mut self.entries {
+            *key = 0;
+            *weak = Weak::new();
+        }
+    }
+}
+
+thread_local! {
+    static LIVE_CACHE: RefCell<LiveCache> = RefCell::new(LiveCache::new());
+}
 
 fn map() -> std::sync::RwLockWriteGuard<'static, BTreeMap<u64, Arc<Built>>> {
     MAP.write().unwrap_or_else(|e| e.into_inner())
@@ -462,17 +524,74 @@ fn map_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<u64, Arc<Built>>> 
     MAP.read().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Applies a batch of inserts (`Some`) and removals (`None`) to [`MAP`] under one write lock,
+/// then drops all displaced [`Built`] handles after releasing the lock so `Metal::release` never
+/// runs while holding [`MAP`].
+fn publish_batch(pending: &mut Vec<(u64, Option<Arc<Built>>)>) {
+    if pending.is_empty() {
+        return;
+    }
+    let mut displaced: Vec<Arc<Built>> = Vec::with_capacity(pending.len());
+    let mut ended_count = 0u64;
+    {
+        let mut m = map();
+        for (dest, built) in pending.drain(..) {
+            match built {
+                Some(b) => {
+                    if let Some(old) = m.insert(dest, b) {
+                        displaced.push(old);
+                    }
+                }
+                None => {
+                    if let Some(old) = m.remove(&dest) {
+                        ended_count += 1;
+                        displaced.push(old);
+                    }
+                }
+            }
+        }
+        MAP_GEN.fetch_add(1, Ordering::Release);
+    }
+    if ended_count != 0 {
+        count(C_ENDED, ended_count);
+    }
+    drop(displaced);
+}
+
 /// The structure named `at`.
 pub(crate) fn structure(at: u64) -> Option<Arc<Built>> {
-    map_read().get(&at).cloned()
+    if at == 0 {
+        return None;
+    }
+    let epoch = MAP_GEN.load(Ordering::Acquire);
+    if let Some(hit) = LIVE_CACHE.with(|c| c.borrow_mut().get(epoch, at)) {
+        return Some(hit);
+    }
+    let found = map_read().get(&at).cloned();
+    if let Some(ref built) = found {
+        let after = MAP_GEN.load(Ordering::Acquire);
+        if after == epoch {
+            LIVE_CACHE.with(|c| c.borrow_mut().insert(epoch, at, built));
+        }
+    }
+    found
 }
 
 /// The structure named `at` ends: a build there was refused, so what stood there is not what
 /// The title has there now.
 pub(crate) fn ended(at: u64) {
-    if map().remove(&at).is_some() {
+    let gone = {
+        let mut m = map();
+        let g = m.remove(&at);
+        if g.is_some() {
+            MAP_GEN.fetch_add(1, Ordering::Release);
+        }
+        g
+    };
+    if gone.is_some() {
         count(C_ENDED, 1);
     }
+    drop(gone);
 }
 
 /// The blocks of structure memory the title's allocator made (`crate::bvh::structure_block`):
@@ -496,7 +615,11 @@ fn end_range(from: u64, to: u64) -> u64 {
     let gone: Vec<Arc<Built>> = {
         let mut m = map();
         let names: Vec<u64> = m.range(from..to).map(|(&a, _)| a).collect();
-        names.into_iter().filter_map(|a| m.remove(&a)).collect()
+        let removed: Vec<Arc<Built>> = names.into_iter().filter_map(|a| m.remove(&a)).collect();
+        if !removed.is_empty() {
+            MAP_GEN.fetch_add(1, Ordering::Release);
+        }
+        removed
     };
     let n = gone.len() as u64;
     count(C_ENDED, n);
@@ -563,40 +686,65 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, compact: bool) {
             return;
         }
     }
-    let mut m = map();
-    let Some(from) = m.get(&source).cloned() else {
+    let mut displaced: Vec<Arc<Built>> = Vec::with_capacity(2);
+    let mut missing = false;
+    let mut ended_one = false;
+    let mut top_copy = false;
+    {
+        let mut m = map();
+        match m.get(&source).cloned() {
+            None => {
+                missing = true;
+                if let Some(old) = m.remove(&dest) {
+                    ended_one = true;
+                    MAP_GEN.fetch_add(1, Ordering::Release);
+                    displaced.push(old);
+                }
+            }
+            Some(from) => {
+                let shared = || {
+                    Arc::new(Built {
+                        object: from.object.clone(),
+                        top: from.top,
+                        empty: from.empty,
+                        shared: true,
+                        usage: from.usage,
+                        data: from.data.clone(),
+                        holds: from.holds.clone(),
+                        members: from.members,
+                        positions: from.positions.clone(),
+                        ranges: from.ranges.clone(),
+                        side: from.side.clone(),
+                        shape: from.shape.clone(),
+                        sizes: from.sizes,
+                        updates: from.updates,
+                        compacted: from.compacted.clone(),
+                    })
+                };
+                if !from.shared {
+                    if let Some(old) = m.insert(source, shared()) {
+                        displaced.push(old);
+                    }
+                }
+                top_copy = from.top && copy_on();
+                if let Some(old) = m.insert(dest, shared()) {
+                    displaced.push(old);
+                }
+                MAP_GEN.fetch_add(1, Ordering::Release);
+            }
+        }
+    }
+    drop(displaced);
+    if missing {
         count(C_COPY_WITHOUT, 1);
-        if m.remove(&dest).is_some() {
+        if ended_one {
             count(C_ENDED, 1);
         }
         return;
-    };
-    let shared = || {
-        Arc::new(Built {
-            object: from.object.clone(),
-            top: from.top,
-            empty: from.empty,
-            shared: true,
-            usage: from.usage,
-            data: from.data.clone(),
-            holds: from.holds.clone(),
-            members: from.members,
-            positions: from.positions.clone(),
-            ranges: from.ranges.clone(),
-            side: from.side.clone(),
-            shape: from.shape.clone(),
-            sizes: from.sizes,
-            updates: from.updates,
-            compacted: from.compacted.clone(),
-        })
-    };
-    if !from.shared {
-        m.insert(source, shared());
     }
-    if from.top && copy_on() {
+    if top_copy {
         STAGE3[6].fetch_add(1, Ordering::Relaxed);
     }
-    m.insert(dest, shared());
     count(C_COPIES, 1);
 }
 
@@ -762,7 +910,13 @@ pub(crate) fn copy_into(m: &Metal, stream: &mut Stream, dest: u64, source: u64, 
         updates: from.updates,
         compacted: None,
     });
-    map().insert(dest, built.clone());
+    let displaced = {
+        let mut m = map();
+        let old = m.insert(dest, built.clone());
+        MAP_GEN.fetch_add(1, Ordering::Release);
+        old
+    };
+    drop(displaced);
     count(C_COPIES, 1);
     vec![Kept::Building(built), Kept::Built(from)]
 }
@@ -799,10 +953,46 @@ fn stand_in(m: &Metal) -> Option<&'static StandIn> {
     .as_ref()
 }
 
+/// Maximum absolute coordinate accepted for RT transforms and vertex positions.
+const RT_MAX_COORD: f32 = 100_000.0;
+
+/// Geometry or instance transforms rejected for non-finite or out-of-range values.
+static BAD_TRANSFORMS: AtomicU64 = AtomicU64::new(0);
+
+/// `WINMAC_METAL_RT_CLAMP_PLAIN` (default on; `"0"` disables): clamp plain 16-bit and 32-bit
+/// index buffers on the GPU ahead of bottom-level builds so out-of-bounds indices cannot read
+/// past the geometry's vertex buffer.
+fn plain_clamp_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("WINMAC_METAL_RT_CLAMP_PLAIN").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// `WINMAC_METAL_RT_SANITIZE_FLOAT3` (default on; `"0"` disables): sanitize plain Float3
+/// (`vertex_format == 6`) vertex buffers on the GPU ahead of bottom-level builds, replacing
+/// non-finite or out-of-range coordinates with qNaN so Metal drops degenerate triangles.
+fn sanitize_float3_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("WINMAC_METAL_RT_SANITIZE_FLOAT3").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Returns true iff every float in a 3x4 transform is finite and within `RT_MAX_COORD`.
+fn transform_finite_and_bounded(words: &[u32; 12]) -> bool {
+    words.iter().all(|&b| {
+        let f = f32::from_bits(b);
+        f.is_finite() && f.abs() <= RT_MAX_COORD
+    })
+}
+
 /// `decoded_indices`: the bytes the indices' pass writes for `triangles`
 /// triangles, on 256 bytes: 12 a pair.
 fn decoded_indices(triangles: u32) -> u64 {
     (u64::from(triangles.div_ceil(2)) * 12).next_multiple_of(256)
+}
+
+/// The bytes the 32-bit plain index clamp pass writes for `triangles` triangles, on 256 bytes:
+/// 12 bytes per triangle.
+fn decoded_indices32(triangles: u32) -> u64 {
+    (u64::from(triangles) * 12).next_multiple_of(256)
 }
 
 /// The bytes of a call's decoded inputs that `g` takes ([`Decoded`]).
@@ -811,8 +1001,17 @@ fn decoded_bytes(g: &Geometry) -> u64 {
     if triangles == 0 {
         return 0;
     }
-    let indices = if g.described.index_format == 53 { decoded_indices(triangles) } else { 0 };
-    let positions = if g.described.vertex_format == 16 { decoded_positions(g.described.vertices) } else { 0 };
+    let indices = match g.described.index_format {
+        53 => decoded_indices(triangles),
+        57 if plain_clamp_on() => decoded_indices(triangles),
+        42 if plain_clamp_on() => decoded_indices32(triangles),
+        _ => 0,
+    };
+    let positions = match g.described.vertex_format {
+        16 => decoded_positions(g.described.vertices),
+        6 if sanitize_float3_on() => decoded_positions(g.described.vertices),
+        _ => 0,
+    };
     indices + positions
 }
 
@@ -850,8 +1049,9 @@ struct Decoded {
 /// (their triangles are made 0 0 0 by the pass), packed buffers with a triangle whose block
 /// is past the block records or whose indices lie past the sized bytes, packed buffers asked
 /// for more triangles than they hold, quantised headers with a number that is not finite,
-/// index buffers that could not be read.
-static CHECKED: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// index buffers that could not be read, float3 vertex buffers with non-finite or out-of-range
+/// coordinates.
+static CHECKED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 /// Reads `g`'s inputs on the CPU as the build and the passes will read them on the GPU, and
 /// counts and says (the first twenty of a kind) what lies out of bounds.
@@ -933,6 +1133,32 @@ fn check(dest: u64, index: usize, g: &Geometry) {
     {
         say(5, format!("a quantised header with a number that is not finite: {:?} mode {}", [0, 1, 2, 4, 5, 6].map(|i| f32::from_bits(header[i])), header[3]));
     }
+    if d.vertex_format == 6 && d.stride >= 12 && g.vertex_len > 0 && g.vertex_len <= (1 << 20) {
+        let mut vbytes = vec![0u8; g.vertex_len as usize];
+        if crate::host::read_into(d.vb as *const u8, &mut vbytes) {
+            let stride = d.stride as usize;
+            let mut bad = 0u32;
+            let mut first = [0.0f32; 3];
+            for v in 0..d.vertices as usize {
+                let at = v * stride;
+                let Some(slice) = vbytes.get(at..at + 12) else { break };
+                let p = [
+                    f32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]),
+                    f32::from_le_bytes([slice[4], slice[5], slice[6], slice[7]]),
+                    f32::from_le_bytes([slice[8], slice[9], slice[10], slice[11]]),
+                ];
+                if p.iter().any(|&f| !f.is_finite() || f.abs() > RT_MAX_COORD) {
+                    if bad == 0 {
+                        first = p;
+                    }
+                    bad += 1;
+                }
+            }
+            if bad > 0 {
+                say(7, format!("{bad} non-finite or out-of-range float3 vertices (first {first:?})"));
+            }
+        }
+    }
 }
 
 /// One geometry as the library builds it, and the title addresses in it to resolve again at
@@ -975,6 +1201,25 @@ fn place(
         out.at += decoded_positions(d.vertices);
         out.passes.push(Pass { pass: RtPass::Positions, source: (source.handle, source.offset), va: header, len, out: at, count: d.vertices, argument: d.stride as u32, most: 0 });
         (out.buffer.handle, at, 12, FLOAT3, 12 * u64::from(d.vertices))
+    } else if d.vertex_format == 6 && sanitize_float3_on() && decoded.is_some() {
+        let vertices = held(d.vb, g.vertex_len)?;
+        if vertices.offset % 4 != 0 || d.stride % 4 != 0 {
+            return Err(Refusal::Alignment);
+        }
+        let out = decoded.as_deref_mut().unwrap();
+        let at = out.at;
+        out.at += decoded_positions(d.vertices);
+        out.passes.push(Pass {
+            pass: RtPass::Float3Positions,
+            source: (vertices.handle, vertices.offset),
+            va: d.vb,
+            len: g.vertex_len,
+            out: at,
+            count: d.vertices,
+            argument: d.stride as u32,
+            most: 0,
+        });
+        (out.buffer.handle, at, 12, FLOAT3, 12 * u64::from(d.vertices))
     } else {
         let format = attribute(d.vertex_format).ok_or(Refusal::VertexFormat)?;
         let vertices = held(d.vb, g.vertex_len)?;
@@ -1004,8 +1249,31 @@ fn place(
             if indices.offset % size != 0 {
                 return Err(Refusal::Alignment);
             }
-            fixes.push((4, d.ib, g.index_len));
-            (indices.handle, indices.offset, size / 2, g.index_len)
+            if plain_clamp_on()
+                && let Some(out) = decoded.as_deref_mut()
+            {
+                let at = out.at;
+                let (pass, need, index_bytes) = if f == 57 {
+                    (RtPass::PlainIndices16, decoded_indices(triangles), 6 * u64::from(triangles))
+                } else {
+                    (RtPass::PlainIndices32, decoded_indices32(triangles), 12 * u64::from(triangles))
+                };
+                out.at += need;
+                out.passes.push(Pass {
+                    pass,
+                    source: (indices.handle, indices.offset),
+                    va: d.ib,
+                    len: g.index_len,
+                    out: at,
+                    count: triangles,
+                    argument: 0,
+                    most: d.vertices,
+                });
+                (out.buffer.handle, at, size / 2, index_bytes)
+            } else {
+                fixes.push((4, d.ib, g.index_len));
+                (indices.handle, indices.offset, size / 2, g.index_len)
+            }
         }
     };
     let (matrix, matrix_at) = transform.unwrap_or((0, 0));
@@ -1115,7 +1383,11 @@ pub(crate) fn prebuild_sizes(top: bool, flags: u32, count: u32, described: &[cra
             } else {
                 d.indices / 3
             };
-            let (stride, format) = if d.vertex_format == 16 { (12, FLOAT3) } else { (d.stride, attribute(d.vertex_format).unwrap_or(FLOAT3)) };
+            let (stride, format) = if d.vertex_format == 16 || (d.vertex_format == 6 && sanitize_float3_on()) {
+                (12, FLOAT3)
+            } else {
+                (d.stride, attribute(d.vertex_format).unwrap_or(FLOAT3))
+            };
             let kind = match d.index_format {
                 0 => 0,
                 42 => 2,
@@ -1263,7 +1535,15 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
         for (i, g) in p.job.geometries.iter().enumerate() {
             let transform = match (&matrices, &g.transform) {
                 (Some(b), Some((_, bytes))) if g.triangles() > 0 => {
-                    b.write(48 * matrix, bytes);
+                    if transform_finite_and_bounded(bytes) {
+                        b.write(48 * matrix, bytes);
+                    } else {
+                        let k = BAD_TRANSFORMS.fetch_add(1, Ordering::Relaxed);
+                        if k < 20 {
+                            tracing::warn!(dest = format_args!("{:#x}", p.job.dest), geometry = i, "metal rt: sanitized non-finite or out-of-range geometry transform");
+                        }
+                        b.write(48 * matrix, &[0u32; 12]);
+                    }
                     matrix += 1;
                     Some((b.handle, 48 * (matrix as u64 - 1)))
                 }
@@ -1341,11 +1621,12 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             stream.rt_decode(p.pass, p.source, (d.buffer.handle, p.out), p.count, p.argument, p.most, unmapped);
             stream.fix_place(1, 2, p.va, p.len);
             match p.pass {
-                RtPass::Indices => count(C_DECODED, 1),
+                RtPass::Indices | RtPass::PlainIndices16 | RtPass::PlainIndices32 => count(C_DECODED, 1),
                 RtPass::Positions => {
                     count(C_POSITIONS, 1);
                     count(C_POSITION_VERTICES, u64::from(p.count));
                 }
+                RtPass::Float3Positions => {}
             }
         }
         kept.push(Kept::Buffer(d.buffer));
@@ -1360,8 +1641,14 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
         })
         .collect();
     let mut sized = descs.into_iter();
+    let mut pending: Vec<(u64, Option<Arc<Built>>)> = Vec::with_capacity(placed.len());
     for (p, copy) in placed.into_iter().zip(copies) {
         let Placed { job, words, fixes, triangles } = p;
+        // Top-level builds read MAP inside `instances()`, and a second write to the same
+        // destination in one call needs the prior entry visible to `standing` lookups.
+        if (job.top || pending.iter().any(|(dest, _)| *dest == job.dest)) && !pending.is_empty() {
+            publish_batch(&mut pending);
+        }
         if !job.top && triangles == 0 {
             count(C_EMPTY, 1);
             let built = Arc::new(Built {
@@ -1381,7 +1668,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
                 updates: 0,
                 compacted: None,
             });
-            map().insert(job.dest, built);
+            pending.push((job.dest, Some(built)));
             continue;
         }
         let Some(desc) = sized.next() else { break };
@@ -1424,7 +1711,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
                 Some(o) => o,
                 None => {
                     count(C_NO_MEMORY, 1);
-                    ended(job.dest);
+                    pending.push((job.dest, None));
                     continue;
                 }
             },
@@ -1432,7 +1719,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
         let built = if job.top {
             let Some((data, holds, view, ranges)) = instances(m, &job, &object, stand) else {
                 count(C_NO_MEMORY, 1);
-                ended(job.dest);
+                pending.push((job.dest, None));
                 continue;
             };
             let n = job.instances.len() as u64;
@@ -1441,7 +1728,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
                 let capacity = (n as usize).max(1).next_multiple_of(64);
                 let Some(made) = Buffer::new(m, side_array_at(capacity) + 4 * capacity) else {
                     count(C_NO_MEMORY, 1);
-                    ended(job.dest);
+                    pending.push((job.dest, None));
                     continue;
                 };
                 made.write(0, &[object.id, made.gpu + CONTRIBUTIONS_AT as u64]);
@@ -1488,8 +1775,9 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             count(C_REHYDRATES, 1);
         }
         kept.push(Kept::Building(built.clone()));
-        map().insert(job.dest, built);
+        pending.push((job.dest, Some(built)));
     }
+    publish_batch(&mut pending);
     kept
 }
 
@@ -1580,19 +1868,26 @@ fn instances(m: &Metal, job: &Job, top: &Object, stand: &StandIn) -> Option<(Arc
                     }
                 },
             };
-            let (id, mask) = match named {
-                Some(object) => {
+            let mut raw_tf = [0u32; 12];
+            raw_tf.copy_from_slice(&d[..12]);
+            let tf_ok = transform_finite_and_bounded(&raw_tf);
+            if named.is_some() && !tf_ok {
+                let k = BAD_TRANSFORMS.fetch_add(1, Ordering::Relaxed);
+                if k < 20 {
+                    tracing::warn!(dest = format_args!("{:#x}", job.dest), instance = i, "metal rt: sanitized non-finite or out-of-range instance transform");
+                }
+            }
+            let (id, mask, transform) = match named {
+                Some(object) if tf_ok && (d[12] >> 24) != 0 => {
                     let p = [f32::from_bits(d[3]), f32::from_bits(d[7]), f32::from_bits(d[11])];
                     stats.include(p);
                     if let Some(v) = &mut positions {
                         v.push(p);
                     }
-                    (object.id, d[12] >> 24)
+                    (object.id, d[12] >> 24, raw_tf)
                 }
-                None => (stand.object.id, 0),
+                _ => (stand.object.id, 0, [0u32; 12]),
             };
-            let mut transform = [0u32; 12];
-            transform.copy_from_slice(&d[..12]);
             let record = Record { transform, options: (d[13] >> 24) & 0xF, mask, table: 0, user: d[12] & 0x00FF_FFFF, bottom: id };
             data.write(records + i * size_of::<Record>(), &[record]);
             data.write(CONTRIBUTIONS_AT + 4 * i, &[d[13] & 0x00FF_FFFF]);
@@ -1780,6 +2075,18 @@ pub(crate) fn walk_dropped(hash: &str) {
     }
 }
 
+/// `WINMAC_RAY_QUERIES=1` (a diagnostic): the first dispatch of each program that traces a host structure,
+/// a replacement's or a translation's own (`winmac_shader::emit::queries`): which of the title's views its
+/// slot was bound for, and whether the view named a structure.
+pub(crate) fn query_bound(hash: &str, slot: u8, dword: u32, named: bool) {
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|h| h == hash) {
+        said.push(hash.to_owned());
+        tracing::info!(hash, slot, dword, named, "ray queries: a program's first dispatch that traces: its structure view is bound");
+    }
+}
+
 /// Structure views bound for a replacement's query since the start: to the top level built at
 /// the address the view names, and to the empty one (no view, or nothing built there).
 static TRACED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -1891,12 +2198,16 @@ pub(crate) fn tick() {
     );
     *last = Some((now, c.to_vec()));
     if crate::mac_switches::metal_rt_check() {
-        let k: [u64; 7] = std::array::from_fn(|i| CHECKED[i].load(Ordering::Relaxed));
+        let k: [u64; 8] = std::array::from_fn(|i| CHECKED[i].load(Ordering::Relaxed));
         tracing::info!(
             "metal rt check: {} geometries read; a plain index past the vertices {}; packed: an index past the vertices {}, a read past the buffer {}, \
-             more triangles asked than held {}; a quantised header not finite {}; indices unreadable {}",
-            k[0], k[1], k[2], k[3], k[4], k[5], k[6]
+             more triangles asked than held {}; a quantised header not finite {}; indices unreadable {}; float3 vertices invalid {}",
+            k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7]
         );
+    }
+    let bad_tf = BAD_TRANSFORMS.load(Ordering::Relaxed);
+    if bad_tf > 0 {
+        tracing::info!("metal rt: sanitized bad transforms: {}", bad_tf);
     }
     if crate::mac_switches::metal_rt_free() {
         let f: [u64; 6] = std::array::from_fn(|i| FREED[i].load(Ordering::Relaxed));
@@ -2088,5 +2399,66 @@ mod tests {
         assert_eq!(usage(8, true), 2);
         assert_eq!(usage(1 | 2 | 4 | 16, true), 0);
         assert_eq!(usage(1 | 8, false), 2, "a refit is asked for only under its switch");
+    }
+
+    #[test]
+    fn transform_sanitization_rejects_nonfinite_and_extreme() {
+        let mut identity = [0u32; 12];
+        identity[0] = 1.0f32.to_bits();
+        identity[5] = 1.0f32.to_bits();
+        identity[10] = 1.0f32.to_bits();
+        identity[3] = (-3500.0f32).to_bits();
+        identity[7] = 4200.0f32.to_bits();
+        identity[11] = 199.0f32.to_bits();
+        assert!(transform_finite_and_bounded(&identity));
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 200_000.0, -200_000.0] {
+            let mut tf = identity;
+            tf[7] = bad.to_bits();
+            assert!(!transform_finite_and_bounded(&tf), "should reject {bad}");
+        }
+    }
+
+    #[test]
+    fn decoded_bytes_accounts_for_plain_indices_when_clamped() {
+        let make = |index_format: u32, vertex_format: u32, indices: u32| Geometry {
+            described: crate::rt::Described {
+                flags: 1,
+                index_format,
+                vertex_format,
+                transform: 0,
+                indices,
+                vertices: 64,
+                ib: 0x1000,
+                vb: 0x2000,
+                stride: 12,
+                swap: false,
+            },
+            vertex_len: 64 * 12,
+            index_len: u64::from(indices) * 4,
+            transform: None,
+        };
+        assert_eq!(decoded_indices32(1), 256);
+        assert_eq!(decoded_indices32(22), 512);
+        // Non-Float3 vertex format (Half4 = 10) isolates index-only sizing.
+        assert_eq!(decoded_bytes(&make(0, 10, 0)), 0);
+        assert_eq!(decoded_bytes(&make(53, 10, 90)), decoded_indices(30));
+        if plain_clamp_on() {
+            assert_eq!(decoded_bytes(&make(57, 10, 90)), decoded_indices(30));
+            assert_eq!(decoded_bytes(&make(42, 10, 90)), decoded_indices32(30));
+        } else {
+            assert_eq!(decoded_bytes(&make(57, 10, 90)), 0);
+            assert_eq!(decoded_bytes(&make(42, 10, 90)), 0);
+        }
+        // Float3 (format 6) adds decoded_positions(64) when sanitization is enabled.
+        let pos_bytes = if sanitize_float3_on() { decoded_positions(64) } else { 0 };
+        assert_eq!(decoded_bytes(&make(53, 6, 90)), decoded_indices(30) + pos_bytes);
+        if plain_clamp_on() {
+            assert_eq!(decoded_bytes(&make(57, 6, 90)), decoded_indices(30) + pos_bytes);
+            assert_eq!(decoded_bytes(&make(42, 6, 90)), decoded_indices32(30) + pos_bytes);
+        } else {
+            assert_eq!(decoded_bytes(&make(57, 6, 90)), pos_bytes);
+            assert_eq!(decoded_bytes(&make(42, 6, 90)), pos_bytes);
+        }
     }
 }

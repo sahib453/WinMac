@@ -168,7 +168,7 @@ pub(crate) fn near_image(base: usize, size: usize, bytes: usize) -> Result<*mut 
     let above = (base + size).next_multiple_of(GRANULE);
     for k in 0..(1usize << 14) {
         for hint in [
-            base.checked_sub((k + 1) * GRANULE),
+            base.checked_sub(bytes.next_multiple_of(GRANULE) + k * GRANULE),
             Some(above + k * GRANULE),
         ] {
             let Some(hint) = hint else { continue };
@@ -197,7 +197,10 @@ mod tests {
     fn tls_array() -> usize {
         let array: usize;
         // SAFETY: reads TEB.ThreadLocalStoragePointer.
+        #[cfg(target_arch = "x86_64")]
         unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array) };
+        #[cfg(target_arch = "arm64ec")]
+        unsafe { std::arch::asm!("ldr {}, [x18, #0x58]", out(reg) array) };
         array
     }
 

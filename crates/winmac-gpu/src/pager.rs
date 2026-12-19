@@ -82,8 +82,9 @@
 //! cards.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::{self, Relaxed}};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 /// The pager's page and a small page's slot.
 pub const PAGE: usize = 64 << 10;
@@ -194,12 +195,98 @@ static INSTALLED: AtomicBool = AtomicBool::new(false);
 static BUDGET_FROM: AtomicU8 = AtomicU8::new(BUDGET_TITLES);
 const BUDGET_TITLES: u8 = 0;
 const BUDGET_ASKED: u8 = 1;
+const BUDGET_ELASTIC: u8 = 2;
+
+/// The baseline pool budget (after `WINMAC_STREAM_BUDGET` if any) and category
+/// budgets captured at [`lower_budget`], used by elastic headroom scaling.
+static BUDGET_BASE: AtomicU64 = AtomicU64::new(0);
+static BASE_CATEGORIES: Mutex<[u64; CATEGORIES]> = Mutex::new([0; CATEGORIES]);
+static LAST_BUDGET_FRAME: AtomicU64 = AtomicU64::new(0);
 
 /// [`BUDGET_FROM`] in words, for the refusal line.
 fn budget_from(from: u8) -> &'static str {
     match from {
         BUDGET_ASKED => "asked for at launch",
+        BUDGET_ELASTIC => "adjusted for memory headroom",
         _ => "the title's own",
+    }
+}
+
+/// Captures the effective baseline pool and category budgets after launch-time
+/// lowering so elastic headroom scaling can shrink and restore them cleanly.
+fn record_base_budgets(t: &Title, current: u64) {
+    if current == 0 {
+        return;
+    }
+    let mut cats = [0u64; CATEGORIES];
+    for (i, slot) in cats.iter_mut().enumerate() {
+        let at = (t.categories + i * 8) as *const u64;
+        // SAFETY: the title's category budget table in its mapped image.
+        *slot = unsafe { at.read_volatile() };
+    }
+    *BASE_CATEGORIES.lock().unwrap_or_else(|e| e.into_inner()) = cats;
+    BUDGET_BASE.store(current, Ordering::Release);
+}
+
+/// Adjusts the title's stream pool budget elastically based on Metal governor
+/// headroom so the title throttles streaming before hitting macOS working-set
+/// limits, and steps back up smoothly once headroom recovers.
+#[cfg(windows)]
+pub(crate) fn adjust_budget_for_headroom(frame: u64, used: u64, target: u64) {
+    const SHRINK_STEP: u64 = 64 << 20;
+    const GROW_STEP: u64 = 32 << 20;
+    const GROW_HEADROOM: u64 = 256 << 20;
+    const MIN_FLOOR: u64 = 512 << 20;
+    const GROW_EVERY_FRAMES: u64 = 30;
+    const SHRINK_EVERY_FRAMES: u64 = 5;
+
+    let base = BUDGET_BASE.load(Ordering::Acquire);
+    if base == 0 || target == 0 {
+        return;
+    }
+    let Some(t) = TITLE.get() else {
+        return;
+    };
+    let last = LAST_BUDGET_FRAME.load(Relaxed);
+    let over = used > target;
+    let interval = if over { SHRINK_EVERY_FRAMES } else { GROW_EVERY_FRAMES };
+    if frame < last.saturating_add(interval) {
+        return;
+    }
+    // SAFETY: the title's pool budget, eight bytes in its mapped image.
+    let current = unsafe { (t.budget as *const u64).read_volatile() };
+    let floor = MIN_FLOOR.min(base).max((base / 2) & !0xFFFF);
+    let next = if over {
+        if current <= floor {
+            return;
+        }
+        current.saturating_sub(SHRINK_STEP).max(floor) & !0xFFFF
+    } else if used.saturating_add(GROW_HEADROOM) <= target && current < base {
+        current.saturating_add(GROW_STEP).min(base) & !0xFFFF
+    } else {
+        return;
+    };
+    if next == current {
+        return;
+    }
+    LAST_BUDGET_FRAME.store(frame, Relaxed);
+    let cats = *BASE_CATEGORIES.lock().unwrap_or_else(|e| e.into_inner());
+    let _lock = Locked::take();
+    for (i, &base_cat) in cats.iter().enumerate() {
+        let at = (t.categories + i * 8) as *mut u64;
+        let scaled = ((u128::from(base_cat) * u128::from(next) / u128::from(base)) as u64) & !0xFFFF;
+        // SAFETY: the title's category budgets in its mapped image, under the pager lock.
+        unsafe { at.write_volatile(scaled) };
+    }
+    // SAFETY: the title's pool budget in its mapped image, under the pager lock.
+    unsafe { (t.budget as *mut u64).write_volatile(next) };
+    if next < base {
+        BUDGET_FROM.store(BUDGET_ELASTIC, Relaxed);
+    } else {
+        BUDGET_FROM.store(if ASKED.load(Relaxed) != 0 { BUDGET_ASKED } else { BUDGET_TITLES }, Relaxed);
+    }
+    if next > current {
+        notify_freed(true, FreedSlots::default());
     }
 }
 
@@ -210,19 +297,21 @@ fn budget_from(from: u8) -> &'static str {
 /// pager's init right after it has set the budgets, and no hand-out comes
 /// before it. Only lower: one at or above the title's leaves the title's.
 fn lower_budget() {
-    let asked = ASKED.load(Relaxed) & !0xFFFF;
-    if asked == 0 {
-        return;
-    }
     let t = title();
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
+    let asked = ASKED.load(Relaxed) & !0xFFFF;
+    if asked == 0 {
+        record_base_budgets(t, own);
+        return;
+    }
     if own == 0 || asked >= own {
         tracing::warn!(
             asked_mb = asked >> 20,
             title_mb = own >> 20,
             "streamed memory: the budget asked for (WINMAC_STREAM_BUDGET) is not below the title's, which stays"
         );
+        record_base_budgets(t, own);
         return;
     }
     for i in 0..CATEGORIES {
@@ -235,6 +324,7 @@ fn lower_budget() {
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
     BUDGET_FROM.store(BUDGET_ASKED, Relaxed);
+    record_base_budgets(t, asked);
     tracing::info!(
         "streamed memory: the title's pool budget lowered from {} MB to {} MB (WINMAC_STREAM_BUDGET), its category \
          budgets in the same ratio",
@@ -473,6 +563,7 @@ const IDLE: std::time::Duration = std::time::Duration::from_secs(2);
 struct Step {
     live: u32,
     committed: bool,
+    decommitting: bool,
     idle: Option<std::time::Instant>,
 }
 
@@ -640,6 +731,9 @@ impl State {
     /// refused, and then nothing is counted.
     fn commit(&mut self, page: u32, pages: u32) -> bool {
         for (step, _) in Self::steps_of(page, pages) {
+            if self.steps[step].decommitting {
+                return false;
+            }
             if self.steps[step].committed {
                 continue;
             }
@@ -685,30 +779,52 @@ impl State {
         }
     }
 
-    /// mac: the steps that have stood empty since before `before` go back
-    /// to the system: unwrapped, then decommitted (the allocator's lock
-    /// held, so that no hand-out commits one meanwhile). How many went.
-    fn reap(&mut self, before: std::time::Instant) -> usize {
-        let mut gone = 0;
+    /// Marks idle steps eligible for decommit and returns their `(step, at, len)`
+    /// tuples plus the decommitter so the caller can invoke `VirtualFree` /
+    /// Metal unwrap outside the pager lock.
+    fn collect_reap(&mut self, before: std::time::Instant) -> (Vec<(usize, usize, usize)>, fn(usize, usize) -> bool) {
+        let mut due = Vec::new();
         for step in 0..self.steps.len() {
             let s = self.steps[step];
-            if !(s.committed && s.live == 0 && s.idle.is_some_and(|since| since <= before)) {
+            if !(s.committed && !s.decommitting && s.live == 0 && s.idle.is_some_and(|since| since <= before)) {
                 continue;
             }
-            let (at, len) = self.step_range(step);
-            if !(self.decommitter)(at, len) {
-                // Refused (said): it stays committed and is not asked again.
-                self.steps[step].idle = None;
-                IDLE_STEPS.fetch_sub(1, Relaxed);
-                continue;
-            }
-            self.steps[step] = Step::default();
+            self.steps[step].decommitting = true;
+            self.steps[step].idle = None;
             IDLE_STEPS.fetch_sub(1, Relaxed);
-            add(DECOMMITS, 1);
-            COMMITTED.fetch_sub(len as u64, Relaxed);
-            gone += 1;
+            let (at, len) = self.step_range(step);
+            due.push((step, at, len));
+        }
+        (due, self.decommitter)
+    }
+
+    /// Finalizes steps whose off-lock decommit completed.
+    fn finish_reap(&mut self, results: &[(usize, usize, bool)]) -> usize {
+        let mut gone = 0;
+        for &(step, len, ok) in results {
+            if ok {
+                self.steps[step] = Step::default();
+                add(DECOMMITS, 1);
+                COMMITTED.fetch_sub(len as u64, Relaxed);
+                gone += 1;
+            } else {
+                // Refused (said): stays committed and is not asked again.
+                self.steps[step].decommitting = false;
+            }
         }
         gone
+    }
+
+    /// mac: the steps that have stood empty since before `before` go back
+    /// to the system: unwrapped, then decommitted. How many went.
+    #[cfg(test)]
+    fn reap(&mut self, before: std::time::Instant) -> usize {
+        let (due, decommitter) = self.collect_reap(before);
+        let results: Vec<(usize, usize, bool)> = due
+            .into_iter()
+            .map(|(step, at, len)| (step, len, decommitter(at, len)))
+            .collect();
+        self.finish_reap(&results)
     }
 
     /// A block that holds `bytes`, handed out as `kind`: it counts `bytes`
@@ -818,17 +934,17 @@ impl State {
     /// `xmem_pager_free_small`): a page handed out as a one-page block
     /// becomes a small page first, all of its slots handed out; a small page
     /// emptied goes back, and takes 64 KiB from the title's count.
-    fn unslot(&mut self, t: &Locked, address: usize, n: u32, what: &str) {
+    fn unslot(&mut self, t: &Locked, address: usize, n: u32, what: &str) -> (bool, Option<(bool, u32)>) {
         let Some(page) = self.page_of(address) else {
             breach(format_args!("{what}: {address:#x} is outside the arena; nothing is given back"));
-            return;
+            return (false, None);
         };
         let slot = ((address - self.address(page)) / SLOT) as u32;
         if n == 0 || slot + n > 16 || address % SLOT != 0 {
             breach(format_args!(
                 "{what}: {n} slots from {address:#x} do not lie in one small page; nothing is given back"
             ));
-            return;
+            return (false, None);
         }
         if !self.small.contains_key(&page) {
             match self.blocks.get(&page) {
@@ -843,7 +959,7 @@ impl State {
                     breach(format_args!(
                         "{what}: {n} slots from {address:#x}, a page that is no small page; nothing is given back"
                     ));
-                    return;
+                    return (false, None);
                 }
             }
         }
@@ -855,14 +971,16 @@ impl State {
                  given back",
                 s.used
             ));
-            return;
+            return (false, None);
         }
         s.used &= !mask;
         // The Metal ray-tracing structures named in the slots end (`WINMAC_METAL_RT_FREE`).
         crate::metal::rt::released(address, (n as usize) << 12);
         if s.used != 0 {
+            let run = longest_free(s.used).1;
+            let gpu = s.gpu;
             self.set_small(page, s);
-            return;
+            return (false, Some((gpu, run)));
         }
         self.index(page, self.small[&page], false);
         self.small.remove(&page);
@@ -870,6 +988,7 @@ impl State {
         t.set_used(t.used().wrapping_sub(PAGE as u64));
         self.counted = self.counted.saturating_sub(PAGE as u64);
         add(SMALL_EMPTIED, 1);
+        (true, None)
     }
 }
 
@@ -883,6 +1002,215 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
     unsafe { map.add(16 + 24 * i).cast::<u64>() }
 }
 
+const MAX_REUSABLE_SLOTS: usize = 15;
+const REFUSAL_KINDS: usize = 1 + 2 * MAX_REUSABLE_SLOTS;
+
+struct FreeSignal<const N: usize> {
+    generations: [AtomicU64; N],
+    waiters: [AtomicUsize; N],
+    wait: (Mutex<()>, Condvar),
+}
+
+impl<const N: usize> FreeSignal<N> {
+    const fn new() -> Self {
+        Self {
+            generations: [const { AtomicU64::new(0) }; N],
+            waiters: [const { AtomicUsize::new(0) }; N],
+            wait: (Mutex::new(()), Condvar::new()),
+        }
+    }
+
+    fn epoch(&self, idx: usize) -> u64 {
+        self.generations[idx].load(Ordering::Acquire)
+    }
+
+    fn notify_up_to(&self, count: usize) {
+        let limit = count.min(N);
+        let mut any_waiters = false;
+        for i in 0..limit {
+            self.generations[i].fetch_add(1, Ordering::SeqCst);
+            if self.waiters[i].load(Ordering::SeqCst) != 0 {
+                any_waiters = true;
+            }
+        }
+        if any_waiters {
+            let _guard = self.wait.0.lock().unwrap_or_else(|e| e.into_inner());
+            self.wait.1.notify_all();
+        }
+    }
+
+    fn wait_timeout(&self, idx: usize, epoch: u64, backoff: Duration) {
+        let guard = self.wait.0.lock().unwrap_or_else(|e| e.into_inner());
+        self.waiters[idx].fetch_add(1, Ordering::SeqCst);
+        if self.generations[idx].load(Ordering::SeqCst) == epoch {
+            let (_guard, _) = self
+                .wait
+                .1
+                .wait_timeout_while(guard, backoff, |_| {
+                    self.generations[idx].load(Ordering::Acquire) == epoch
+                })
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        self.waiters[idx].fetch_sub(1, Ordering::Release);
+    }
+}
+
+static BUDGET_FREE: FreeSignal<1> = FreeSignal::new();
+static CPU_SLOT_FREE: FreeSignal<MAX_REUSABLE_SLOTS> = FreeSignal::new();
+static GPU_SLOT_FREE: FreeSignal<MAX_REUSABLE_SLOTS> = FreeSignal::new();
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RefusalKind {
+    Budget,
+    CpuSlots(u32),
+    GpuSlots(u32),
+}
+
+impl RefusalKind {
+    fn for_failed_chunk(size: u64, gpu: bool) -> Self {
+        if size >= BIG {
+            return Self::Budget;
+        }
+        let slots = slots_for(size);
+        if slots > MAX_REUSABLE_SLOTS as u32 {
+            return Self::Budget;
+        }
+        if gpu { Self::GpuSlots(slots) } else { Self::CpuSlots(slots) }
+    }
+
+    fn slot_index(n: u32) -> usize {
+        (n as usize).saturating_sub(1).min(MAX_REUSABLE_SLOTS - 1)
+    }
+
+    fn spin_index(self) -> usize {
+        match self {
+            Self::Budget => 0,
+            Self::CpuSlots(n) => 1 + Self::slot_index(n),
+            Self::GpuSlots(n) => 1 + MAX_REUSABLE_SLOTS + Self::slot_index(n),
+        }
+    }
+
+    fn epoch(self) -> u64 {
+        match self {
+            Self::Budget => BUDGET_FREE.epoch(0),
+            Self::CpuSlots(n) => CPU_SLOT_FREE.epoch(Self::slot_index(n)),
+            Self::GpuSlots(n) => GPU_SLOT_FREE.epoch(Self::slot_index(n)),
+        }
+    }
+
+    fn wait_timeout(self, epoch: u64, backoff: Duration) {
+        match self {
+            Self::Budget => BUDGET_FREE.wait_timeout(0, epoch, backoff),
+            Self::CpuSlots(n) => CPU_SLOT_FREE.wait_timeout(Self::slot_index(n), epoch, backoff),
+            Self::GpuSlots(n) => GPU_SLOT_FREE.wait_timeout(Self::slot_index(n), epoch, backoff),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct FreedSlots {
+    cpu_run: u32,
+    gpu_run: u32,
+}
+
+impl FreedSlots {
+    fn record(&mut self, freed: Option<(bool, u32)>) {
+        if let Some((gpu, run)) = freed {
+            if gpu {
+                self.gpu_run = self.gpu_run.max(run);
+            } else {
+                self.cpu_run = self.cpu_run.max(run);
+            }
+        }
+    }
+}
+
+fn notify_freed(freed_budget: bool, freed_slots: FreedSlots) {
+    if freed_budget {
+        BUDGET_FREE.notify_up_to(1);
+        CPU_SLOT_FREE.notify_up_to(MAX_REUSABLE_SLOTS);
+        GPU_SLOT_FREE.notify_up_to(MAX_REUSABLE_SLOTS);
+    } else {
+        if freed_slots.cpu_run != 0 {
+            CPU_SLOT_FREE.notify_up_to(freed_slots.cpu_run as usize);
+        }
+        if freed_slots.gpu_run != 0 {
+            GPU_SLOT_FREE.notify_up_to(freed_slots.gpu_run as usize);
+        }
+    }
+}
+
+const REFUSAL_SPIN_THRESHOLD: u32 = 16;
+const REFUSAL_YIELD_THRESHOLD: u32 = 64;
+
+#[derive(Debug, PartialEq, Eq)]
+enum RefusalBackoff {
+    Spin,
+    Yield,
+    Sleep(Duration),
+}
+
+fn refusal_backoff(streak: u32) -> RefusalBackoff {
+    match streak {
+        ..=REFUSAL_SPIN_THRESHOLD => RefusalBackoff::Spin,
+        ..=REFUSAL_YIELD_THRESHOLD => RefusalBackoff::Yield,
+        _ => RefusalBackoff::Sleep(Duration::from_millis(1)),
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct RefusalSpin {
+    epoch: u64,
+    streak: u32,
+}
+
+thread_local! {
+    static REFUSAL_SPIN: std::cell::RefCell<[RefusalSpin; REFUSAL_KINDS]> = const {
+        std::cell::RefCell::new([RefusalSpin { epoch: 0, streak: 0 }; REFUSAL_KINDS])
+    };
+    static REFUSAL_SPIN_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn reset_refusal_spin() {
+    if REFUSAL_SPIN_ACTIVE.replace(false) {
+        REFUSAL_SPIN.with(|cell| {
+            for spin in cell.borrow_mut().iter_mut() {
+                spin.streak = 0;
+            }
+        });
+    }
+}
+
+/// Counts one refusal of `kind` against this thread's streak at `epoch`.
+fn note_refusal(kind: RefusalKind, epoch: u64) -> u32 {
+    let idx = kind.spin_index();
+    let streak = REFUSAL_SPIN.with(|cell| {
+        let mut spins = cell.borrow_mut();
+        let spin = &mut spins[idx];
+        if spin.streak == 0 || spin.epoch != epoch {
+            spin.epoch = epoch;
+            spin.streak = 1;
+        } else {
+            spin.streak = spin.streak.saturating_add(1);
+        }
+        spin.streak
+    });
+    REFUSAL_SPIN_ACTIVE.set(true);
+    streak
+}
+
+/// Graded backoff after repeated refusals: brief spin, then yield, then timed
+/// `Condvar` wait woken immediately when matching memory or slots are freed.
+/// Called after both pager locks are released.
+fn backoff_refusal(kind: RefusalKind) {
+    let epoch = kind.epoch();
+    match refusal_backoff(note_refusal(kind, epoch)) {
+        RefusalBackoff::Spin => {}
+        RefusalBackoff::Yield => std::thread::yield_now(),
+        RefusalBackoff::Sleep(duration) => kind.wait_timeout(epoch, duration),
+    }
+}
+
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`: every chunk of
 /// the map gets its memory (the destination of each written in the map,
 /// the map's base the first chunk's), or none does. True if they did.
@@ -893,11 +1221,20 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
 /// the caller's for the call.
 pub unsafe fn alloc_map(map: *mut u8) -> bool {
     // SAFETY: by the contract.
-    unsafe { alloc_map_locked(map, Locked::take()) }
+    match unsafe { alloc_map_locked(map, Locked::take()) } {
+        Ok(()) => {
+            reset_refusal_spin();
+            true
+        }
+        Err(kind) => {
+            backoff_refusal(kind);
+            false
+        }
+    }
 }
 
 /// [`alloc_map`] with the title's lock taken.
-unsafe fn alloc_map_locked(map: *mut u8, t: Locked) -> bool {
+unsafe fn alloc_map_locked(map: *mut u8, t: Locked) -> Result<(), RefusalKind> {
     // SAFETY: the map's header and chunks, by the contract.
     let (virtuals, physicals) = unsafe { (usize::from(map.read()), usize::from(map.add(1).read())) };
     let count = virtuals + physicals;
@@ -919,14 +1256,15 @@ unsafe fn alloc_map_locked(map: *mut u8, t: Locked) -> bool {
     if t.used().wrapping_add(total) > t.budget() {
         t.starve();
         refuse(REFUSED_BUDGET, total);
-        return false;
+        return Err(RefusalKind::Budget);
     }
     let mut g = state();
     let Some(st) = g.as_mut() else {
         breach(format_args!("a resource map's hand-out before the arena was opened; it is refused"));
-        return false;
+        return Err(RefusalKind::Budget);
     };
     let mut done = 0;
+    let mut refused_kind = RefusalKind::Budget;
     for i in 0..count {
         let s = size(i);
         let gpu = i >= virtuals;
@@ -935,7 +1273,10 @@ unsafe fn alloc_map_locked(map: *mut u8, t: Locked) -> bool {
         } else {
             st.block(round64k(s), if gpu { Kind::Gpu } else { Kind::Cpu })
         };
-        let Some(at) = at else { break };
+        let Some(at) = at else {
+            refused_kind = RefusalKind::for_failed_chunk(s, gpu);
+            break;
+        };
         // SAFETY: as above.
         unsafe { chunk(map, i).add(1).write_unaligned(at as u64) };
         done += 1;
@@ -948,14 +1289,14 @@ unsafe fn alloc_map_locked(map: *mut u8, t: Locked) -> bool {
             // SAFETY: as above.
             let at = unsafe { chunk(map, i).add(1).read_unaligned() } as usize;
             if s < BIG {
-                st.unslot(&t, at, slots_for(s), "a refused map's hand-out back");
+                let _ = st.unslot(&t, at, slots_for(s), "a refused map's hand-out back");
             } else {
                 let kind = if i >= virtuals { Kind::Gpu } else { Kind::Cpu };
                 let _ = st.unblock(at, round64k(s), kind, "a refused map's hand-out back");
             }
         }
         add(REFUSED_MAPS, 1);
-        return false;
+        return Err(refused_kind);
     }
     for i in 0..count {
         let s = size(i);
@@ -971,7 +1312,7 @@ unsafe fn alloc_map_locked(map: *mut u8, t: Locked) -> bool {
     // SAFETY: as above; the title's map takes its first chunk's address as
     // its base (whatever +24 holds when the map is empty).
     unsafe { map.add(8).cast::<u64>().write_unaligned(map.add(24).cast::<u64>().read_unaligned()) };
-    true
+    Ok(())
 }
 
 /// The slots of a small chunk of `size` bytes; a chunk of no bytes takes
@@ -989,11 +1330,12 @@ fn slots_for(size: u64) -> u32 {
 /// As [`alloc_map`].
 pub unsafe fn free_map(map: *mut u8) {
     // SAFETY: by the contract.
-    unsafe { free_map_locked(map, Locked::take()) }
+    let (freed_budget, freed_slots) = unsafe { free_map_locked(map, Locked::take()) };
+    notify_freed(freed_budget, freed_slots);
 }
 
 /// [`free_map`] with the title's lock taken.
-unsafe fn free_map_locked(map: *mut u8, t: Locked) {
+unsafe fn free_map_locked(map: *mut u8, t: Locked) -> (bool, FreedSlots) {
     // SAFETY: the map's header, by the contract.
     let (mut virtuals, physicals, kept) =
         unsafe { (usize::from(map.read()), usize::from(map.add(1).read()), map.add(2).cast::<u16>().read_unaligned()) };
@@ -1002,14 +1344,18 @@ unsafe fn free_map_locked(map: *mut u8, t: Locked) {
     let mut g = state();
     let Some(st) = g.as_mut() else {
         breach(format_args!("a resource map's release before the arena was opened; nothing is given back"));
-        return;
+        return (false, FreedSlots::default());
     };
+    let mut freed_budget = false;
+    let mut freed_slots = FreedSlots::default();
     // The first physical chunk, as the header says.
     let first_physical = virtuals;
     if kept != 0 && virtuals != 0 {
         let i = virtuals - 1;
         let (at, size) = (field(i, 1) as usize, field(i, 2));
-        trim(st, &t, at, size, kept);
+        let (b, s) = trim(st, &t, at, size, kept);
+        freed_budget |= b;
+        freed_slots.record(s);
         virtuals -= 1;
     } else if kept != 0 {
         breach(format_args!("a map with a page count and no virtual chunk; the count is not read"));
@@ -1024,7 +1370,9 @@ unsafe fn free_map_locked(map: *mut u8, t: Locked) {
         let (at, size) = (field(i, 1) as usize, field(i, 2));
         let gpu = i >= first_physical;
         if size < BIG {
-            st.unslot(&t, at, slots_for(size), "a map's small chunk");
+            let (b, s) = st.unslot(&t, at, slots_for(size), "a map's small chunk");
+            freed_budget |= b;
+            freed_slots.record(s);
             add(if gpu { FREED_SLOTS_GPU } else { FREED_SLOTS_CPU }, 1);
             continue;
         }
@@ -1033,26 +1381,28 @@ unsafe fn free_map_locked(map: *mut u8, t: Locked) {
             continue;
         }
         t.set_used(t.used().wrapping_sub(bytes));
+        freed_budget = true;
         add(if gpu { FREED_GPU } else { FREED_CPU }, 1);
     }
+    (freed_budget, freed_slots)
 }
 
 /// The trim of the chunk at `at`, `size` bytes, to its first `kept` slots
 /// (the title's release of a map with a page count): the 64 KiB pages past
 /// the kept slots' go back (and leave the title's count), and the kept
 /// slots' last page becomes a small page whose slots past them go back.
-fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) {
+fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) -> (bool, Option<(bool, u32)>) {
     add(TRIMS, 1);
     let keep = (u64::from(kept) << 12).wrapping_add(0xFFFF) & 0x1FFF_0000;
     let gone = (size.wrapping_add(4095) & !0xFFFF).wrapping_sub(keep);
     if size >= BIG {
         let Some(page) = st.page_of(at).filter(|&p| st.address(p) == at) else {
             breach(format_args!("a trim of {at:#x}+{size:#x}, which is no block; nothing is given back"));
-            return;
+            return (false, None);
         };
         let Some(b) = st.blocks.get(&page).copied() else {
             breach(format_args!("a trim of {at:#x}+{size:#x}, which is no block; nothing is given back"));
-            return;
+            return (false, None);
         };
         if b.order != 0 || gone != 0 {
             // The title's trim writer trims chunks of at most 64 KiB, which
@@ -1062,12 +1412,12 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) {
                  chunk is kept whole",
                 1u32 << b.order
             ));
-            return;
+            return (false, None);
         }
         if kept & 0xF != 0 {
-            st.unslot(t, at + (usize::from(kept) << 12), 16 - u32::from(kept & 0xF), "a trim");
+            return st.unslot(t, at + (usize::from(kept) << 12), 16 - u32::from(kept & 0xF), "a trim");
         }
-        return;
+        return (false, None);
     }
     // A chunk of slots: the slots past the kept ones go back. Under 61441
     // bytes the title's own arithmetic would also give back a range of
@@ -1081,8 +1431,9 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) {
     }
     let n = slots_for(size);
     if u32::from(kept) < n {
-        st.unslot(t, at + (usize::from(kept) << 12), n - u32::from(kept), "a trim of a small chunk");
+        return st.unslot(t, at + (usize::from(kept) << 12), n - u32::from(kept), "a trim of a small chunk");
     }
+    (false, None)
 }
 
 /// Something the allocator was asked that does not match what it holds:
@@ -1459,7 +1810,16 @@ fn reaper() {
         }
         let Some(before) = std::time::Instant::now().checked_sub(IDLE) else { continue };
         let started = std::time::Instant::now();
-        let gone = state().as_mut().map_or(0, |s| s.reap(before));
+        let batch = state().as_mut().map(|s| s.collect_reap(before));
+        let Some((due, decommitter)) = batch else { continue };
+        if due.is_empty() {
+            continue;
+        }
+        let results: Vec<(usize, usize, bool)> = due
+            .into_iter()
+            .map(|(step, at, len)| (step, len, decommitter(at, len)))
+            .collect();
+        let gone = state().as_mut().map_or(0, |s| s.finish_reap(&results));
         if gone != 0 {
             add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
         }
@@ -1684,7 +2044,7 @@ mod tests {
         // A virtual block of 100 KiB and a small one; a physical block of 40 MiB and a small one.
         let mut m = map(&[100 << 10, 5000], &[40 << 20, 9000]);
         // SAFETY: a map of the title's shape, ours.
-        assert!(unsafe { alloc_map_locked(m.as_mut_ptr(), Locked::of(title)) });
+        assert!(unsafe { alloc_map_locked(m.as_mut_ptr(), Locked::of(title)) }.is_ok());
         let at: Vec<usize> = (0..4).map(|i| destination(&m, i)).collect();
         assert!(at[0] >= base && at[0] < half && at[1] >= base && at[1] < half, "the CPU's chunks in the lower half");
         assert!(at[2] >= half && at[3] >= half, "the GPU's chunks in the upper half");
@@ -1726,13 +2086,13 @@ mod tests {
         let mut a = map(&[], &[1 << 20]);
         // SAFETY: maps of the title's shape, ours.
         unsafe {
-            assert!(alloc_map_locked(a.as_mut_ptr(), Locked::of(title)));
+            assert!(alloc_map_locked(a.as_mut_ptr(), Locked::of(title)).is_ok());
             free_map_locked(a.as_mut_ptr(), Locked::of(title));
         }
         assert_eq!(IDLE_STEPS.load(Relaxed), 1);
         let mut b = map(&[], &[2 << 20]);
         // SAFETY: as above.
-        assert!(unsafe { alloc_map_locked(b.as_mut_ptr(), Locked::of(title)) });
+        assert!(unsafe { alloc_map_locked(b.as_mut_ptr(), Locked::of(title)) }.is_ok());
         assert_eq!((destination(&b, 0), IDLE_STEPS.load(Relaxed), STEPS_COMMITTED.load(Relaxed)), (half, 0, 1));
         // No hand-out lies across a step's edge: a window around an address in the arena ends with its step.
         assert_eq!(within_step(half + 100, half - (8 << 20), half + (48 << 20)), (half, half + STEP));
@@ -1741,7 +2101,7 @@ mod tests {
         // Over the budget: refused, the title told, nothing handed out.
         let mut over = map(&[4 << 20], &[4 << 20]);
         // SAFETY: as above.
-        assert!(!unsafe { alloc_map_locked(over.as_mut_ptr(), Locked::of(title)) });
+        assert!(unsafe { alloc_map_locked(over.as_mut_ptr(), Locked::of(title)) }.is_err());
         // SAFETY: the test's own flag.
         assert_eq!(unsafe { (title.starved as *const u8).read() }, 1);
         assert_eq!(used(title), 2 << 20);
@@ -1752,12 +2112,12 @@ mod tests {
         assert_eq!(used(title), 0, "The title's count leaves at the release");
         let mut c = map(&[], &[2 << 20]);
         // SAFETY: as above.
-        assert!(unsafe { alloc_map_locked(c.as_mut_ptr(), Locked::of(title)) });
+        assert!(unsafe { alloc_map_locked(c.as_mut_ptr(), Locked::of(title)) }.is_ok());
         assert_ne!(destination(&c, 0), half, "not handed out again under the read");
         read_finished(half + 4096, 65536);
         let mut d = map(&[], &[2 << 20]);
         // SAFETY: as above.
-        assert!(unsafe { alloc_map_locked(d.as_mut_ptr(), Locked::of(title)) });
+        assert!(unsafe { alloc_map_locked(d.as_mut_ptr(), Locked::of(title)) }.is_ok());
         assert_eq!(destination(&d, 0), half, "free again once the read is done");
         assert_eq!(BREACHES.load(Relaxed), 0);
         *state() = None;
@@ -1900,5 +2260,25 @@ mod tests {
             r.note(t0 + REFUSALS_EVERY, Refused::default()),
             Some((refused(1, u64::MAX, 0, 0), Some(REFUSALS_EVERY)))
         );
+    }
+
+    #[test]
+    fn refusal_spin_grades_spin_yield_sleep_and_resets_on_epoch_or_success() {
+        reset_refusal_spin();
+        let kind = RefusalKind::Budget;
+        let epoch = 42;
+        for _ in 0..REFUSAL_SPIN_THRESHOLD {
+            assert_eq!(refusal_backoff(note_refusal(kind, epoch)), RefusalBackoff::Spin);
+        }
+        for _ in REFUSAL_SPIN_THRESHOLD..REFUSAL_YIELD_THRESHOLD {
+            assert_eq!(refusal_backoff(note_refusal(kind, epoch)), RefusalBackoff::Yield);
+        }
+        assert!(matches!(refusal_backoff(note_refusal(kind, epoch)), RefusalBackoff::Sleep(_)));
+        // A release advancing the epoch resets the streak.
+        assert_eq!(refusal_backoff(note_refusal(kind, epoch + 1)), RefusalBackoff::Spin);
+        // A successful allocation resets the streak too.
+        reset_refusal_spin();
+        assert_eq!(refusal_backoff(note_refusal(kind, epoch + 1)), RefusalBackoff::Spin);
+        reset_refusal_spin();
     }
 }

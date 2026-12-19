@@ -132,8 +132,9 @@ struct List {
     #[cfg(windows)]
     ab: std::sync::atomic::AtomicBool,
     /// mac: what the list recorded for Metal (`WINMAC_GPU=metal`, [`metal`]).
+    /// Lock-free while open; closed segments are published under a mutex on `Close`.
     #[cfg(windows)]
-    metal: std::sync::Mutex<Option<metal::Recording>>,
+    metal: metal::MetalSlot,
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
@@ -564,7 +565,7 @@ fn new_list(
         #[cfg(windows)]
         ab: false.into(),
         #[cfg(windows)]
-        metal: std::sync::Mutex::new(None),
+        metal: metal::MetalSlot::new(),
     });
     #[cfg(windows)]
     take_side(&list);

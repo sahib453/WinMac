@@ -4,10 +4,13 @@ This optional adapter encodes the **FSR 4.1.2 INT8 Lite** temporal upscaler.
 Apple GPU family 10 (M5) runs it with Metal Performance Primitives; M1 to M4
 run the same model through the port's slower simdgroup kernels. It uses the
 community
-[Metal port at v3.2](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/tree/e9d12070dd9b81dc7ec1725368c71a4d3859a108)
-or [the native port at crossover-v4.8](https://github.com/pikandchute/fsr4-native-macos/tree/crossover-v4.8).
+[Metal port at v4.7](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/tag/crossover-v4.7),
+which `install.sh` downloads, its
+[v3.2](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/tree/e9d12070dd9b81dc7ec1725368c71a4d3859a108),
+which it downloaded before, or
+[the native port at crossover-v4.8](https://github.com/pikandchute/fsr4-native-macos/tree/crossover-v4.8).
 The adapter verifies each supported source tree separately. Each version
-requires the matching graph revision, v3 and v5 respectively.
+requires the matching graph revision: v3 for v3.2 and v5 for the other two.
 AMD describes the upstream algorithm in
 [FSR Upscaling](https://gpuopen.com/amd-fsr-upscaling/).
 This is an experimental Apple Silicon integration. Image sharpening is
@@ -27,10 +30,10 @@ One command, safe to run again. It needs macOS 26 or newer, Xcode with the
 Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`), Python 3,
 Rosetta and a finished `./setup.sh`. It
 
-1. downloads `fsr4-mac-v3.2-crossover.zip` from the port's
-   [v3.2 release](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/tag/crossover-v3.2)
-   (30 MB, checked against its SHA-256) into
-   `~/Library/Application Support/fsr4-native-macos`, or the folder
+1. downloads `fsr4-mac-v4.7-crossover.zip` from the port's
+   [v4.7 release](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/tag/crossover-v4.7)
+   (31 MB, checked against its SHA-256) into
+   `~/Library/Application Support/WinMac/fsr4-native-macos-v4.7`, or the folder
    `WINMAC_FSR4_ROOT` names. That release carries the model data;
 2. compiles the graphs and native weights for every mode below with the
    port's own tools, inside that folder (about a minute);
@@ -39,8 +42,28 @@ Rosetta and a finished `./setup.sh`. It
    (`WINMAC_BUILD_FSR4=1 tools/macos/metal-bridge.sh`). The regular bridge in
    `target/metal` is not touched and needs none of this.
 
+If every model fails its check the script stops with the reason and builds
+no bridge, so what was installed before stays as it was.
+
+### An install from before (the port's v3.2)
+
+The script downloaded the port's v3.2 release until WinMac moved to v4.7, at
+first into `~/Library/Application Support/fsr4-native-macos`, which is where
+the port's own app (FSR 4 for CrossOver) keeps its files too. Such an install
+keeps working with nothing to do: the adapter still builds against v3.2, an
+update of WinMac builds the bridge again against the same folder, and the five
+modes it had are the ones it has. Only the two reduced-grid modes need v4.7.
+
+Running the script again (or **Reinstall** in WinMac.app) is the whole move to
+v4.7: it downloads the release into WinMac's own folder above and builds the
+bridge against it. The older folder is left where it is, since it may be the
+port's app's. `WINMAC_FSR4_PORT=3.2 sh tools/macos/fsr4/install.sh` installs
+or keeps v3.2 instead, which is the way back.
+
 Keep the runtime folder where it is: the graphs name it by its full path, and
-the bridge reads its `src` and `build` at run time. No installer of the port
+the bridge reads its `src` and `build` at run time. The script notes the folder
+in `target/metal-fsr4/fsr4-root`, where the launchers and the updater read it;
+a `WINMAC_FSR4_ROOT` in front of a launcher still wins. No installer of the port
 runs and no subprocess is started from the game.
 
 ## Running the game with it
@@ -56,11 +79,12 @@ that way on a 24 GB M5 Pro. Without
 the bridge it says so and MetalFX temporal upscales as before. An explicit
 `BRIDGE_DIR` or `WINMAC_METAL_DLL` still wins.
 
-On M5, WinMac.app asks for FSR 4 Lite by default, so it is used as soon as it
-is installed; **Graphics → Upscaler** lists the modes below and the MetalFX
-choices. On M1 to M4 FSR 4 is experimental: MetalFX temporal stays the default
-and the same menu lists the FSR 4 modes, marked experimental, for you to
-choose. If FSR 4 cannot start there, MetalFX temporal upscales.
+WinMac.app asks for FSR 4 Lite by default on every Apple Silicon Mac, so it is
+used as soon as it is installed; **Graphics → Upscaler** lists the modes below
+and the MetalFX choices. M1 to M4 run it on the port's slower kernels, so it
+costs more GPU time there than on M5, and the launcher says so: choose MetalFX
+temporal on that menu if the frame rate matters more. If FSR 4 cannot start,
+MetalFX temporal upscales.
 
 FSR 4 takes MetalFX temporal's place on the title's own FidelityFX upscale,
 with the same color, depth, motion and jitter, at whatever render size is set
@@ -78,12 +102,27 @@ output. A run that uses it logs `winmac_metal: first FSR 4 frame encoded
 | `full` | FSR 4.1.1 full model | The larger FSR 4.1.1 network with the port's fast pre and post math |
 | `full-exact` | FSR 4.1.1 full, exact math | The same network with exact math |
 | `full-lossy` | FSR 4.1.1 full, lossy | The 4.1.1 network with the port's lossy coefficients, which runs it on fewer frames |
+| `lite-rg` | FSR 4 Lite, reduced grid | The Lite network on the port's reduced grid (its Beta 3): a coarser grid every frame and the port's own final pass. Needs the v4.7 release |
+| `full-rg` | FSR 4.1.1 full, reduced grid | The 4.1.1 network on the reduced grid. Needs the v4.7 release |
 
-All five passed `smoke.sh` and encoded the game's frames at 1120 × 624 to
-1920 × 1080 on a 24 GB M5 Pro with no fallback and no GPU error. Their
-pictures and speeds have not been compared; in those short starts Lite held
-about 29 to 30 fps and the full models 26 to 29. The port's other profiles
-(Lite Lossy, Lossy 2) need weights it downloads separately and are not set up.
+With the port's v3.2 release, the first five passed `smoke.sh` and encoded the
+game's frames at 1120 × 624 to 1920 × 1080 on a 24 GB M5 Pro with no fallback
+and no GPU error. Their pictures and speeds have not been compared; in those
+short starts Lite held about 29 to 30 fps and the full models 26 to 29. The
+port's other profiles (Lite Lossy, Lossy 2) need weights it downloads
+separately and are not set up.
+
+With the v4.7 release all seven pass `smoke.sh` on that Mac (1280 × 720 to
+1920 × 1080, synthetic frames). **None of them has been run in the game with
+v4.7 yet**, on any Mac, and the simdgroup kernels of M1 to M4 have not been
+run with it at all. The reduced grid is lossy and the port calls it a beta:
+it runs the network on fewer cells than the picture has (1400 × 784 for Lite
+and 1280 × 720 for the full model at 1920 × 1080) and never skips a frame
+here. The port measured 1.75 ms a frame for it against 2.14 ms for Lite on an
+M5 at 720p to 1080p; that is its figure for its own benchmark, not one from
+the game. An install of v3.2 refuses both modes with
+`winmac_fsr4: fallback (unknown WINMAC_FSR4_MODE ...)` and MetalFX temporal
+upscales.
 
 What Lite does to the picture, from play on that Mac at Balanced: overhead
 wires stay whole while the camera moves, where MetalFX temporal breaks them
@@ -154,7 +193,8 @@ fallback uses a unit exposure texture. The fifth injects a pixel with
 infinities and a NaN and verifies that the input is unchanged. The sixth
 checks the following frame with history. The probe checks both patches and
 initializes the destination to NaNs before each dispatch.
-All five modes also pass it on an Apple M3 Max with the simdgroup kernels.
+With the port's v3.2 release, the first five modes also pass it on an Apple M3
+Max with the simdgroup kernels.
 There, 1120×624 to 1920×1080 took 2.1 ms of GPU time a frame with Lite and 3.9
 to 4.3 ms with the full models, against 0.4 ms for MetalFX temporal. M1, M2 and
 M4 have not been run; expect more on chips with fewer GPU cores.
