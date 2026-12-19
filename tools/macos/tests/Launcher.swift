@@ -28,6 +28,28 @@ struct LauncherTests {
 
     static func controllerHints() {
         var pad = Settings()
+        precondition(pad.environment["WINMAC_WIRED_GIP"] == nil)
+        let wired = inputOptions.first { $0.id == "WINMAC_WIRED_GIP" }!
+        precondition(wired.choices.map { $0.0 } == ["1", "experimental", "0"])
+        for (choice, _) in wired.choices {
+            pad.values["WINMAC_WIRED_GIP"] = choice
+            precondition(pad.environment["WINMAC_WIRED_GIP"] == choice)
+            precondition(pad.environment["WINMAC_DUALSENSE"] == nil)
+        }
+        precondition(pad.padDefault(wired, parent: [:]) == "Default · Off")
+        precondition(pad.padDefault(wired, parent: [wired.id: "experimental"]) == "Inherited · Experimental")
+        var saved = Settings()
+        saved.extra[wired.id] = "experimental"
+        saved.migratePad()
+        precondition(saved.extra[wired.id] == nil && saved.values[wired.id] == "experimental")
+        saved.extra[wired.id] = "experimental"
+        saved.values[wired.id] = "0"
+        saved.values["WINMAC_HOST_PADS"] = "0"
+        precondition(saved.environment[wired.id] == "0")
+        saved.migratePad()
+        precondition(saved.extra[wired.id] == nil && saved.environment[wired.id] == "0")
+        precondition(saved.environment["WINMAC_HOST_PADS"] == "0")
+        pad.values["WINMAC_WIRED_GIP"] = nil
         let prefix = PadOptions.prefix
         let prompts = PadOptions.byKey["WINMAC_PROMPTS"]!
         precondition(pad.padDefault(prompts, parent: [:]) == "Default · Keyboard")

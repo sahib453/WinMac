@@ -1,6 +1,6 @@
-//! One native DualSense takes over all host slots while present. Wine's SDL
+//! One native controller takes over all host slots while present. Wine's SDL
 //! pad can occupy any slot, so merging XInput here can count the pad twice.
-use super::PadState;
+use super::{NativePad, PadState};
 use winmac_gpu::dualsense::Sample;
 
 #[cfg(windows)]
@@ -36,11 +36,6 @@ fn stick(value: f64) -> f32 {
     }
 }
 
-#[derive(Default)]
-pub(super) struct NativePad {
-    pub(super) connection: u64,
-}
-
 pub(super) enum Route {
     Wine,
     Empty,
@@ -49,14 +44,31 @@ pub(super) enum Route {
 
 impl NativePad {
     // Hub::poll visits all slots in order. Sample exactly once for the whole poll.
-    pub(super) fn pad(&mut self, slot: usize, read: impl FnOnce() -> Option<Sample>) -> Route {
+    #[cfg(test)]
+    fn pad(&mut self, slot: usize, read: impl FnOnce() -> Option<Sample>) -> Route {
+        self.route(slot, read, || None)
+    }
+
+    pub(super) fn route(
+        &mut self,
+        slot: usize,
+        sony: impl FnOnce() -> Option<Sample>,
+        wired: impl FnOnce() -> Option<Sample>,
+    ) -> Route {
         if slot == 0 {
-            let Some(s) = read().filter(|s| s.connection != 0) else {
+            let sample = sony().filter(|s| s.connection != 0);
+            self.wired = sample.is_none();
+            let Some(s) = sample.or_else(wired).filter(|s| s.connection != 0) else {
                 *self = Self::default();
                 return Route::Wine;
             };
             let [left_x, left_y, right_x, right_y] = s.sticks.map(stick);
-            let [left_trigger, right_trigger] = s.triggers.map(trigger);
+            // Only DualSense needs the last five percent of travel rounded up.
+            let [left_trigger, right_trigger] = if self.wired {
+                s.triggers.map(|v| stick(v).max(0.0))
+            } else {
+                s.triggers.map(trigger)
+            };
             let state = PadState {
                 buttons: s.buttons as u32 & 0x3fff,
                 left_trigger,
@@ -80,6 +92,28 @@ impl NativePad {
 mod tests {
     use super::*;
     use crate::modules::gameinput::{A, MENU, RIGHT_STICK, VIEW};
+
+    #[test]
+    fn wired_input_keeps_analog_travel_and_yields_to_dualsense() {
+        let mut pad = NativePad::default();
+        let s = Sample::default();
+        let mut usb = s;
+        usb.connection = 1;
+        usb.buttons = u64::from(A);
+        usb.triggers = [0.97, 1.0];
+        let Route::Native(state, _) = pad.route(0, || None, || Some(usb)) else { panic!() };
+        assert!(pad.wired);
+        assert_eq!(pad.sony_connection(), 0);
+        assert_eq!(state.buttons, A);
+        assert_eq!(state.left_trigger, 0.97);
+        assert!(matches!(pad.route(1, || panic!(), || panic!()), Route::Empty));
+        assert!(matches!(pad.route(0, || Some(usb), || panic!()), Route::Native(..)));
+        assert!(!pad.wired);
+        assert_eq!(pad.sony_connection(), 1);
+        assert!(matches!(pad.route(0, || None, || Some(s)), Route::Wine));
+        assert_eq!(pad.connection, 0);
+        assert!(!pad.wired);
+    }
 
     #[test]
     fn one_native_sample_owns_the_poll_until_disconnect() {

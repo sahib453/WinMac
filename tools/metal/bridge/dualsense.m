@@ -7,6 +7,9 @@
 #include <os/lock.h>
 #include <time.h>
 #include "dualsense.h"
+#ifdef WM_WIRED_GIP
+#include "wired-gip.h"
+#endif
 #include "dualsense-usb.h"
 
 typedef struct wm_dualsense Sample;
@@ -1012,6 +1015,12 @@ static void shutdown_pad(void)
 uint32_t wm_dualsense_call(void *args)
 {
     Sample *a = args;
+#ifdef WM_WIRED_GIP
+    if (a->op == 13) {
+        gip_poll(a);
+        return 0;
+    }
+#endif
     // Reject unknown operations before scheduling GameController discovery.
 #ifdef WM_USB_SPEAKER
     if (a->op == 12) {

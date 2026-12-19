@@ -215,6 +215,12 @@ Each entry says which Macs it applies to, by chip and Apple GPU family: M1 is fa
 
 **If an AI agent is setting WinMac up for you:** it must read this section, find your chip, and tell you which entries apply to your Mac before the first start.
 
+### A wired Xbox pad appears on USB but gives no input
+
+**Applies to Apple family 9. Tested on M3 Max only.** With native Metal, select **Controls → Wired Xbox input
+→ Known vendors** and press A after launch. The [USB reader](docs/macos.md#wired-xbox-input) is off by default.
+The HyperX Clutch Gladiate (`03f0:08b6`) is the only model verified in play. Other wired GIP pads may work.
+
 ### The game closes at the start on M1 and M2 (v0.1.10)
 
 **Applies to:** Apple families 7 and 8 (M1 and M2, every variant), on v0.1.10 only. Families 9 and 10 (M3, M4, M5) are not affected.

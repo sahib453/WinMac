@@ -1,4 +1,32 @@
 import SwiftUI
+import IOKit
+
+// Registry presence only. Opening the interface here would block the game.
+private struct WiredPadStatus: View {
+    private static func detected() -> Bool {
+        func present(_ kind: String, _ properties: [String: Int]) -> Bool {
+            let match = ["IOProviderClass": kind, "IOPropertyMatch": properties] as CFDictionary
+            let device = IOServiceGetMatchingService(kIOMainPortDefault, match)
+            guard device != 0 else { return false }
+            IOObjectRelease(device)
+            return true
+        }
+        // A newly connected pad may have no interfaces until the game selects its configuration.
+        return present("IOUSBHostInterface", ["bInterfaceNumber": 0, "bInterfaceClass": 0xff,
+            "bInterfaceSubClass": 0x47, "bInterfaceProtocol": 0xd0, "bNumEndpoints": 2])
+            || present("IOUSBHostDevice", ["bDeviceClass": 0xff, "bDeviceSubClass": 0x47,
+                "bDeviceProtocol": 0xd0, "bNumConfigurations": 1])
+    }
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 2)) { _ in
+            let present = Self.detected()
+            Label(present ? "Xbox GIP device detected" : "No Xbox GIP device detected",
+                  systemImage: present ? "gamecontroller.fill" : "gamecontroller")
+                .font(.callout).foregroundStyle(present ? Color.green : Color.secondary)
+        }
+    }
+}
 
 @main
 struct WinMacApp: App {
@@ -209,6 +237,7 @@ struct Launcher: View {
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(opt.name).fontWeight(.medium)
+                        if opt.id == "WINMAC_WIRED_GIP" { WiredPadStatus() }
                         let hint = opt.id == "RAYS" ? s.settings.lightingHint
                             : opt.id == upscaler.id ? s.settings.upscalerHint(fsrInstalled: s.fsrInstalled)
                             : opt.id == wineRuntime.id ? s.settings.runtimeHint(arm64Installed: s.arm64Installed, crossArch: s.arm64CrossArch)
@@ -226,7 +255,8 @@ struct Launcher: View {
                     )) {
                         let fsr = opt.id != upscaler.id || s.fsrInstalled
                         let grid = opt.id != upscaler.id || s.fsrReducedGrid
-                        let label = opt.id == "WINMAC_PROMPTS" ? s.settings.padDefault(opt) : opt.defaultLabel
+                        let label = ["WINMAC_PROMPTS", "WINMAC_WIRED_GIP"].contains(opt.id)
+                            ? s.settings.padDefault(opt) : opt.defaultLabel
                         Text(opt.id == upscaler.id ? s.settings.upscalerDefault(fsrInstalled: fsr) : label).tag(nil as String?)
                         ForEach(opt.id == upscaler.id ? s.settings.upscalerChoices : opt.choices, id: \.0) { value, label in
                             let itemLabel = opt.id == wineRuntime.id

@@ -89,6 +89,8 @@ let inputOptions = [
     Option("PROMPTS", "Button prompts", "auto:Follow input|keyboard:Keyboard|xbox:Xbox|playstation:PlayStation|nintendo:Nintendo",
            "Native DualSense input follows the last device used by default. Xbox layout keeps Xbox icons. Custom icons require a supported game build."),
     Option("HOST_PADS", "Game controllers", "1:On|0:Off", "Pair a DualSense, Xbox or other SDL-compatible controller with macOS before play."),
+    Option("WIRED_GIP", "Wired Xbox input", "1:Known vendors|experimental:Experimental|0:Off",
+           "For one USB Xbox GIP pad. Press A after launch. Experimental also tries unknown vendors. No vibration."),
     Option("ONE_PAD", "Combine keyboard and controllers", "1:On|0:Off", "On by default. Turn off to expose separate controllers."),
     Option("MOUSE_PAD", "Mouse look"),
     Option("MOUSE_SENS", "Mouse speed", "0.5|0.75|1|1.25|1.5|1.75|2|2.5|3"),
@@ -194,7 +196,8 @@ extension Settings {
     }
 
     mutating func migratePad() {
-        for key in Array(extra.keys) where PadOptions.keys.contains(key) || ["WINMAC_HOST_PADS", "WINMAC_ONE_PAD"].contains(key) {
+        let managed = ["WINMAC_HOST_PADS", "WINMAC_ONE_PAD", "WINMAC_WIRED_GIP"]
+        for key in Array(extra.keys) where PadOptions.keys.contains(key) || managed.contains(key) {
             let old = extra.removeValue(forKey: key)
             if values[key] == nil { values[key] = old }
         }
@@ -527,7 +530,7 @@ struct Settings: Codable {
         if !folder.isEmpty { result["WINMAC_GAME_DIR"] = "Z:" + folder.replacingOccurrences(of: "/", with: "\\") }
         if keepLog { result["WINMAC_METAL_HITCH_MS"] = "100" }
         for (key, value) in extra where key == "WINEMSYNC" || Self.validCustomKey(key) {
-            if !PadOptions.keys.contains(key) { result[key] = value }
+            if !PadOptions.keys.contains(key) && key != "WINMAC_WIRED_GIP" { result[key] = value }
         }
         if let translator = arm64Translator {
             result["WINMAC_WINE_ARM64"] = "1"
