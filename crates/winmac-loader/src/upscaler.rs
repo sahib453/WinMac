@@ -307,6 +307,17 @@ pub fn series_x_ffx_default_scale(mode_spec: Option<&str>, output: Option<(u32, 
     (clamped, dims)
 }
 
+/// `table` for an image the ultrawide and 16:10 patches (`winmac-ultrawide`)
+/// are in. At any output but 1920x1080 they turn the picker's `cmovne eax, ecx`
+/// into `nop`s, so that it always answers type `6`.
+pub fn over_ultrawide(mut table: Table) -> Table {
+    const CMOV: std::ops::Range<usize> = 0x36..0x39;
+    if table.picker.1.get(CMOV).is_some_and(|code| code == [0x0f, 0x45, 0xc1]) {
+        table.picker.1[CMOV].fill(0x90);
+    }
+    table
+}
+
 /// `mov eax, kind ; ret` (6 bytes).
 fn picker_code(kind: u32) -> Vec<u8> {
     let mut c = Vec::with_capacity(6);
@@ -459,6 +470,21 @@ mod tests {
     #[test]
     fn the_built_in_table_fits() {
         assert_eq!(fits(&built_in()), Ok(()));
+    }
+
+    #[test]
+    fn over_ultrawide_expects_the_picker_those_patches_leave() {
+        let (before, after) = (built_in(), over_ultrawide(built_in()));
+        assert_eq!(before.picker.0 + 0x36, 0x007e_9426);
+        assert_eq!(after.picker.1[0x36..0x39], [0x90; 3]);
+        assert_eq!(after.picker.1[..0x36], before.picker.1[..0x36]);
+        assert_eq!(after.picker.1[0x39..], before.picker.1[0x39..]);
+        assert_eq!(after.picker_copy, before.picker_copy);
+        assert_eq!(fits(&after), Ok(()));
+        // A profile's shorter picker has no such place.
+        let mut short = built_in();
+        short.picker.1.truncate(6);
+        assert_eq!(over_ultrawide(short.clone()), short);
     }
 
     #[test]
