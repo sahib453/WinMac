@@ -1005,9 +1005,12 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     M4_PREP_DISPATCH();
                     if (!ok) break;
                     int direct = direct_dispatch(o, direct_ind_c);
+                    u64 ind_addr = 0;
                     if (direct) {
+                        __unsafe_unretained id<MTLBuffer> ind_buf = OBJ(o[1]);
+                        ind_addr = ind_buf ? (ind_buf.gpuAddress + o[2]) : o[1];
                         enum indirect_fence reason = indirect_fence_for(direct_ind_c, ind_c_saw_barrier,
-                            cur_cpipe && cur_cpipe != o[8], previous_indirect_buffer, o[1]);
+                            cur_cpipe && cur_cpipe != o[8], previous_indirect_buffer, ind_addr);
                         if (compute_wrote_since_enc && reason != IND_NONE) {
                             M4_END_CE4();
                             M4_PREP_DISPATCH();
@@ -1146,7 +1149,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     }
                     ce4_stages_dirty |= MTLStageDispatch;
                     compute_dirty = 1;
-                    previous_indirect_buffer = direct ? o[1] : 0;
+                    previous_indirect_buffer = direct ? ind_addr : 0;
                     compute_wrote_since_enc = 1;
                     break;
                 }

@@ -330,7 +330,12 @@ static uint64_t mtl4_tlab_push(
     size_t alloc_len = aligned < 256u ? 256u : aligned;
     id<MTLBuffer> tmp = [device newBufferWithLength:alloc_len
                                             options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
-    if (!tmp) return tlab_gpu;
+    if (!tmp) {
+        static _Atomic int tlab_oom_logged = 0;
+        if (!atomic_exchange(&tlab_oom_logged, 1))
+            fprintf(stderr, "winmac_metal: mtl4_tlab_push fallback allocation failed (%zu bytes)\n", alloc_len);
+        return 0;
+    }
     memcpy(tmp.contents, bytes, len);
     make_resident(tmp);
     if (!*cb_retain) *cb_retain = [NSMutableArray new];
