@@ -48,6 +48,7 @@ struct Launcher: View {
     @ObservedObject var updater: Updater
     @State private var page = Page.play
     @State private var warn = false
+    @State private var offerStart = false
     @State private var reset = false
     @State private var search = ""
     @State private var copied = false
@@ -184,6 +185,14 @@ struct Launcher: View {
             Button("Cancel", role: .cancel) {}
             Button("Start game") { s.start() }
         } message: { Text(shaderAdvice) }
+        .alert("Game files incomplete", isPresented: Binding(get: { s.incomplete != nil }, set: { if !$0 { s.incomplete = nil; offerStart = false } })) {
+            if offerStart {
+                Button("Cancel", role: .cancel) {}
+                Button("Start anyway") { s.start() }
+            } else {
+                Button("OK", role: .cancel) {}
+            }
+        } message: { Text(s.incomplete ?? "") }
         .alert("WinMac", isPresented: Binding(get: { s.error != nil }, set: { if !$0 { s.error = nil } })) {
             Button("View session") { page = .session }
             Button("OK", role: .cancel) {}
@@ -251,6 +260,7 @@ struct Launcher: View {
                         else if s.needsSetup { page = .system }
                         else if s.settings.exe.isEmpty { s.choose("exe") }
                         else if let issue = s.settings.problem(root: root) { s.error = issue }
+                        else if let missing = s.missingFiles() { s.incomplete = missing; offerStart = true }
                         else { warn = true }
                     } label: {
                         Label(s.running ? "View session" : s.needsSetup ? "Set up WinMac" : s.settings.exe.isEmpty ? "Choose .exe" : "Play game",

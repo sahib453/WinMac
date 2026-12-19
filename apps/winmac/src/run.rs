@@ -152,6 +152,7 @@ pub fn run(
         Err(why) => println!("shader names   {why}: the switches that name programs have no default"),
     }
     let title_dir = exe.parent().unwrap_or(Path::new("."));
+    package_layout(title_dir);
     if execute {
         check_startup_archive(&title_dir.join(crate::tables::startup_archive(None).0))?;
     }
@@ -920,6 +921,31 @@ fn check_startup_archive(path: &Path) -> Result<()> {
         path.display()
     );
     Ok(())
+}
+
+/// Checks the game folder against the package's own file list
+/// (`winmac_core::layout`) and says what came of it. Missing files never stop
+/// the run: the title starts with stand-in data in their place, which is why
+/// they are named here. `WINMAC_LAYOUT_CHECK=0` skips the check.
+#[cfg(windows)]
+fn package_layout(title_dir: &Path) {
+    use winmac_core::layout;
+    if !layout::enabled(std::env::var(layout::SWITCH).ok().as_deref()) {
+        println!("package layout not checked ({}=0)", layout::SWITCH);
+        return;
+    }
+    match layout::check(title_dir) {
+        Ok(Some(report)) if report.missing.is_empty() => {
+            println!("package layout {}", report.summary(0));
+        }
+        Ok(Some(report)) => {
+            let summary = report.summary(8);
+            println!("package layout {summary}");
+            tracing::warn!("package layout: {summary}");
+        }
+        Ok(None) => println!("package layout none in the game folder: its files are not checked"),
+        Err(why) => println!("package layout not checked: {why}"),
+    }
 }
 
 /// Finds the user's title profile for this executable, checks it, keeps it

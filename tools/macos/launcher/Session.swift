@@ -24,6 +24,8 @@ final class Session: ObservableObject {
     @Published var output = ""
     @Published var error: String?
     @Published var log: URL?
+    /// Files the game's package layout lists that the game folder lacks, as alert text (`PackageLayout`).
+    @Published var incomplete: String?
     private var task: Process?
     private var temporary = false
     private var timer: Timer?
@@ -65,7 +67,15 @@ final class Session: ObservableObject {
         default:
             settings.exe = url.path
             settings.folder = url.deletingLastPathComponent().path
+            incomplete = missingFiles()
         }
+    }
+
+    /// The alert text when the game folder lacks files its package layout lists; nil when it has them all,
+    /// has no layout, or `WINMAC_LAYOUT_CHECK=0`.
+    func missingFiles() -> String? {
+        guard settings.environment["WINMAC_LAYOUT_CHECK"] != "0", !settings.folder.isEmpty else { return nil }
+        return PackageLayout.check(folder: settings.folder)?.message
     }
 
     func refresh() {

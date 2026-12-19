@@ -48,6 +48,19 @@ Every launcher ends in `tools/macos/winmac.sh`, which takes `winmac.exe`'s argum
 
 [tuning.md](tuning.md) says which launcher to pick and what each setting trades.
 
+### The game folder is checked against the package's file list
+
+An Xbox package keeps the layout it was built from, `layout_*.xml` next to the executable: every file of the package, by installation chunk. A dump that misses some of them still starts, and the title quietly uses stand-in data where they are used, such as a checkered black and white fallback texture on the surfaces whose textures are in a missing file. Nothing in the log points at the files.
+
+So the game folder is checked against the layout (`crates/winmac-core/src/layout.rs`): WinMac.app after you choose the `.exe` and again on **Play game**, with **Start anyway** to go on, and every start prints a `package layout` line that names the missing files and their chunks. The check only warns. It takes about 0.1 s for a folder of about 100 files on an external SSD, and nothing is read but the layout and the folder listings.
+
+- Names are compared without case: a layout and the folder it describes often differ in case.
+- The layout lists names only, no sizes or hashes, so a file that is present but damaged or cut short is not found.
+- After an update to the game, dump it again whole. The console replaces the package and its layout together, so a new dump has the layout of the new version. Update files copied over an older dump leave its old layout; when several layouts are in the folder, a file counts only when every layout lists it, so an older one cannot report a file an update removed.
+- A folder with no layout is not checked.
+
+`WINMAC_LAYOUT_CHECK=0` turns the check off, in WinMac.app too (Advanced).
+
 ### D3DMetal 4.0 beta 3 or newer
 
 Use the D3DMetal of Game Porting Toolkit 4.0 beta 3 or newer, not the D3DMetal 3.0 bundled with CrossOver 26.2 and 26.3:
@@ -985,6 +998,7 @@ Each switch is read from the environment when the title starts. "Default" is the
 | `WINMAC_RANGE_FIX=0` | Leaves out the range allocator fix (on by default, the build it was written for only, where the original bytes match). The title's slot ensure reads a slot's sizes outside the allocator's lock, so two workers can both overwrite a live node: the free lists take a cycle (a hang) or a link becomes -1 (a crash far outside the array). The fix runs the slot ensure under the allocator's own recursive lock and never takes -1 for a free node. Ported from earlier GPL-3.0-or-later projects (see [NOTICE](../NOTICE)). |
 | `WINMAC_HANDLE_FIX=1` | Opt-in fix (off by default, the supported build only, where the original bytes match) for the instance handle-table freeze. Replaces the title emptier's non-atomic guard-word read and store-zero with atomic claim/release + reader exclusion, and skips missing handles after a brief retry instead of probing forever. Adapted from earlier GPL-3.0-or-later projects (see [NOTICE](../NOTICE)). |
 | `WINMAC_RAIN_RANGE_FIX=0` | Leaves out the rain height range fix (on by default, same conditions). In rain the height-map build read the rain volume's top and bottom after the next tick may have written the next frame's, so ground fog jumped for a frame whenever the range changed; the pair is now copied when the rain phase prepares and the build reads the copy. Ported from earlier GPL-3.0-or-later projects (see [NOTICE](../NOTICE)). |
+| `WINMAC_LAYOUT_CHECK=0` | Skips the check of the game folder against the package's file list (see "The game folder is checked against the package's file list"). On by default; it only warns. |
 | `WINMAC_DSTORAGE_WORKERS=<n>` | Reads with `n` workers (1 to 256) instead of one per core, for storage with a long wait per read such as a network share. |
 | `WINMAC_READ_STATS=1` | Logs the requests and bytes read from each file, every 30 seconds, for the 30 most read. It shows which files a slow share serves most, so you can copy those to fast local storage. |
 | `WINMAC_EVICT_HEAP_UAV=1` | D3DMetal host only (nothing reads it with `WINMAC_GPU=metal`). Lets textures viewed for unordered access in shader-visible heaps be given up until a shader writes through a heap, then made again. About 1.5 GB on an 8 GB Mac. |

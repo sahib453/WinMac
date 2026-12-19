@@ -9,7 +9,7 @@ bundle=WinMac.app/Contents
 work=target/launcher
 mkdir -p "$bundle/MacOS" "$bundle/Resources" "$work/WinMac.iconset"
 export CLANG_MODULE_CACHE_PATH="$PWD/target/launcher-cache"
-swiftc -target arm64-apple-macosx15.0 -O "$src"/{Launch,Bindings,Controls,Update,Session,Style,SetupGuide,DualSense,App}.swift -o "$work/WinMac"
+swiftc -target arm64-apple-macosx15.0 -O "$src"/{Launch,Bindings,Controls,Update,Session,Style,SetupGuide,DualSense,Layout,App}.swift -o "$work/WinMac"
 swift "$src/Icon.swift" "$work/WinMac.iconset"
 iconutil -c icns "$work/WinMac.iconset" -o "$bundle/Resources/WinMac.icns"
 # Reflect changes to documented switches and script defaults on each build.
