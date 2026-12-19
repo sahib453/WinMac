@@ -7,7 +7,7 @@
 //! cases, saying exactly where they differ (`lower::host16`'s notes); and
 //! what the switch changes in a translation. What D3DMetal's conversion
 //! does is the GPU test at the end (Windows, under Wine on the Mac: run by
-//! `tools/macos/f16-host-probe.sh`, which holds the game lock).
+//! `tools/macos/probes/f16-host-probe.sh`, which holds the game lock).
 //!
 //! The host form's defined behaviour is D3D's: `f32tof16`
 //! (`dx.op.legacyF32ToF16`) rounds to nearest even or toward zero, the
@@ -793,7 +793,7 @@ fn the_switch_leaves_other_programs_alone() {
 }
 
 /// The GPU test of the host form (Windows; under Wine on the Mac by
-/// `tools/macos/f16-host-probe.sh`, holding `shared/game.lock`): what the
+/// `tools/macos/probes/f16-host-probe.sh`, holding `shared/game.lock`): what the
 /// GPU's `legacyF32ToF16` gives for every input of [`conversion_inputs`],
 /// and whether the switch's forms then match the exact ones. Ignored: it is
 /// a measurement, run on purpose.

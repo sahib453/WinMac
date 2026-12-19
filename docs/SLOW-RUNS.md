@@ -2,7 +2,7 @@
 
 Some runs fall into a slow state partway through and stay slow. Two causes are known, and one macOS setting for each removed it in testing on a MacBook Pro M4 Pro (48 GB): raising `vm.global_user_wire_limit` (0 of 7 runs of a water scene slow, against about 40% before) and turning App Nap off. Neither setting is tested on other Macs, which is why the launcher changes neither system-wide. The measuring rules are in [DEVELOPING.md](../DEVELOPING.md).
 
-**Native Metal backend:** `tools/macos/play-main-mac.sh` sets `WINMAC_METAL_NO_APP_NAP=1`, which turns App Nap off for the title's process alone through a process activity in the Metal bridge, so the system-wide `defaults write -g NSAppSleepDisabled` below is not needed with it. Measured on a Mac mini M5 Pro, 24 GB, in the slow state: 2 of 2 runs with it stayed at 25.7 fps and had no App Nap event; 2 of 2 without it were slow (23.5 and 18.2 fps) with one event each. The wire-limit setting is untested there.
+**Native Metal backend:** `tools/macos/play/play-main-mac.sh` sets `WINMAC_METAL_NO_APP_NAP=1`, which turns App Nap off for the title's process alone through a process activity in the Metal bridge, so the system-wide `defaults write -g NSAppSleepDisabled` below is not needed with it. Measured on a Mac mini M5 Pro, 24 GB, in the slow state: 2 of 2 runs with it stayed at 25.7 fps and had no App Nap event; 2 of 2 without it were slow (23.5 and 18.2 fps) with one event each. The wire-limit setting is untested there.
 
 ## Optional: the wire limit
 

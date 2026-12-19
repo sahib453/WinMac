@@ -13,7 +13,7 @@ explicitly opened on a non-default render endpoint stay pinned to their
 requested HALOutput device.
 
 Like Wine, this patch is under the LGPL 2.1 or later.
-Applied by tools/macos/build-crossover-wine.sh.
+Applied by tools/macos/build/build-crossover-wine.sh.
 
 diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaudio.c
 --- a/dlls/winecoreaudio.drv/coreaudio.c

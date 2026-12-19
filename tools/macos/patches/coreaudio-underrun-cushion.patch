@@ -17,7 +17,7 @@ longer than the size the client is told, so a full period still fits. It adds
 that much latency. Unset or 0 leaves playback exactly as Wine has it.
 
 Like Wine, this patch is under the LGPL 2.1 or later.
-Applied by tools/macos/build-crossover-wine.sh, after
+Applied by tools/macos/build/build-crossover-wine.sh, after
 coreaudio-follow-default-output.patch.
 
 diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaudio.c

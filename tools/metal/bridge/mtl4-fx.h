@@ -1,7 +1,7 @@
 // Inline Metal 4 FX (`MTL4FXTemporalScaler`, `MTL4FXSpatialScaler`,
 // `MTL4FXFrameInterpolator`) and native Metal 4 presentation (`present_mtl4_body`).
 //
-// Included by tools/macos/metal-bridge.sh between mtl4-cmd-state.h and
+// Included by tools/macos/metal-bridge/bridge.m between mtl4-cmd-state.h and
 // mtl4-cmd-submit.h. All macOS 26+ APIs are guarded by WINMAC_HAVE_MTL4FX and
 // @available(macOS 26.0, *) so both x86_64 and arm64 compile cleanly at 15.0.
 

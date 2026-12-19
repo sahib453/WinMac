@@ -5,7 +5,7 @@ WinMac ships no shaders of the title. With `RAYS=1` the title's own ray programs
 This page is the format of replacement shaders of your own. Keep them in a folder of yours, outside the repository, and give it with `WINMAC_SHADERS_DIR=<folder>`:
 
 - `<hash>.<stage>.hlsl` in the folder, or in an `rt/` folder inside it; a tracing replacement has `<hash>.compute.views` beside it, and a program that does not translate `<hash>.<stage>.interface`.
-- Build with the switch set (`tools/macos/winmac.sh --version`); the build compiles the folder into `target/shader-replace/`. Build again after changing it.
+- Build with the switch set (`tools/macos/build/winmac.sh --version`); the build compiles the folder into `target/shader-replace/`. Build again after changing it.
 - Run with the same switch. `RAYS=1` takes every tracing replacement in the folder (each with a `.views` file); `RAYS_PLUS=1` takes every replacement in it; `RAYS=hybrid` needs the folder. A program with a replacement taken runs it in place of its translation.
 - Check a logged launch for `shader replaced hash=` to confirm which programs ran through the replacement path.
 

@@ -6,11 +6,11 @@ For general settings, the higher source wins. [DualSense launch defaults](#duals
 
 1. **Environment variables** you put in front of a launcher (`WINMAC_*`, `RAYS`). They win over everything.
 2. **The F10 menu** and its file, **`settings.ini`**, beside your saves.
-3. **The launcher's defaults** (`tools/macos/play-main-mac.sh`, `tools/macos/rays.sh`, `tools/macos/repro-native.sh`).
+3. **The launcher's defaults** (`tools/macos/play/play-main-mac.sh`, `tools/macos/play/rays.sh`, `tools/macos/play/repro-native.sh`).
 
 ```bash
 # A variable before the launcher applies to that run only:
-WINMAC_METAL_PRESENT_FILTER=linear tools/macos/repro-native.sh "/path/to/<title executable>.exe"
+WINMAC_METAL_PRESENT_FILTER=linear tools/macos/play/repro-native.sh "/path/to/<title executable>.exe"
 ```
 
 ---
@@ -19,9 +19,9 @@ WINMAC_METAL_PRESENT_FILTER=linear tools/macos/repro-native.sh "/path/to/<title 
 
 | Launcher | Use it for |
 |---|---|
-| `tools/macos/repro-native.sh <exe>` | **Recommended.** Native Metal backend, Series S profile, the title's own output size (the stand-in lighting unless `RAYS` says otherwise, see section 3) |
-| `WINMAC_GAME_EXE=<exe> tools/macos/play-logged.sh <name>` | The same, with the session's log kept in `bench-logs/<name>.log` (frames over 100 ms are noted) |
-| `tools/macos/play-main-mac.sh <exe>` | Apple's D3DMetal path. No Metal ray tracing |
+| `tools/macos/play/repro-native.sh <exe>` | **Recommended.** Native Metal backend, Series S profile, the title's own output size (the stand-in lighting unless `RAYS` says otherwise, see section 3) |
+| `WINMAC_GAME_EXE=<exe> tools/macos/play/play-logged.sh <name>` | The same, with the session's log kept in `bench-logs/<name>.log` (frames over 100 ms are noted) |
+| `tools/macos/play/play-main-mac.sh <exe>` | Apple's D3DMetal path. No Metal ray tracing |
 
 `WINMAC_CONSOLE=series-x` plays the Series X profile (more memory and GPU load; Series S is the measured one).
 In the launcher’s **Advanced** tab, search for `WINMAC_SKIP_CPU_CHECK`, enable it and enter `1` only if your environment can execute AVX2 instructions despite failing the startup check. This skips the check alone. Without AVX2 support or emulation, the game can still crash with an illegal instruction. Leave it disabled by default.
@@ -122,23 +122,23 @@ On the native Metal backend the title's own lighting can be ray traced: lamps li
 | Setting | Lighting | Needs |
 |---|---|---|
 | nothing | The stand-ins: the translated shaders with an even fill light in place of the rays, flatter at night | nothing |
-| **`RAYS=compute`** | The title's own ray programs, unchanged: its structure builder runs on the Mac and its ray passes walk the structures as translated compute (`tools/macos/rays-compute.sh`). No Metal ray queries | Takes the eight compute helpers of a folder given with `WINMAC_SHADERS_DIR`, where it has them. Set `WINMAC_COMPUTE_PACK=0` to leave them out |
+| **`RAYS=compute`** | The title's own ray programs, unchanged: its structure builder runs on the Mac and its ray passes walk the structures as translated compute (`tools/macos/play/rays-compute.sh`). No Metal ray queries | Takes the eight compute helpers of a folder given with `WINMAC_SHADERS_DIR`, where it has them. Set `WINMAC_COMPUTE_PACK=0` to leave them out |
 | **`RAYS=1`** | Metal hardware ray tracing: the title's own ray programs, translated as Metal ray queries (`WINMAC_RAY_QUERIES=1`). No shader files are needed | Native Metal backend. Also selected automatically with `WINMAC_SHADERS_DIR` or `WINMAC_SHADER_REPLACE_DIR` |
-| **`WINMAC_SHADERS_DIR=<folder>`** | A folder of [replacement shaders](../shaders/replace/README.md) of your own (`<hash>.<stage>.hlsl`, with `.views` beside a tracing one; an `rt/` folder inside is read too). The build compiles it and `RAYS=1` takes every tracing replacement in it; a program with one runs it in place of its translation | Build again after changing it (`tools/macos/winmac.sh --version`). `RAYS=hybrid` needs one. `RAYS_PLUS=1` takes every replacement in it |
+| **`WINMAC_SHADERS_DIR=<folder>`** | A folder of [replacement shaders](../shaders/replace/README.md) of your own (`<hash>.<stage>.hlsl`, with `.views` beside a tracing one; an `rt/` folder inside is read too). The build compiles it and `RAYS=1` takes every tracing replacement in it; a program with one runs it in place of its translation | Build again after changing it (`tools/macos/build/winmac.sh --version`). `RAYS=hybrid` needs one. `RAYS_PLUS=1` takes every replacement in it |
 | **`WINMAC_RAY_QUERIES`** | `1` (set by `RAYS=1`): a ray program whose every walk of a ray-tracing structure the translator explains is a Metal ray query. A list of 16-digit program hashes: those programs only. `0`: off, tracing is left to replacements | A program `WINMAC_SHADER_REPLACE` names keeps its replacement. The log says `ray queries:` once per program, with the reason where one is not translated |
 | **`RAYS=0`** | The stand-ins even with local tracing replacements installed | |
 | `RAYS_PLUS=1` | With hardware ray tracing: takes all replacements in the folder `WINMAC_SHADERS_DIR` names and its `rt/` | as above |
 
 ```bash
-RAYS=compute tools/macos/repro-native.sh "/path/to/<title executable>.exe"
-RAYS=compute WINMAC_GAME_EXE="/path/to/<title executable>.exe" tools/macos/play-logged.sh compute1
+RAYS=compute tools/macos/play/repro-native.sh "/path/to/<title executable>.exe"
+RAYS=compute WINMAC_GAME_EXE="/path/to/<title executable>.exe" tools/macos/play/play-logged.sh compute1
 ```
 
 **`RAYS=compute`** sets `WINMAC_BVH_BUILDER=1` (the builder's own programs run), `WINMAC_STRUCTURE_VIEWS=1` (a structure's view gives the ray programs its address; without it every ray misses), `WINMAC_BVH_BRANCH=3` (branch by node kind and box layout with compact parallel ray tests), `WINMAC_RAY_SKIP=0`, and `WINMAC_AMBIENT` and `WINMAC_ALPHA_LIGHT` empty (the stand-ins off). The launcher warns if `WINMAC_METAL_RT` is also set. The title keeps its own quality settings and output size, and the F10 menu is there as in the other modes. The first starts translate every shader again (its switches are part of the translation): about 4,900 programs over two starts of 2.5 minutes here. Measured on a 24 GB M5 Pro (night, standing, 1280x720 rendered for 1920x1080, frame generation off, three runs each): 18.5 fps (lowest 5 s window 16.2) with the GPU at 53 ms a frame, where the stand-ins give 22.7 fps (lowest 21.0) at 42 ms. The README's "Which to choose" says which mode suits what.
 
 Mode 3 reuses direction signs across four child boxes and simplifies parallel ray tests. Use `WINMAC_BVH_BRANCH=2` for the previous implementation. Experimental `WINMAC_BVH_BRANCH=4` builds on mode 3. When a 32-bit box node straddles two 64 KiB pages, it fetches the remaining 48 bytes only through the second page's view. Each mode warms a separate shader cache.
 
-To compare the compute pack, build with `tools/macos/winmac.sh --version` and run the same save with `RAYS=compute` and `WINMAC_COMPUTE_PACK=0` or `1`. Keep the BVH mode fixed. The pack changes auxiliary passes, leaving ray traversal in compute. The log reports `shader replaced hash=` for each active replacement. A custom `WINMAC_SHADER_REPLACE` list overrides the pack.
+To compare the compute pack, build with `tools/macos/build/winmac.sh --version` and run the same save with `RAYS=compute` and `WINMAC_COMPUTE_PACK=0` or `1`. Keep the BVH mode fixed. The pack changes auxiliary passes, leaving ray traversal in compute. The log reports `shader replaced hash=` for each active replacement. A custom `WINMAC_SHADER_REPLACE` list overrides the pack.
 
 On native Metal, `WINMAC_METAL_F16_RNE=1` opts into [native half conversion](metal/FP16.md) when the shader requests nearest-even rounding. The switch defaults off. It uses a separate shader cache, so let translation finish before comparing frame rates.
 
@@ -150,10 +150,10 @@ On native Metal, a pipeline the title made for one colour format that draws into
 
 Hardware rays use `WINMAC_METAL_RT_OVERLAP=1` by default. Metal can run consecutive geometry preparation jobs together when they use the same pipeline and write disjoint ranges in the same private buffer. Set `WINMAC_METAL_RT_OVERLAP=0` to restore a barrier between jobs when comparing performance or troubleshooting rendering issues.
 
-To profile the ray passes, set `WINMAC_METAL_GPU_TIMES=2 WINMAC_METAL_GPU_TIMES_ROWS=600 WINMAC_PROGRAM_NAMES=1` for both logged launches. Use a warm cache and the same view. Pick a program that runs once per rendered frame from the output of `tools/macos/score-compute.py --details` and pass its exact name as the marker.
+To profile the ray passes, set `WINMAC_METAL_GPU_TIMES=2 WINMAC_METAL_GPU_TIMES_ROWS=600 WINMAC_PROGRAM_NAMES=1` for both logged launches. Use a warm cache and the same view. Pick a program that runs once per rendered frame from the output of `tools/macos/analysis/score-compute.py --details` and pass its exact name as the marker.
 
 ```bash
-tools/macos/score-compute.py --details --frame-marker "<program name>" bench-logs/branch2.log bench-logs/branch3.log
+tools/macos/analysis/score-compute.py --details --frame-marker "<program name>" bench-logs/branch2.log bench-logs/branch3.log
 ```
 
 The first column estimates GPU milliseconds per rendered frame, counting all dispatches of each program. The marker must appear in every report in a single row with no mixed encoders. Check the dispatch counts against the frame summaries. A report boundary can fall partway through a frame.
@@ -162,7 +162,7 @@ The first column estimates GPU milliseconds per rendered frame, counting all dis
 
 ### Compute ray measurements on the M5 Pro
 
-The following runs used a 24 GB M5 Pro, the same nighttime save, 1280×720 rendering, 1920×1080 output and frame generation off. Eight compute helper replacements, since removed from the repository, were active throughout. `tools/macos/score-window.py 76 105` selected about 25 seconds of gameplay per log. The camera angle matched, traffic varied and all four runs reported zero GPU errors.
+The following runs used a 24 GB M5 Pro, the same nighttime save, 1280×720 rendering, 1920×1080 output and frame generation off. Eight compute helper replacements, since removed from the repository, were active throughout. `tools/macos/analysis/score-window.py 76 105` selected about 25 seconds of gameplay per log. The camera angle matched, traffic varied and all four runs reported zero GPU errors.
 
 | Run | Rendered FPS | GPU ms/frame |
 |---|---:|---:|
@@ -176,7 +176,7 @@ Mode 4 fell within the observed range for mode 3. The default stays at 3. The la
 ### Balanced rendering
 
 ```bash
-RAYS=1 WINMAC_UPSCALER_MODE=balanced tools/macos/repro-native.sh "/path/to/<title executable>.exe"
+RAYS=1 WINMAC_UPSCALER_MODE=balanced tools/macos/play/repro-native.sh "/path/to/<title executable>.exe"
 ```
 
 At 1920×1080 output this asks the game for 1120×624 internal rendering instead of 1280×720, about 24% fewer pixels. The window, UI output resolution and lighting selection stay the same. Fine details may look softer. Balanced (58%) is the default for all lighting modes. Choose **Graphics → Render quality → Quality** or set `WINMAC_UPSCALER_MODE=quality` for the game’s original render dimensions.
@@ -199,7 +199,7 @@ ray directions` in the log. Omit the switch for a control run.
 Rebuild the Metal bridge, then start with
 
 ```sh
-WINMAC_APPLE78=1 tools/macos/repro-native.sh "/path/to/<title executable>.exe"
+WINMAC_APPLE78=1 tools/macos/play/repro-native.sh "/path/to/<title executable>.exe"
 ```
 
 On Apple GPU families 7 and 8 this sets 1280×720 output and disables Retina
@@ -248,7 +248,7 @@ earlier menu frames with `WINMAC_METAL_HITCH_MS=1` on repeated warm-cache starts
 `WINMAC_OUTPUT=<width>x<height>` makes the title's output that size, one of its display modes; on the Series S profile at most 1920x1080 (its back buffers hold no more). At 1280×720 output, Balanced renders at 736×416 on the supported build. It is the way to run `RAYS=compute` faster:
 
 ```bash
-RAYS=compute WINMAC_OUTPUT=1280x720 tools/macos/repro-native.sh "/path/to/<title executable>.exe"
+RAYS=compute WINMAC_OUTPUT=1280x720 tools/macos/play/repro-native.sh "/path/to/<title executable>.exe"
 ```
 
 | `RAYS=compute WINMAC_UPSCALER_MODE=quality`, 24 GB M5 Pro, night, standing, frame generation off | fps (lowest 5 s window) | GPU ms |
@@ -289,7 +289,7 @@ When `WINMAC_UPSCALER` or a custom render scale is applied without `WINMAC_OUTPU
 
 - **`WINMAC_VIRTUAL_4K_UI=1`** *(default `0`, off)*: When `WINMAC_OUTPUT` sets a non-4K display mode (such as `2560x1440` or `1920x1080`), applies an atomic 14-site in-place x86-64 guest patch (`crates/winmac-loader/src/virtual_ui.rs`) that keeps Scaleform UI layout in virtual 3840×2160, rescales `Movie::SetViewport` into the physical output size (`Viewport::Scale = 3840.0 / width`), and converts pause-map cursor, hit-testing, world-unproject, and GPU picking coordinates between virtual 4K and physical output pixels. Works identically under both Rosetta and native ARM64/ARM64EC Wine. Site offsets can be overridden via an optional `[virtual_ui]` section in a title profile. Not measured on any Apple family yet.
 
-**After adding replacement shaders, build WinMac again.** Shader sources (`<hash>.<stage>.hlsl`) in the folder `WINMAC_SHADERS_DIR` names are compiled only when WinMac is built, into `target/shader-replace`. Run `./setup.sh` again (finished steps are skipped) or `tools/macos/winmac.sh --version`, then start the game. A folder of compiled replacements (`.dxil` with their `.views` files) named by `WINMAC_SHADER_REPLACE_DIR` needs no build; give it as a `Z:\...` path, and name the programs to replace with `WINMAC_SHADER_REPLACE=<hash>,<hash>,...` (the launcher lists them by itself only from `shaders/replace`).
+**After adding replacement shaders, build WinMac again.** Shader sources (`<hash>.<stage>.hlsl`) in the folder `WINMAC_SHADERS_DIR` names are compiled only when WinMac is built, into `target/shader-replace`. Run `./setup.sh` again (finished steps are skipped) or `tools/macos/build/winmac.sh --version`, then start the game. A folder of compiled replacements (`.dxil` with their `.views` files) named by `WINMAC_SHADER_REPLACE_DIR` needs no build; give it as a `Z:\...` path, and name the programs to replace with `WINMAC_SHADER_REPLACE=<hash>,<hash>,...` (the launcher lists them by itself only from `shaders/replace`).
 
 ---
 
@@ -393,7 +393,7 @@ If memory is tight or textures turn to coloured noise:
 | `WINMAC_AUDIO_STEADY` | on for native Metal | Retry a full spatial audio buffer at 1 ms intervals for up to 40 ms. Set `0` to return the error immediately. |
 | `WINMAC_AUDIO_PRIORITY` | on for native Metal | The title's mixer thread on macOS's real-time policy and the audio decoder threads at high priority. With `WINMAC_PROCESS_PRIORITY` it keeps the mixer at its 187.5 blocks a second while other programs load every core. `0` turns it off; `WINMAC_AUDIO_RT=0` keeps the mixer off the real-time policy. |
 | `WINMAC_PROCESS_PRIORITY` | on for native Metal | The process above normal priority and out of the efficiency mode, so other programs' work does not hold its threads back. `0` turns it off. |
-| `WINMAC_AUDIO_DIAG` | off | `1` logs mixer timing, opened spatial streams, full buffers, failures and maximum retry time. `mixer_hz` under 187 in an `audio diag` line means the title's mixer made fewer blocks than play in that time (heard as stutter). With the Wine built by `setup.sh`, a `winmac_coreaudio: stream ... ran dry` line says how often the output buffer had less than CoreAudio asked for. Run `python3 tools/macos/underrun-summary.py < run.log` to count reported underruns. Wine omits quiet intervals, so the report count cannot tell you how long the run lasted. |
+| `WINMAC_AUDIO_DIAG` | off | `1` logs mixer timing, opened spatial streams, full buffers, failures and maximum retry time. `mixer_hz` under 187 in an `audio diag` line means the title's mixer made fewer blocks than play in that time (heard as stutter). With the Wine built by `setup.sh`, a `winmac_coreaudio: stream ... ran dry` line says how often the output buffer had less than CoreAudio asked for. Run `python3 tools/macos/analysis/underrun-summary.py < run.log` to count reported underruns. Wine omits quiet intervals, so the report count cannot tell you how long the run lasted. |
 | `WINMAC_SLEEP_DIRECT` | on for native Metal | For sound that stutters while the CPU is busy. Wine yields before every `Sleep`, and on macOS a yield with every core busy can hold a thread back for a 10 ms scheduler quantum: the title's mixer paces its 5.33 ms blocks with `Sleep(2)`, which then took exactly 10 ms again and again. `1`: a timed `Sleep` of any of the title's threads waits without the yield, and `Sleep(0)` on its audio threads returns at once. `0`: Wine's own `Sleep`. `audio`: its audio threads only (the mixer's pacing thread is not one of them, so this was not enough). With 12 busy processes beside the game on an M5 Pro the mixer made 178 blocks a second on average (101.8 at worst) without it and 187.5 (186.0 at worst) with `1`. `WINMAC_FRAME_WAITS=1` shows the sleeps: `asked` and `latest ... over` |
 | `WINMAC_AUDIO_OUTPUT_RT` | off | `1`: the thread that writes each 10 ms period to the output device goes on macOS's real-time policy, as the mixer is. Not measured to help yet |
 | `WINMAC_AUDIO_CUSHION_MS` | off | `1` to `100`: playback of the title's output stream waits at its start, and after it ran dry, until that many milliseconds are held, and the buffer is that much longer. Adds that much latency. For Macs whose log shows `ran dry` lines again and again; not measured to help yet. Needs the Wine built by `setup.sh`. |
@@ -404,7 +404,7 @@ If memory is tight or textures turn to coloured noise:
 | `WINMAC_METAL_FPS_OVERLAY` | on | `0` hides the counter; `WINMAC_METAL_HUD_SCALE=1..6` sizes it. Row 1 shows CPU %, RAM footprint, and macOS thermal pressure `HEAT 0–4` (`0` nominal, `1` moderate, `2` heavy where GPU clocks may throttle, `3` trapping, `4` sleeping; transitions are logged as `winmac_metal: thermal pressure level N (<name>)`) |
 | `WINMAC_METAL_NO_APP_NAP` | `1` | Keeps macOS App Nap away from the game's process only |
 | `WINMAC_METAL_CPU_TIMES` | unset | Set to `1` for five-second bridge reports. GPU intervals include MetalFX and presentation. “Before commit” is the part of idle time before the CPU submitted the next buffer. Pacing and loading can contribute. Scratch savings count cumulative requests, not resident memory. Unset to disable. |
-| `WINMAC_METAL_STATS` | unset | Set to `1` for five-second Rust-side `metal cpu breakdown` lines alongside `metal frame summary` (leaving `metal frame summary` unchanged): per-frame queue CPU phases (`exec`, `bitmap_ms`, `sync_ms`, `sub_ms`, `shadow_ms`, `up_full_ms`, `up_un_ms`, `resolve_ms`, `comp_ms`, `reap_ms`, `sub_wait_ms`, `present_wait_ms`) and per-window frame-time percentiles (`p50_ms`, `p95_ms`, `p99_ms`, `max_ms`, `over_100ms`), plus write-watch `take_many` and placed-view cache sweep timing. Summarized by `BUCKETS=1 tools/macos/score-bench.sh` (or `--buckets`). Zero overhead when unset. |
+| `WINMAC_METAL_STATS` | unset | Set to `1` for five-second Rust-side `metal cpu breakdown` lines alongside `metal frame summary` (leaving `metal frame summary` unchanged): per-frame queue CPU phases (`exec`, `bitmap_ms`, `sync_ms`, `sub_ms`, `shadow_ms`, `up_full_ms`, `up_un_ms`, `resolve_ms`, `comp_ms`, `reap_ms`, `sub_wait_ms`, `present_wait_ms`) and per-window frame-time percentiles (`p50_ms`, `p95_ms`, `p99_ms`, `max_ms`, `over_100ms`), plus write-watch `take_many` and placed-view cache sweep timing. Summarized by `BUCKETS=1 tools/macos/analysis/score-bench/score-bench.sh` (or `--buckets`). Zero overhead when unset. |
 | `WINMAC_METAL_BUFFER_CACHE` | `1` | Keeps buffer view entries per recording thread while nothing moves; `0` off |
 | `WINMAC_METAL_CANONICAL_SPANS` | off (the launcher turned it on from 16 to 18 Dec 2026) | `1` routes buffer lookups and GPU page-table entries inside owned multi-wrap spans through the canonical owned `MTLBuffer`, meant to fix disappearing and reappearing geometry. With it on and `WINMAC_METAL_LAZY_RESIDENCY` on (whose 32 MiB steps make those spans), the water showed sharp black squares for a frame at a time, 64x64 render pixels each; they went away with this off alone |
 | `WINMAC_HANDLE_FIX` | off | `1` enables the supported build's instance handle-table guard and bounded-lookup fix (adapted from earlier GPL-3.0-or-later projects, see NOTICE) to prevent multi-core frame freezes where the emptier loses finish-job counts or a view lookup probes forever. Not measured on any Apple family yet. |
@@ -460,7 +460,7 @@ On an Apple family 10 GPU with MetalFX frame generation available, the launchers
 Look for `projected interpolation active` in the terminal. The switch leaves the render size, temporal upscaler, lighting and presentation timing alone. To go back to MetalFX interpolation, set `WINMAC_METALFX_FG_PROJECT=0`:
 
 ```bash
-WINMAC_METALFX_FG_PROJECT=0 tools/macos/repro-native.sh "/path/to/<title executable>.exe"
+WINMAC_METALFX_FG_PROJECT=0 tools/macos/play/repro-native.sh "/path/to/<title executable>.exe"
 ```
 
 The motion guard samples the repaired motion vectors on the GPU. During quick turns or fast local movement, MetalFX takes over until six quiet snapshots have completed. The guard reads completed work asynchronously, so the first frame of a sudden movement can still use projection. The log reports the first 24 changes of state. During sustained fast movement expect the usual MetalFX cost.
@@ -473,7 +473,7 @@ Eligible motion grids are 1120×624 and 1280×720 for 1920×1080 output, and 128
 
 The final draw is a heuristic. Earlier UI, transparent details, newly visible surfaces and quick changes of direction can still produce artifacts. The colour guard is skipped on separated pictures because comparing the two scenes can erase the HUD.
 
-Run `tools/macos/tests/fg-projection.sh` to check pass selection. On macOS 26+ with the matching SDK, `tools/metal/fg-projection/run.sh --time` compares the two interpolators using synthetic motion and an independently calculated midpoint. The reported GPU times cover interpolation, including clearing its buffers and updating history. Rendering, frame presentation and CPU preparation are outside the measurement.
+Run `tools/macos/tests/fg-projection/fg-projection.sh` to check pass selection. On macOS 26+ with the matching SDK, `tools/metal/fg-projection/run.sh --time` compares the two interpolators using synthetic motion and an independently calculated midpoint. The reported GPU times cover interpolation, including clearing its buffers and updating history. Rendering, frame presentation and CPU preparation are outside the measurement.
 
 ### Texture data and shader cache
 
@@ -484,7 +484,7 @@ Run `tools/macos/tests/fg-projection.sh` to check pass selection. On macOS 26+ w
 **Recent Metal pipelines.** After playing, you can prepare matching pipelines from your play history and exit. This is useful after a Metal cache reset if the pipeline history is still available. Use the same rendering options and cache folders as during play. For example, with hardware ray tracing run
 
 ```bash
-RAYS=1 WINMAC_PREWARM=recent tools/macos/repro-native.sh "/path/to/game.exe"
+RAYS=1 WINMAC_PREWARM=recent tools/macos/play/repro-native.sh "/path/to/game.exe"
 ```
 
 In WinMac.app, choose **Graphics → Prepare recent pipelines** for the same one-time operation with your current settings. Follow progress in Session. The command reports progress, archive hits and additions. It can take several minutes. It skips the full shader scan and leaves the usual shader preparation setting unchanged. Without matching history it builds nothing. New scenes and pipelines the pack cannot reproduce still need work during play.
@@ -590,7 +590,7 @@ Fixes that depend on the chip are marked by Apple GPU family (M1 is 7, M2 is 8, 
 
 | Symptom | Try |
 |---|---|
-| Input stops right after an update, or the mouse does nothing | Build the Metal bridge again (`sh tools/macos/metal-bridge.sh target/metal <mingw compiler>`). A bridge older than the program reads the wrong fields |
+| Input stops right after an update, or the mouse does nothing | Build the Metal bridge again (`sh tools/macos/metal-bridge/metal-bridge.sh target/metal <mingw compiler>`). A bridge older than the program reads the wrong fields |
 | A crash some seconds into the start after an update | The same: rebuild the bridge |
 | Skin or other surfaces in one flat colour, `BCPack requests fail` in the log | The BCPack tables did not load: unset `WINMAC_BCPACK_TABLES`, or check the file it names (section 6) |
 | Very slow first minutes | The in-game `Pipelines` row shows pending Metal pipelines. This queue can grow as you encounter new scenes, even after the shader pack scan finishes. |
@@ -609,8 +609,8 @@ Unset the variable and restart to disable the extra logging. Per-frame
 logging and callbacks add overhead, so use this mode for diagnosis.
 
 ```sh
-python3 tools/macos/frame-pace.py session.log > report.json
-python3 tools/macos/frame-pace.py session.log --span 100:300 --span 300:500
+python3 tools/macos/analysis/frame-pace.py session.log > report.json
+python3 tools/macos/analysis/frame-pace.py session.log --span 100:300 --span 300:500
 ```
 
 Use actual `metal frame summary` frame numbers as endpoints. The first

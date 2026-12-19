@@ -696,7 +696,7 @@ static SPANS: RwLock<BTreeMap<(usize, usize), Wrap>> = RwLock::new(BTreeMap::new
 /// The longest span made: one starting further below an address cannot hold it.
 static SPAN_MAX: AtomicU64 = AtomicU64::new(0);
 /// Opt-in switch (`WINMAC_METAL_CANONICAL_SPANS=1` enables; off by default in
-/// code, enabled by `tools/macos/play-main-mac.sh`): route lookups and GPU
+/// code, enabled by `tools/macos/play/play-main-mac.sh`): route lookups and GPU
 /// page-table entries inside owned multi-wrap spans through the canonical
 /// owned `MTLBuffer`.
 pub(crate) fn canonical_spans_on() -> bool {

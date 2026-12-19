@@ -5,7 +5,7 @@
 # Aliasing of title buffers is already off and loose windows already small
 # on these Macs, so they are not set here.
 #
-# Use it with WINMAC_SET=16gb tools/macos/winmac.sh run ... A variable
+# Use it with WINMAC_SET=16gb tools/macos/build/winmac.sh run ... A variable
 # already set in the environment wins over its line here. One NAME=value a
 # line; lines starting with # are skipped.
 

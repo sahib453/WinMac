@@ -10,7 +10,7 @@
 set -eu
 ROOT="${0:A:h}"
 cd "$ROOT"
-[[ -f $ROOT/tools/macos/host-banner.sh ]] && sh "$ROOT/tools/macos/host-banner.sh" "$ROOT" >&2 || true
+[[ -f $ROOT/tools/macos/play/host-banner.sh ]] && sh "$ROOT/tools/macos/play/host-banner.sh" "$ROOT" >&2 || true
 say() { print -P "%F{cyan}==>%f $*"; }
 die() { print -P "%F{red}error:%f $*" >&2; exit 1; }
 
@@ -52,7 +52,7 @@ rustup target add x86_64-pc-windows-gnullvm > /dev/null
 # Wine's build breaks on paths with spaces, so the large build folders live
 # under a space-free link in the cache folder. There is one link for every
 # checkout, so it names whichever checkout ran setup last: the build goes
-# through it, and tools/macos/winmac.sh and
+# through it, and tools/macos/build/winmac.sh and
 # test-wine.sh take this checkout's own target/wine-cx first.
 ALIAS="$HOME/Library/Caches/winmac-macos"
 mkdir -p "$ALIAS" "$ROOT/target"
@@ -61,18 +61,18 @@ WINE_DIR="$ALIAS/target/wine-cx"
 
 # 4. x86_64 libraries for Wine.
 say "building the x86_64 libraries Wine needs (about 10 minutes the first time)"
-tools/macos/build-deps.sh "$ALIAS/target/deps-x86"
+tools/macos/build/build-deps.sh "$ALIAS/target/deps-x86"
 
 # 5. CrossOver Wine with the patches in tools/macos/patches and SDL2 for
 # controllers. Older installs get their server, ntdll and HID bus rebuilt.
-if [[ -x $WINE_DIR/bin/wine && "$(cat "$WINE_DIR/.winmac-patches" 2> /dev/null)" == "$(tools/macos/build-crossover-wine.sh --stamp)" ]]; then
+if [[ -x $WINE_DIR/bin/wine && "$(cat "$WINE_DIR/.winmac-patches" 2> /dev/null)" == "$(tools/macos/build/build-crossover-wine.sh --stamp)" ]]; then
   say "Wine already built"
 elif [[ -x $WINE_DIR/bin/wine ]]; then
   say "rebuilding Wine's server, ntdll and HID bus (a few minutes)"
-  DEPS="$ALIAS/target/deps-x86" tools/macos/build-crossover-wine.sh
+  DEPS="$ALIAS/target/deps-x86" tools/macos/build/build-crossover-wine.sh
 else
   say "building CrossOver Wine (about 30 minutes the first time)"
-  DEPS="$ALIAS/target/deps-x86" tools/macos/build-crossover-wine.sh
+  DEPS="$ALIAS/target/deps-x86" tools/macos/build/build-crossover-wine.sh
 fi
 
 # 6. D3DMetal from Apple's Game Porting Toolkit.
@@ -135,9 +135,9 @@ say "building WinMac"
 # winmac.toml, whose example game_dir does not exist yet, so a fresh setup
 # does not fail here. Stderr stays visible, and captured stdout is printed on
 # failure so diagnostics from either Cargo or a custom Wine wrapper are kept.
-version_out=$(tools/macos/winmac.sh --version) || {
+version_out=$(tools/macos/build/winmac.sh --version) || {
   [[ -n "$version_out" ]] && print -r -- "$version_out" >&2
-  die "WinMac failed to build or start under Wine. Run tools/macos/winmac.sh --version to see why"
+  die "WinMac failed to build or start under Wine. Run tools/macos/build/winmac.sh --version to see why"
 }
 # Native ARM64 CLI for zero-Wine offline shader warming and pipeline prebuilding.
 cargo build --quiet --release -p winmac || echo "Native ARM64 prebuilder build failed; offline prebuild will fall back to Wine." >&2
@@ -153,7 +153,7 @@ bridge_needs_build() {
   local input
   [[ -s $dll && -s $so ]] || return 0
   [[ $dir != target/metal || -s $arm64 ]] || return 0
-  for input in tools/macos/metal-bridge.sh tools/metal/bridge/dualsense*.m \
+  for input in tools/macos/metal-bridge/* tools/metal/bridge/dualsense*.m \
                tools/metal/bridge/*.h tools/metal/bridge/msc-worker.c \
                tools/metal/fg-projection/projected.h tools/metal/frame-replay/*capture.h "$@"; do
     [[ $input -nt $so || $input -nt $dll || ( $dir == target/metal && $input -nt $arm64 ) ]] && return 0
@@ -166,8 +166,8 @@ for bridge in target/metal target/metal-speaker-trial; do
   mingw_cc="$BREW/bin/x86_64-w64-mingw32-gcc"
   if [[ $bridge == target/metal ]]; then
     [[ -x $mingw_cc ]] || die "no $mingw_cc: brew install mingw-w64 and run ./setup.sh again"
-    sh tools/macos/metal-bridge.sh "$bridge" "$mingw_cc" || die "$bridge failed to build"
-  elif ! sh tools/macos/metal-bridge.sh "$bridge" "$mingw_cc" --speaker-trial; then
+    sh tools/macos/metal-bridge/metal-bridge.sh "$bridge" "$mingw_cc" || die "$bridge failed to build"
+  elif ! sh tools/macos/metal-bridge/metal-bridge.sh "$bridge" "$mingw_cc" --speaker-trial; then
     # Keep the launcher from picking up a partially rebuilt optional bridge.
     rm -f "$bridge/x86_64-windows/winmac_metal.dll"
     print -u2 "The optional DualSense speaker bridge failed to build. Continuing without controller audio."
@@ -175,7 +175,7 @@ for bridge in target/metal target/metal-speaker-trial; do
 done
 # The optional FSR 4 bridge (tools/macos/fsr4/install.sh), where it is installed: built again with the same rule.
 fsr_bridge=target/metal-fsr4/x86_64-windows/winmac_metal.dll
-if [[ -f $fsr_bridge ]] && bridge_needs_build target/metal-fsr4 tools/macos/fsr4/build.sh; then
+if [[ -f $fsr_bridge ]] && bridge_needs_build target/metal-fsr4 tools/macos/fsr4/build/*; then
   say "building the FSR 4 Metal bridge"
   sh tools/macos/fsr4/install.sh || echo "the FSR 4 bridge failed to build; MetalFX temporal upscales until sh tools/macos/fsr4/install.sh succeeds" >&2
 fi
@@ -195,8 +195,8 @@ print -P "%F{green}Setup finished.%f"
 print "For command-line play:"
 print "Put your own copy of the game in a folder outside this repository, set game_dir in winmac.toml,"
 print "check it with"
-print "  tools/macos/winmac.sh config"
+print "  tools/macos/build/winmac.sh config"
 print "and start it on the native Metal backend with:"
-print "  tools/macos/repro-native.sh \"/path/to/<the game's executable>.exe\""
+print "  tools/macos/play/repro-native.sh \"/path/to/<the game's executable>.exe\""
 print "The first start translates every shader (10 minutes or more, slow, some things missing such as water)."
 print "Quit once the counter's 'Shaders N left' reaches 0 and start again: later starts use the cache."

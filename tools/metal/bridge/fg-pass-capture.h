@@ -3,7 +3,7 @@
 //
 // Enables MetalFX Frame Generation on titles/modes that do not route through
 // FidelityFX `K_TEMPORAL_UPSCALE` (such as Series X `type 6` / `WINMAC_UPSCALER=own`).
-// Shared by both the Metal 3 (`metal-bridge.sh`) and Metal 4 (`mtl4-cmd-submit.h` /
+// Shared by both the Metal 3 (`tools/macos/metal-bridge/bridge.m`) and Metal 4 (`mtl4-cmd-submit.h` /
 // `mtl4-fx.h`) paths. Distinct from `WINMAC_METALFX_FG_FALLBACK`, which controls
 // drawable-shortage fallback in `present()`.
 

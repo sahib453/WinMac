@@ -140,7 +140,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         return look::summary(&r.folder, &names, r.top, &mut |line| println!("{line}"));
     }
     #[cfg(not(windows))]
-    anyhow::bail!("a frame is run again on a Windows host (on a Mac: tools/macos/replay.sh); --listing and --summary work here");
+    anyhow::bail!("a frame is run again on a Windows host (on a Mac: tools/macos/replay/replay.sh); --listing and --summary work here");
     #[cfg(windows)]
     replay(r)
 }

@@ -2,7 +2,7 @@
 //! (`crate::shadow::copy_back_fast`).
 //!
 //! Run the benchmark alone, in release, under Wine + D3DMetal:
-//! `tools/macos/test-wine.sh --release -p winmac-gpu --lib world_marked_and_snapshot_copy_back -- --ignored --nocapture --test-threads=1`
+//! `tools/macos/build/test-wine.sh --release -p winmac-gpu --lib world_marked_and_snapshot_copy_back -- --ignored --nocapture --test-threads=1`
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;

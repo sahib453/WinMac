@@ -18,7 +18,7 @@
 //! per question, and fails only where the host fails outright.
 //!
 //! ```sh
-//! tools/macos/test-wine.sh -p winmac-gpu --lib tile_probe -- --ignored --nocapture --test-threads=1
+//! tools/macos/build/test-wine.sh -p winmac-gpu --lib tile_probe -- --ignored --nocapture --test-threads=1
 //! ```
 
 use std::time::Instant;

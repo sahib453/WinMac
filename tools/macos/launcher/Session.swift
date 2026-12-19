@@ -42,7 +42,7 @@ final class Session: ObservableObject {
     var checks: [(String, Bool)] {
         let list = [
             ("WinMac source folder", "setup.sh"),
-            ("Launch scripts", "tools/macos/repro-native.sh"),
+            ("Launch scripts", "tools/macos/play/repro-native.sh"),
             ("CrossOver Wine", "target/wine-cx/bin/wine"),
             ("Game Porting Toolkit components", "target/wine-cx/lib/external/D3DMetal.framework"),
             ("Native Metal bridge", "target/metal/x86_64-windows/winmac_metal.dll")

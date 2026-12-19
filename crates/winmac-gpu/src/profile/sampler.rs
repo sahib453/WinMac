@@ -2363,7 +2363,7 @@ mod tests {
     }
 
     /// A report of a spinning thread to `PROFILE_REPORT` (`--ignored`, by
-    /// hand), to try `tools/macos/symbolize-profile.sh` on.
+    /// hand), to try `tools/macos/analysis/symbolize-profile/symbolize-profile.sh` on.
     #[test]
     #[ignore = "writes a report for the symbolizer; run by hand"]
     fn a_report_for_the_symbolizer() {

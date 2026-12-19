@@ -368,12 +368,13 @@ struct LauncherTests {
         let temp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let repo = temp.appendingPathComponent("Test repo")
         let scripts = repo.appendingPathComponent("tools/macos")
-        try fm.createDirectory(at: scripts, withIntermediateDirectories: true)
+        try fm.createDirectory(at: scripts.appendingPathComponent("play"), withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: temp) }
         for file in ["repro-native.sh", "play-main-mac.sh", "rays-compute.sh", "rays.sh"] {
-            try fm.copyItem(at: URL(fileURLWithPath: "tools/macos/" + file), to: scripts.appendingPathComponent(file))
+            try fm.copyItem(at: URL(fileURLWithPath: "tools/macos/play/" + file), to: scripts.appendingPathComponent("play/" + file))
         }
-        let stub = scripts.appendingPathComponent("winmac.sh")
+        try fm.createDirectory(at: scripts.appendingPathComponent("build"), withIntermediateDirectories: true)
+        let stub = scripts.appendingPathComponent("build/winmac.sh")
         try """
         #!/bin/bash
         printf '%s\\n' "$@" "$WINMAC_GAME_DIR" "$WINMAC_KEYS" "$WINMAC_BVH_BRANCH" "$WINMAC_METAL_HITCH_MS"
@@ -482,7 +483,7 @@ struct LauncherTests {
         precondition(controls.environment["WINMAC_ONE_PAD"] == "1")
         let setup = repo.appendingPathComponent("setup.sh")
         try """
-        [[ -f ./tools/macos/winmac.sh ]] || exit 1
+        [[ -f ./tools/macos/build/winmac.sh ]] || exit 1
         printf '%s\\n' "$GPTK_DMG" "$WINMAC_SKIP_LAUNCHER_BUILD"
         """.write(to: setup, atomically: true, encoding: .utf8)
         let image = temp.appendingPathComponent("Player's Toolkit.dmg")
@@ -503,7 +504,7 @@ struct LauncherTests {
         legacy["metal"] = false
         legacy["extra"] = ["WINMAC_GPU": "d3dmetal"]
         let restored = try JSONDecoder().decode(Settings.self, from: JSONSerialization.data(withJSONObject: legacy))
-        precondition(restored.arguments == ["tools/macos/repro-native.sh", exe.path])
+        precondition(restored.arguments == ["tools/macos/play/repro-native.sh", exe.path])
         precondition(restored.process(root: repo).environment?["WINMAC_GPU"] == "metal")
         precondition(restored.command.contains("WINMAC_GPU='metal'"))
         precondition(restored.environment["RAYS"] == "compute" && restored.keepLog)
@@ -684,7 +685,8 @@ struct LauncherTests {
         precondition(Settings.fsrReducedGrid(root: repo))
         precondition(settings.upscalerLabel("fsr4-lite-rg", "FSR 4 Lite, reduced grid", fsrInstalled: true) == "FSR 4 Lite, reduced grid")
         // A bridge older than its source does not count.
-        for source in ["macos/metal-bridge.sh", "metal/bridge/dualsense.m", "metal/bridge/dualsense-usb.h",
+        for source in ["macos/metal-bridge/metal-bridge.sh", "macos/metal-bridge/bridge.m", "macos/fsr4/build/build.sh",
+                       "macos/fsr4/build/adapter.mm", "metal/bridge/dualsense.m", "metal/bridge/dualsense-usb.h",
                        "metal/frame-replay/frame-capture.h", "metal/fg-projection/projected.h",
                        "metal/bridge/test-dualsense.m"] {
             let bridgeSource = repo.appendingPathComponent("tools/" + source)

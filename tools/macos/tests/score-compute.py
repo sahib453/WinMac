@@ -3,7 +3,7 @@ from pathlib import Path
 import runpy
 import unittest
 
-measure = runpy.run_path(str(Path(__file__).resolve().parents[1] / "score-compute.py"))["measure"]
+measure = runpy.run_path(str(Path(__file__).resolve().parents[1] / "analysis" / "score-compute.py"))["measure"]
 START = "winmac_metal: gpu times (5 s, 1 submits)"
 
 

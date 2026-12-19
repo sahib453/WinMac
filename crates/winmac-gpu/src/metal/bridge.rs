@@ -1,5 +1,5 @@
 //! mac: the calls into `winmac_metal.so`, the unix side of the Metal
-//! backend (built with the stub DLL by tools/macos/metal-bridge.sh).
+//! backend (built with the stub DLL by tools/macos/metal-bridge/metal-bridge.sh).
 //!
 //! Wine loads the stub `winmac_metal.dll` as a builtin DLL and binds the
 //! library to it, when the library's folder is on `WINEDLLPATH`. The stub
@@ -19,7 +19,7 @@ use std::ffi::c_void;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 
 /// The library's version of the entries, structs and stream commands;
-/// raised with any change (tools/macos/metal-bridge.sh has the same).
+/// raised with any change (tools/macos/metal-bridge/bridge.m has the same).
 pub(crate) const ABI: u64 = 35;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
@@ -127,7 +127,7 @@ pub(crate) struct RtDesc {
 /// `panel`'s: one of the layer's own panels to draw over every picture
 /// presented, or an option changed while the title runs
 /// (`crate::overlay::mac`, `crate::live`; the entry's comment in
-/// tools/macos/metal-bridge.sh says what each `op` reads).
+/// tools/macos/metal-bridge/bridge.m says what each `op` reads).
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
 pub(crate) struct PanelArgs {
@@ -578,7 +578,7 @@ pub(crate) fn promote_current_thread_qos(realtime: bool) -> (bool, i32, i64, i64
         qos_rc: 0,
         rt_kr: 0,
     };
-    // SAFETY: `ThreadQosArgs` matches `struct thread_qos_args` in `metal-bridge.sh`.
+    // SAFETY: `ThreadQosArgs` matches `struct thread_qos_args` in `tools/macos/metal-bridge/bridge.m`.
     let status = unsafe { bridge.call(Call::ThreadQos, &mut args) };
     (status == 0 && args.ok != 0, status, args.qos_rc as i64, args.rt_kr as i64)
 }
@@ -699,7 +699,7 @@ impl Bridge {
             .ok_or_else(|| {
                 let tried: Vec<String> = candidates.iter().map(|p| p.display().to_string()).collect();
                 format!(
-                    "arm64-unix/winmac_metal.dylib not found (tried: {}; set WINMAC_METAL_DYLIB or rebuild tools/macos/metal-bridge.sh)",
+                    "arm64-unix/winmac_metal.dylib not found (tried: {}; set WINMAC_METAL_DYLIB or rebuild tools/macos/metal-bridge/metal-bridge.sh)",
                     tried.join(", ")
                 )
             })?;

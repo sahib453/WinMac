@@ -17,7 +17,7 @@ env:
   CARGO_TERM_COLOR: always
 
 # The checks that need neither Windows nor Wine. The full build and the GPU tests
-# run on a Mac (tools/macos/test-wine.sh); see DEVELOPING.md.
+# run on a Mac (tools/macos/build/test-wine.sh); see DEVELOPING.md.
 jobs:
   check:
     runs-on: ubuntu-latest

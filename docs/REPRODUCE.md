@@ -9,7 +9,7 @@ your own copy of the title. The repository ships no title shaders (see [asset-po
 |---|---|
 | Mac | MacBook Pro, Apple M5 Pro (Mac17,16), 15 CPU threads, 16 GPU cores, **24 GB** |
 | macOS | 27.2.1 (26B131) |
-| Wine | CrossOver Wine built by `tools/macos/build-crossover-wine.sh` (x86-64 through Rosetta 2), with Apple's D3DMetal from the Game Porting Toolkit |
+| Wine | CrossOver Wine built by `tools/macos/build/build-crossover-wine.sh` (x86-64 through Rosetta 2), with Apple's D3DMetal from the Game Porting Toolkit |
 | Rust | 1.98.1 (`rust-toolchain.toml`) |
 | Windows side of the bridge | llvm-mingw 20261117 (`x86_64-w64-mingw32-clang`) |
 | Profile | Series S (`--console series-s`), 1280x720, native Metal (`WINMAC_GPU=metal`) |
@@ -22,7 +22,7 @@ Other memory sizes work but were not measured: results will differ. 16 GB Macs n
    Porting Toolkit `.dmg` left unopened in `~/Downloads`, llvm-mingw) and run `./setup.sh` (about an hour the first time).
 2. Build the native Metal bridge once into `target/metal`:
    ```bash
-   sh tools/macos/metal-bridge.sh target/metal /path/to/llvm-mingw/bin/x86_64-w64-mingw32-clang
+   sh tools/macos/metal-bridge/metal-bridge.sh target/metal /path/to/llvm-mingw/bin/x86_64-w64-mingw32-clang
    ```
 3. Build the executable once, so a run does not spend its time compiling:
    ```bash
@@ -33,15 +33,15 @@ Other memory sizes work but were not measured: results will differ. 16 GB Macs n
    numbers mean nothing. Start it once, wait until the world is up, close it.
 5. Play, with exactly the measured settings:
    ```bash
-   WINMAC_UPSCALER_MODE=quality tools/macos/repro-native.sh "/path/to/<title executable>.exe"
+   WINMAC_UPSCALER_MODE=quality tools/macos/play/repro-native.sh "/path/to/<title executable>.exe"
    ```
    These measurements predate the Balanced (58%) default. Use Quality for the warm-up and timed runs to keep the original render size.
 6. Measure a timed run (5 minutes, passes the first screens by key press, stops only its own processes):
    ```bash
-   WINMAC_UPSCALER_MODE=quality tools/macos/bench-native.sh "/path/to/<title executable>.exe" mytag 300
+   WINMAC_UPSCALER_MODE=quality tools/macos/bench/bench-native.sh "/path/to/<title executable>.exe" mytag 300
    ```
    It prints one line, for example `min=14.6 p5=16.6 p10=22.9 med=27.1 mean=26.3 >=20:95% >=25:78% >=30:9%` (5 s windows). The log
-   is `bench-logs/mytag.log`. `BUCKETS=1 tools/macos/score-bench.sh bench-logs/mytag.log` (or `--buckets`) prints the aggregate ms-bucket summary (including `WINMAC_METAL_STATS=1` Rust phases/percentiles and `WINMAC_METAL_CPU_TIMES=1` bridge timings when present); `DETAIL=1` (or `--detail`) prints the bucket summary and every window.
+   is `bench-logs/mytag.log`. `BUCKETS=1 tools/macos/analysis/score-bench/score-bench.sh bench-logs/mytag.log` (or `--buckets`) prints the aggregate ms-bucket summary (including `WINMAC_METAL_STATS=1` Rust phases/percentiles and `WINMAC_METAL_CPU_TIMES=1` bridge timings when present); `DETAIL=1` (or `--detail`) prints the bucket summary and every window.
 
 ## What you should see on the same Mac
 

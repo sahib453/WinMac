@@ -13,7 +13,7 @@
 //! shader as a mesh program. Quads are drawn as triangle lists, as on the
 //! D3D12 path.
 //!
-//! Input layouts are Metal's vertex fetch (`metal-bridge.sh`): each element
+//! Input layouts are Metal's vertex fetch (`tools/macos/metal-bridge/bridge.m`): each element
 //! by its semantic, the title's slot at buffer 6 + slot, strides with each
 //! draw's buffers. Not yet: input layouts in rectangle lists; such
 //! pipelines are refused and counted ([`refused`]).

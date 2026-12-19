@@ -15,7 +15,7 @@ cargo test --workspace
 ```
 
 ```bash
-WINEDLLOVERRIDES="d3d12,d3d12core,dxgi=b" tools/macos/test-wine.sh --workspace --no-fail-fast
+WINEDLLOVERRIDES="d3d12,d3d12core,dxgi=b" tools/macos/build/test-wine.sh --workspace --no-fail-fast
 ```
 
 Read [docs/macos.md](docs/macos.md) for how the Mac side works and [docs/architecture.md](docs/architecture.md) for the layer itself.

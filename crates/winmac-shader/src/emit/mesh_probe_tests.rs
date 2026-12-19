@@ -15,7 +15,7 @@
 //! in both makes and cancel. A primitive's bytes come the same way from 256
 //! and 128 primitives, padded with vertex rows.
 //!
-//! No game and no game data. Run it with `tools/macos/mesh-probe.sh`.
+//! No game and no game data. Run it with `tools/macos/probes/mesh-probe.sh`.
 //! What it measured, and the rule that gives all of it, are in
 //! `mesh_size`: the sweep is that table, measured again.
 //!
@@ -604,10 +604,10 @@ mod gpu {
     /// (`mesh_size`) or the sweep's own table gives another size; `WINMAC_MESH_PROBE_OUT` names a
     /// file that gets it too. `WINMAC_MESH_PROBE_DRAW=1` also draws each line's
     /// own pipeline, to see that a refused one draws nothing and the others
-    /// draw. Run by `tools/macos/mesh-probe.sh`, which sends the process's
+    /// draw. Run by `tools/macos/probes/mesh-probe.sh`, which sends the process's
     /// output to the file `WINMAC_MESH_PROBE_LOG` names.
     #[test]
-    #[ignore = "a measuring tool for D3DMetal (tools/macos/mesh-probe.sh), not a check"]
+    #[ignore = "a measuring tool for D3DMetal (tools/macos/probes/mesh-probe.sh), not a check"]
     fn mesh_output_sizes_as_d3dmetal_counts_them() {
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_FEATURE_D3D12_OPTIONS7, D3D12_FEATURE_DATA_D3D12_OPTIONS7,

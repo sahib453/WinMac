@@ -516,7 +516,7 @@ fn picture(place: Place, drawn: u64, look_of: impl FnOnce(&Panel) -> Option<Look
 }
 
 /// mac: the drawn panels for the native Metal backend, whose bridge draws
-/// them last over every picture it presents (tools/macos/metal-bridge.sh,
+/// them last over every picture it presents (tools/macos/metal-bridge/bridge.m,
 /// entry 18; `crate::metal` hands them over ahead of a present). A panel
 /// is not copied into a D3D12 back buffer from an upload buffer
 /// (`CopyTextureRegion`): this backend has no back buffer of D3D12's, so the bridge keeps a texture a place. The D3D12 host

@@ -32,7 +32,7 @@ mkdir -p "$backup/target"
 ditto -x -k "$zip" "$work"
 stage="$work/WinMac"
 app="$stage/WinMac.app"
-[[ -f $stage/.winmac-root && -x $stage/setup.sh && -x $stage/tools/macos/repro-native.sh &&
+[[ -f $stage/.winmac-root && -x $stage/setup.sh && -x $stage/tools/macos/play/repro-native.sh &&
    $(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist") == "${tag#v}" &&
    $(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist") == com.sahib453.winmac.launcher ]] ||
     fail "The release is incomplete or has the wrong version."
@@ -87,7 +87,7 @@ if [[ -d target/metal ]]; then
         fi
         flag=""
         if [[ $bridge == target/metal-speaker-trial ]]; then flag=--speaker-trial; fi
-        if (cd "$stage" && sh tools/macos/metal-bridge.sh "$bridge" "$(command -v x86_64-w64-mingw32-gcc)" "$flag"); then
+        if (cd "$stage" && sh tools/macos/metal-bridge/metal-bridge.sh "$bridge" "$(command -v x86_64-w64-mingw32-gcc)" "$flag"); then
             stage_bridge "$bridge"
         elif [[ $bridge == target/metal ]]; then
             fail "The Metal bridge failed to build."
@@ -110,7 +110,7 @@ if [[ ! -L target && ! -L target/metal-fsr4 &&
       ! -L target/metal-fsr4/x86_64-unix && ! -L target/metal-fsr4/x86_64-windows &&
       -s target/metal-fsr4/x86_64-windows/winmac_metal.dll && -d $fsr/src ]]; then
     mkdir -p "$stage/target"
-    if (cd "$stage" && WINMAC_FSR4_ROOT="$fsr" WINMAC_BUILD_FSR4=1 sh tools/macos/metal-bridge.sh target/metal-fsr4 \
+    if (cd "$stage" && WINMAC_FSR4_ROOT="$fsr" WINMAC_BUILD_FSR4=1 sh tools/macos/metal-bridge/metal-bridge.sh target/metal-fsr4 \
             "$(command -v x86_64-w64-mingw32-gcc)") >/dev/null 2>&1; then
         stage_bridge target/metal-fsr4
     else

@@ -4,7 +4,7 @@
 //!
 //! `BCPack.dll` is the user's own copy, from the Microsoft GDK
 //! (`GXDK/bin/Scarlett`); it is only loaded, never copied. Run with
-//! `WINMAC_GDK_BIN=<that folder> tools/macos/test-wine.sh -p winmac-formats
+//! `WINMAC_GDK_BIN=<that folder> tools/macos/build/test-wine.sh -p winmac-formats
 //! --test gdk_bcpack -- --ignored`.
 #![cfg(windows)]
 

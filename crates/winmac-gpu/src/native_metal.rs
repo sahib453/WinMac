@@ -1,6 +1,6 @@
 //! The native Metal backend's bridge (docs/metal/): with `WINMAC_METAL=1`,
 //! a connection to `winmac-metal-host`, the Mac-side dylib that
-//! `tools/macos/winmac.sh` injects into Wine's process, and the title's
+//! `tools/macos/build/winmac.sh` injects into Wine's process, and the title's
 //! physical memory as Metal buffers there.
 //!
 //! Each physical section (`xmem`) gets one canonical buffer, made without a

@@ -6,7 +6,7 @@
 //!
 //! `xg_xs.dll` is the user's own copy, from the Microsoft GDK
 //! (`GXDK/bin/Scarlett`); it is only loaded, never copied. Run with
-//! `WINMAC_GDK_BIN=<that folder> tools/macos/test-wine.sh -p winmac-hle
+//! `WINMAC_GDK_BIN=<that folder> tools/macos/build/test-wine.sh -p winmac-hle
 //! --test gdk_xg -- --ignored --nocapture`. `WINMAC_XG_HARDWARE` picks the
 //! console (5 Series X, the default; 4 Series S); `WINMAC_XG_REPORT=<file>`
 //! writes every difference there, one per line.

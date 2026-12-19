@@ -4250,7 +4250,7 @@ mod tests {
 
     /// Time the page hash as the refresh runs it on dirty pages: an 89 MB
     /// memory in 64 KiB pages (a 4096x4096 RGBA8 texture with its mips).
-    /// `tools/macos/test-wine.sh --release -p winmac-gpu --lib page_hash_throughput -- --ignored --nocapture`
+    /// `tools/macos/build/test-wine.sh --release -p winmac-gpu --lib page_hash_throughput -- --ignored --nocapture`
     #[test]
     #[ignore = "a timing"]
     fn page_hash_throughput() {

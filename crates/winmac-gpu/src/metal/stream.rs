@@ -1,5 +1,5 @@
 //! mac: the plain command stream the Metal library encodes
-//! (tools/macos/metal-bridge.sh, `submit`): 64-bit words, each command a
+//! (tools/macos/metal-bridge/bridge.m, `submit`): 64-bit words, each command a
 //! header word (kind in bits 0-15, its length in words, header included, in
 //! bits 16-31) and its operands. One stream becomes one Metal command
 //! buffer, with one bridge call.
@@ -9,7 +9,7 @@
 //! addresses are written into the commands when the stream is sealed, so
 //! the area may grow while recording.
 
-/// Command kinds; tools/macos/metal-bridge.sh has the same.
+/// Command kinds; tools/macos/metal-bridge/bridge.m has the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u64)]
 pub(crate) enum Kind {

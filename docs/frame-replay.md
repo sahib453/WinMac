@@ -1,6 +1,6 @@
 # Offline Metal replay
 
-Use `tools/macos/frame-replay.sh` to generate a synthetic input, replay a
+Use `tools/macos/replay/frame-replay.sh` to generate a synthetic input, replay a
 small set of Metal passes and compare the final output with the reference
 stored in the file. The tool runs on macOS with the command line developer
 tools and a Metal device. It builds `target/frame-replay` on first use.
@@ -12,7 +12,7 @@ Run these commands from the checkout root. Use new paths outside the
 checkout for fixtures, exported results and traces. Keep all captures local.
 
 ```sh
-tool=tools/macos/frame-replay.sh
+tool=tools/macos/replay/frame-replay.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/winmac-replay.XXXXXX")
 "$tool" lighting "$out/light.wmf2"
 "$tool" inspect "$out/light.wmf2"
@@ -61,7 +61,7 @@ input, device or execution error.
 
 ## Scope
 
-Presentation and motion sources come from `tools/macos/metal-bridge.sh`.
+Presentation and motion sources come from `tools/macos/metal-bridge/bridge.m`.
 The lighting fixture uses its own 96×54 grid and requires 32 SIMD lanes.
 The wide variant also requires support for 768 threads in a 16×48 group.
 These timings describe the fixture, not game FPS or the runtime's 160×90
@@ -86,8 +86,8 @@ variables before the next launch to disable capture.
 
 ```sh
 sample="$WINMAC_FRAME_DIR/frame-$WINMAC_FRAME_AT.wmf1"
-tools/macos/frame-replay.sh inspect "$sample"
-tools/macos/frame-replay.sh replay "$sample" 3
+tools/macos/replay/frame-replay.sh inspect "$sample"
+tools/macos/replay/frame-replay.sh replay "$sample" 3
 ```
 
 The V1 file includes the presented input and an offscreen reference
@@ -119,8 +119,8 @@ Keep captures local and unset `WINMAC_COMPUTE_AT` before the next launch.
 
 ```sh
 sample="$WINMAC_FRAME_DIR/frame-$WINMAC_COMPUTE_AT-motion.wmf2"
-tools/macos/frame-replay.sh inspect "$sample"
-tools/macos/frame-replay.sh replay "$sample" 3
+tools/macos/replay/frame-replay.sh inspect "$sample"
+tools/macos/replay/frame-replay.sh replay "$sample" 3
 ```
 
 The V2 file contains the active input rectangle, snapshot constants,
@@ -131,7 +131,7 @@ be at most 4096 and the area at most 4,194,304 pixels. Extra encoder
 boundaries and GPU readbacks affect timing. Replay checks the snapshot
 kernel only and does not run the MetalFX interpolator.
 
-Run `tools/macos/tests/frame-replay.sh` on a compatible Mac with Python 3
+Run `tools/macos/tests/frame-replay/frame-replay.sh` on a compatible Mac with Python 3
 to check fixture generation, replay, reference mismatches and invalid inputs.
 
 ## Matrix multiplication
@@ -142,7 +142,7 @@ The fixed dispatch benchmark and converted pipeline need macOS 26 or
 later. The aligned paths require 32-lane SIMD groups.
 
 ```sh
-tool=tools/macos/frame-replay.sh
+tool=tools/macos/replay/frame-replay.sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/winmac-matrix.XXXXXX")
 "$tool" matmul "$out/jobs.wmf2"
 "$tool" compare-matmul "$out/jobs.wmf2" 100 "$out/jobs"
@@ -191,9 +191,9 @@ native paths use different resource bindings and synchronization, so the
 timings include more than arithmetic. The matrices are synthetic even
 when the shader comes from a cache.
 
-`tools/macos/tests/matmul-dispatch.sh` checks dispatch boundaries with a
+`tools/macos/tests/matmul-dispatch/matmul-dispatch.sh` checks dispatch boundaries with a
 mock encoder. Set `WINMAC_TEST_MATMUL_CACHE` to the verified cache path
-to include the optional converter checks in `tools/macos/tests/frame-replay.sh`.
+to include the optional converter checks in `tools/macos/tests/frame-replay/frame-replay.sh`.
 Keep samples, cache files, binaries, traces and reports outside the repository.
 
 ## Density shadow blur
@@ -208,7 +208,7 @@ absolute file paths. The helper checks each file's size and SHA-256 digest
 and verifies the reconstructed DXIL fingerprint before conversion.
 
 ```sh
-tool=tools/macos/frame-replay.sh
+tool=tools/macos/replay/frame-replay.sh
 out=$(mktemp -d)
 "$tool" shadow "$out/blur.wmf2" 4
 "$tool" inspect "$out/blur.wmf2"
@@ -231,11 +231,11 @@ log lines for successful horizontal and vertical dispatches, fallback reasons
 and pauses. Counts are printed at powers of two. A refused texture is named
 once per size (`extent input=... output=...`). Replay always measures the
 requested path. Only the live bridge pauses repeated extent failures.
-`tools/macos/tests/shadow-backoff.sh` checks pause length and axis independence.
+`tools/macos/tests/shadow-backoff/shadow-backoff.sh` checks pause length and axis independence.
 
 Set `WINMAC_TEST_SHADOW_CACHE` to the absolute shader cache directory
 containing the `f0` and `d3` subdirectories to run the optional comparisons
-in `tools/macos/tests/frame-replay.sh`.
+in `tools/macos/tests/frame-replay/frame-replay.sh`.
 
 ## Shadow mask dispatch coverage
 
@@ -246,7 +246,7 @@ classification. Set `hair` and `nohair` to absolute paths to your own
 matching VSH2 files and use the converter setup described above.
 
 ```sh
-tool=tools/macos/frame-replay.sh
+tool=tools/macos/replay/frame-replay.sh
 out=$(mktemp -d)
 "$tool" masks "$out/center.wmf2" center
 "$tool" inspect "$out/center.wmf2"
@@ -267,7 +267,7 @@ Effective screen dimensions are zero so the shader exits before lighting.
 The results cover dispatch and early exits only. They cannot establish final
 shadow quality or game performance. To run the optional regression cases,
 set `WINMAC_TEST_MASK_CACHE` to the absolute cache directory containing
-the `97` and `26` subdirectories and run `tools/macos/tests/frame-replay.sh`.
+the `97` and `26` subdirectories and run `tools/macos/tests/frame-replay/frame-replay.sh`.
 
 ## HairOnly SIMD exchange
 
@@ -282,16 +282,16 @@ your own cached shader. Keep the generated file outside the checkout.
 ```sh
 out=$(mktemp -d)
 cargo run --quiet --locked --offline -p winmac-shader --example matmul_dxil -- hair uniform < "$hair" > "$out/uniform.dxil" &&
-WINMAC_EXCHANGE_28=1 WINMAC_EXCHANGE_DXIL="$out/uniform.dxil" tools/macos/repro-native.sh "$exe"
+WINMAC_EXCHANGE_28=1 WINMAC_EXCHANGE_DXIL="$out/uniform.dxil" tools/macos/play/repro-native.sh "$exe"
 ```
 
 Look for `exchange28: uniform HairOnly active=1`. An early cache miss defers
 the pipeline until the game requests it. Leave `WINMAC_EARLY_CACHED` at its
-default. Run `tools/macos/tests/exchange-bridge.sh "$hair"` to check variant
+default. Run `tools/macos/tests/exchange-bridge/exchange-bridge.sh "$hair"` to check variant
 activation, cache retries and fallback with the installed local bridge.
 
 ```sh
-tool=tools/macos/frame-replay.sh
+tool=tools/macos/replay/frame-replay.sh
 out=$(mktemp -d)
 "$tool" masks "$out/center.wmf2" center
 "$tool" compare-exchange "$hair" "$out/center.wmf2" 100 "$out/result"
@@ -320,7 +320,7 @@ repeated condition within each of nine groups in one shader revision.
 Ballot reuse is limited to offline replay.
 
 ```sh
-tool=tools/macos/frame-replay.sh
+tool=tools/macos/replay/frame-replay.sh
 out=$(mktemp -d)
 "$tool" masks "$out/full.wmf2" full
 "$tool" compare-ballot "$hair" "$out/full.wmf2" 100 "$out/result"

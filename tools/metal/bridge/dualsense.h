@@ -1,4 +1,4 @@
-// Entry 25 in metal-bridge.sh. Same layout as winmac_gpu::MetalDualSense.
+// Entry 25 in tools/macos/metal-bridge/bridge.m. Same layout as winmac_gpu::MetalDualSense.
 // Only values cross the bridge. An output belongs to one connection.
 #pragma once
 #include <stdint.h>

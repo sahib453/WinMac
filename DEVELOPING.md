@@ -6,7 +6,7 @@ How WinMac is worked on. Mac details are in [docs/macos.md](docs/macos.md); the 
 
 - **Assets:** no game files and no Apple SDK files in the tree ([docs/asset-policy.md](docs/asset-policy.md)). `cargo xtask policy` checks it; `cargo xtask install-hooks` runs it before every commit.
 - **One fix per commit.** Mac-only changes start with `mac:`.
-- **New behaviour goes behind a `WINMAC_*` switch.** The code's default is off; once a switch is measured with no cost it is turned on in `tools/macos/play-main-mac.sh`, where `<SWITCH>=0` still turns it off. Mac-only changes stay in their own files or functions where possible.
+- **New behaviour goes behind a `WINMAC_*` switch.** The code's default is off; once a switch is measured with no cost it is turned on in `tools/macos/play/play-main-mac.sh`, where `<SWITCH>=0` still turns it off. Mac-only changes stay in their own files or functions where possible.
 - **Build from source only.** Never run prebuilt binaries from elsewhere.
 - **No whole-crate `cargo fmt`.** Write new code in the surrounding style (lines up to about 115 wide).
 
@@ -15,13 +15,13 @@ How WinMac is worked on. Mac details are in [docs/macos.md](docs/macos.md); the 
 ```bash
 ./setup.sh                    # first time: Wine, D3DMetal, WinMac
 cargo test --workspace        # native tests
-WINEDLLOVERRIDES="d3d12,d3d12core,dxgi=b" tools/macos/test-wine.sh --workspace --no-fail-fast   # GPU tests under Wine
-sh tools/macos/metal-bridge.sh target/metal <x86_64-w64-mingw32 compiler>                       # the Metal bridge
+WINEDLLOVERRIDES="d3d12,d3d12core,dxgi=b" tools/macos/build/test-wine.sh --workspace --no-fail-fast   # GPU tests under Wine
+sh tools/macos/metal-bridge/metal-bridge.sh target/metal <x86_64-w64-mingw32 compiler>                       # the Metal bridge
 ```
 
-Rebuild the Metal bridge after any change to `tools/macos/metal-bridge.sh`, including a field added to an argument struct: a stale bridge reads the wrong fields and input or rendering breaks.
+Rebuild the Metal bridge after any change in `tools/macos/metal-bridge/` (the build script and `bridge.m`, the bridge's source), including a field added to an argument struct: a stale bridge reads the wrong fields and input or rendering breaks.
 
-`WINMAC_DIAGNOSTICS=1 tools/macos/winmac.sh ...` builds with the debugging switches (logs, frame capture).
+`WINMAC_DIAGNOSTICS=1 tools/macos/build/winmac.sh ...` builds with the debugging switches (logs, frame capture).
 
 ## Measuring a change
 
@@ -29,7 +29,7 @@ Rebuild the Metal bridge after any change to `tools/macos/metal-bridge.sh`, incl
 - **Count frames over a fixed window** with other apps closed. To claim a gain under 15 %, run with and without in turns (A B A B). A switch that changes shader translation rebuilds pipelines each time it flips, so test it in blocks: one warm-up run, then three of each. `WINMAC_AB=<SWITCH>:<seconds>` flips a run-time switch within one run.
 - **Expect a slow state** in some long runs unless the macOS settings in [docs/SLOW-RUNS.md](docs/SLOW-RUNS.md) are set. Take three runs a side and report the spread.
 - **Do not build while the game boots**: background builds slow the start several times over.
-- **Use frame replay for GPU changes** ([docs/replay.md](docs/replay.md), `tools/macos/replay.sh`). Recordings contain game shaders: keep them local, never commit them.
+- **Use frame replay for GPU changes** ([docs/replay.md](docs/replay.md), `tools/macos/replay/replay.sh`). Recordings contain game shaders: keep them local, never commit them.
 - **Look at the picture first, speed second.** A change that passes every test can still draw wrong pictures in the game.
 
 ## Release the Mac launcher
@@ -39,7 +39,7 @@ Set the workspace version in `Cargo.toml`, update `Cargo.lock` with `cargo check
 The launcher reads the workspace version at build time. Use the matching tag in the commands below.
 
 ```bash
-tools/macos/package-release.sh v0.1.0
+tools/macos/build/package-release.sh v0.1.0
 git tag -a v0.1.0 -m "WinMac v0.1.0"
 git push origin main
 git push origin v0.1.0

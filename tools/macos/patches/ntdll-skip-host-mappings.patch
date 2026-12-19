@@ -13,7 +13,7 @@ that mapping, so no free area is missed. With it the intro runs at 20-30
 fps and the longest wait for virtual_mutex fell from 2.5-7 s to 27 ms.
 
 Like Wine, this patch is under the LGPL 2.1 or later. Applied by
-tools/macos/build-crossover-wine.sh.
+tools/macos/build/build-crossover-wine.sh.
 --- a/dlls/ntdll/unix/virtual.c
 +++ b/dlls/ntdll/unix/virtual.c
 @@ -1551,6 +1551,37 @@

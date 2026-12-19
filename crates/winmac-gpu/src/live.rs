@@ -3,7 +3,7 @@
 //! the present filter and the frame-rate counter, each read once from the
 //! environment by the bridge until now. Asked for from any thread; the
 //! presenting thread gives what is asked to the bridge ahead of its next
-//! present (tools/macos/metal-bridge.sh, entry 18, op 2), so the bridge
+//! present (tools/macos/metal-bridge/bridge.m, entry 18, op 2), so the bridge
 //! changes them between two presents and on the thread that presents.
 
 

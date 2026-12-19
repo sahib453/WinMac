@@ -22,7 +22,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Build and test the Apple Silicon ZIP
-        run: tools/macos/package-release.sh "$GITHUB_REF_NAME"
+        run: tools/macos/build/package-release.sh "$GITHUB_REF_NAME"
       - name: Publish the ZIP and checksum
         env:
           GH_TOKEN: ${{ github.token }}

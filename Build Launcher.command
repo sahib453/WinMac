@@ -14,7 +14,7 @@ swift "$src/Icon.swift" "$work/WinMac.iconset"
 iconutil -c icns "$work/WinMac.iconset" -o "$bundle/Resources/WinMac.icns"
 # Reflect changes to documented switches and script defaults on each build.
 LC_ALL=C grep -Eoh 'WINMAC_[A-Z0-9_]+|WINEMSYNC' \
-    tools/macos/{repro-native,play-main-mac,rays,rays-compute,winmac}.sh \
+    tools/macos/play/{repro-native,play-main-mac,rays,rays-compute}.sh tools/macos/build/winmac.sh \
     tools/macos/sets/16gb.txt docs/{tuning,macos}.md winmac.example.toml |
     LC_ALL=C sort -u > "$bundle/Resources/switches.txt"
 cp "$src/update.sh" "$bundle/Resources/"

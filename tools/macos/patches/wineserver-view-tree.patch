@@ -14,7 +14,7 @@ add_view_to_tree clears view->tree first, so a view the tree refuses
 never leaves mem_alloc's garbage there for free_memory_view to remove.
 
 Like Wine, this patch is under the LGPL 2.1 or later. Applied by
-tools/macos/build-crossover-wine.sh.
+tools/macos/build/build-crossover-wine.sh.
 
 diff --git a/server/file.h b/server/file.h
 index 99215b8..15aa296 100644

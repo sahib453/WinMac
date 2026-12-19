@@ -316,7 +316,7 @@ fn gpu_check() -> Result<()> {
 #[cfg(not(windows))]
 fn gpu_check() -> Result<()> {
     anyhow::bail!(
-        "gpu-check requires the Windows build of WinMac. On macOS run tools/macos/winmac.sh gpu-check"
+        "gpu-check requires the Windows build of WinMac. On macOS run tools/macos/build/winmac.sh gpu-check"
     )
 }
 

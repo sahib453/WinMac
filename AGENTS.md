@@ -38,7 +38,7 @@ Then point WinMac at the game: `setup.sh` copies `winmac.example.toml` to `winma
 user's game folder and check it:
 
 ```bash
-tools/macos/winmac.sh config
+tools/macos/build/winmac.sh config
 ```
 
 ## Known issues and fixes: tell the user what applies to their Mac
@@ -55,7 +55,7 @@ Before the first start, and again whenever the user reports a problem:
 ## Run
 
 ```bash
-tools/macos/repro-native.sh "/path/to/<the game's executable>.exe"
+tools/macos/play/repro-native.sh "/path/to/<the game's executable>.exe"
 ```
 
 That is the recommended launcher (native Metal backend, the measured defaults). A macOS path or a `Z:\...` path
@@ -65,7 +65,7 @@ For the game's own ray-traced lighting (lamps and headlamps that light and shado
 included by default), put `RAYS=compute` in front of either launcher:
 
 ```bash
-RAYS=compute tools/macos/repro-native.sh "/path/to/<the game's executable>.exe"
+RAYS=compute tools/macos/play/repro-native.sh "/path/to/<the game's executable>.exe"
 ```
 
 Its first two or three starts translate the shaders again (its own cache entries; slow, things missing meanwhile),
@@ -77,7 +77,7 @@ output size translates shaders again too.
 To keep a log of the session in `bench-logs/<name>.log`:
 
 ```bash
-WINMAC_GAME_EXE="/path/to/<the game's executable>.exe" tools/macos/play-logged.sh <name>
+WINMAC_GAME_EXE="/path/to/<the game's executable>.exe" tools/macos/play/play-logged.sh <name>
 ```
 
 The launchers press Enter on the first screens by themselves (20, 30 and 40 s after start).
@@ -130,9 +130,9 @@ To quit: the game's own menu, or close the window. If it hangs:
 
 ## If you change the code
 
-- Build: `tools/macos/winmac.sh --version` (it sets the compiler variables the build needs). After any change to
-  `tools/macos/metal-bridge.sh`, build the bridge again:
-  `sh tools/macos/metal-bridge.sh target/metal "$(brew --prefix)/bin/x86_64-w64-mingw32-gcc"`.
+- Build: `tools/macos/build/winmac.sh --version` (it sets the compiler variables the build needs). After any change in
+  `tools/macos/metal-bridge/` (the build script and the bridge's sources), build the bridge again:
+  `sh tools/macos/metal-bridge/metal-bridge.sh target/metal "$(brew --prefix)/bin/x86_64-w64-mingw32-gcc"`.
 - Do not run `cargo fmt` on whole crates: the tree is not rustfmt-clean and it would rewrite hundreds of files.
   Format only the lines you touch.
 - **Strict, in everything you write for this repository** (code, comments, docs, tests, commit messages, pull
