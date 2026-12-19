@@ -229,6 +229,7 @@ static BOOL ambient_unroll_ao;
 static id<MTLBuffer> ambient_depth;
 static id<MTLComputePipelineState> cached_gather, cached_raise;
 static MTLSize cached_raise_threads;
+static BOOL ambient_simd_mean;
 static BOOL ambient_large_groups; // initialized by ambient_pipeline's dispatch_once
 // Serials are taken and committed under this lock, so they rise in the
 // queue's order.
@@ -5164,13 +5165,15 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
         const char *shade = getenv("WINMAC_METAL_AMBIENT_SHADE");
         BOOL useRecip = recip && !strcmp(recip, "1");
         BOOL useShade = shade && !strcmp(shade, "1");
+        const char *simdMean = getenv("WINMAC_METAL_AMBIENT_SIMD_MEAN");
+        ambient_simd_mean = simdMean && !strcmp(simdMean, "1");
         const char *unroll = getenv("WINMAC_METAL_AMBIENT_UNROLL");
         BOOL useUnroll = unroll && !strcmp(unroll, "1");
         const char *ao = getenv("WINMAC_METAL_AMBIENT_UNROLL_AO");
         ambient_unroll_ao = ao && !strcmp(ao, "1");
         co.preprocessorMacros = @{@"AMBIENT_RECIP": @(useRecip ? 1 : 0), @"AMBIENT_SHADE": @(useShade ? 1 : 0),
                                   @"AMBIENT_UNROLL_AO": @(ambient_unroll_ao),
-                                  @"AMBIENT_UNROLL": @(useUnroll ? 1 : 0)};
+                                  @"AMBIENT_UNROLL": @(useUnroll ? 1 : 0), @"AMBIENT_SIMD_MEAN": @(ambient_simd_mean)};
         if (useUnroll)
             fprintf(stderr, "winmac_metal: ambient gather unroll count 6 (WINMAC_METAL_AMBIENT_UNROLL=1)\n");
         if (useShade)
@@ -7980,7 +7983,10 @@ static NTSTATUS submit(void *p)
                 // ambient_raise bounds-checks the last partial row and column.
                 MTLSize groups = MTLSizeMake(o[4], o[5], o[6]);
                 MTLSize threads = tgs[o[0]];
-                if (use_depth && cached_raise_threads.width) {
+                // Exactly one SIMD group reduces all cells. Only lane zero updates history.
+                if (o[0] == 1 && ambient_simd_mean) {
+                    threads.width = ap.threadExecutionWidth;
+                } else if (use_depth && cached_raise_threads.width) {
                     threads = cached_raise_threads;
                     groups.width = (groups.width * 8 + threads.width - 1) / threads.width;
                     groups.height = (groups.height * 8 + threads.height - 1) / threads.height;

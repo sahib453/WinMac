@@ -1927,7 +1927,10 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 };
                 MTLSize groups = MTLSizeMake((NSUInteger)o[4], (NSUInteger)o[5], (NSUInteger)o[6]);
                 MTLSize threads = tgs[o[0]];
-                if (use_depth && cached_raise_threads.width) {
+                // Exactly one SIMD group reduces all cells. Only lane zero updates history.
+                if (o[0] == 1 && ambient_simd_mean) {
+                    threads.width = ap.threadExecutionWidth;
+                } else if (use_depth && cached_raise_threads.width) {
                     threads = cached_raise_threads;
                     groups.width = (groups.width * 8 + threads.width - 1) / threads.width;
                     groups.height = (groups.height * 8 + threads.height - 1) / threads.height;
