@@ -18,6 +18,7 @@ pub mod population;
 mod registry;
 pub mod runtime;
 pub mod settings;
+pub mod speeddrop;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

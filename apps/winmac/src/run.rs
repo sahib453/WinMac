@@ -840,6 +840,9 @@ pub fn run(
         image.base(),
         image.info().size_of_image as usize,
     );
+    // Opt-in hold for the texture streaming speed threshold (`WINMAC_NO_SPEED_DROP=1`).
+    // SAFETY: mapped title image; no title thread runs yet.
+    unsafe { winmac_hle::speeddrop::install(build_hash.as_str(), image.base()) };
     if std::env::var("WINMAC_PARACHUTE_GUARD").as_deref() == Ok("1") {
         if winmac_loader::enable_parachute_guard(image.base()) {
             println!("parachute guard on (WINMAC_PARACHUTE_GUARD=1)");
