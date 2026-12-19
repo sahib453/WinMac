@@ -324,6 +324,27 @@ static VIEW_CACHE: [RwLock<Vec<Option<CachedMetalView>>>; VIEW_CACHE_SHARDS] =
 static VIEW_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 static VIEW_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Default)]
+struct CacheStats {
+    buffer_hits: u64,
+    view_hits: u64,
+    makes: u64,
+}
+
+impl CacheStats {
+    fn flush(self) {
+        for (counter, count) in [
+            (&BUFFER_HITS, self.buffer_hits),
+            (&VIEW_CACHE_HITS, self.view_hits),
+            (&VIEW_CACHE_MISSES, self.makes),
+        ] {
+            if count != 0 {
+                counter.fetch_add(count, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 /// Slots written from a kept entry and slots that made theirs, since the last call.
 pub(crate) fn take_view_cache_counts() -> (u64, u64) {
     (VIEW_CACHE_HITS.swap(0, Ordering::Relaxed), VIEW_CACHE_MISSES.swap(0, Ordering::Relaxed))
@@ -1057,14 +1078,14 @@ impl MetalHeap {
                 } else if tag != VIEW_TAG || key == 0 {
                     drop_item = self.clear_in_stripe(&mut stripe.textures, idx);
                     None
-                } else if let Some(hit) = self.cached_view(cache, i, generation, frame) {
+                } else if let Some(hit) = self.cached_view(cache, i, generation, frame, None) {
                     let (d, n) = self.write_cached_in_stripe(&mut stripe.textures, idx, key, hit);
                     drop_item = d;
                     n
                 } else {
                     forgot_before = super::views_forgot();
                     let view = view_at(i, generation);
-                    let (d, n, cached) = self.write_view_in_stripe(&mut stripe.textures, idx, key, generation, view, cache);
+                    let (d, n, cached) = self.write_view_in_stripe(&mut stripe.textures, idx, key, generation, view, cache, None);
                     drop_item = d;
                     cache_insert = cached.map(|c| (i, generation, c));
                     n
@@ -1078,6 +1099,7 @@ impl MetalHeap {
             drop(drop_item);
             return;
         }
+        let mut stats = CacheStats::default();
         let reuse = scratch_on();
         let mut batch = if reuse { BATCH.take() } else { BatchScratch::default() };
         let BatchScratch { drops, noted, live: stripe_live, keys: batch_keys, pins, inserts: cache_inserts } = &mut batch;
@@ -1111,7 +1133,7 @@ impl MetalHeap {
                         if let Some(d) = self.clear_in_stripe(&mut stripe.textures, idx) {
                             drops.push(d);
                         }
-                    } else if let Some(hit) = self.cached_view(cache, i, generation, frame) {
+                    } else if let Some(hit) = self.cached_view(cache, i, generation, frame, Some(&mut stats)) {
                         let (d, n) = self.write_cached_in_stripe(&mut stripe.textures, idx, key, hit);
                         if let Some(d) = d {
                             drops.push(d);
@@ -1131,7 +1153,8 @@ impl MetalHeap {
                     drop(t);
                     let records = stripe_live.iter().copied().zip(batch_keys.iter().copied());
                     for (((idx, key), (i, generation)), pin) in records.zip(pins.drain(..)) {
-                        let (drop_item, use_item, cached) = self.write_view_in_stripe(&mut stripe.textures, idx, key, generation, pin, cache);
+                        let (drop_item, use_item, cached) =
+                            self.write_view_in_stripe(&mut stripe.textures, idx, key, generation, pin, cache, Some(&mut stats));
                         if let Some(d) = drop_item {
                             drops.push(d);
                         }
@@ -1157,6 +1180,9 @@ impl MetalHeap {
             drop(_building);
             drop(t);
         }
+        // A report racing this sync can see its counts in the next interval.
+        // Publish them after unlocking and before releasing anything that can reenter.
+        stats.flush();
         let t = SyncTimer::start(10);
         // Pins and displaced textures must be released only after BUILDING
         // and the stripe locks are gone, even when reusing the allocation.
@@ -1263,6 +1289,7 @@ impl MetalHeap {
         generation: u32,
         view: Option<super::ViewPin>,
         cache: bool,
+        stats: Option<&mut CacheStats>,
     ) -> (
         Option<DeferredDrop>,
         Option<(u64, u32)>,
@@ -1400,7 +1427,11 @@ impl MetalHeap {
             })
         });
         if cache && has_view && self.cacheable(generation) {
-            VIEW_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+            if let Some(stats) = stats {
+                stats.makes += 1;
+            } else {
+                VIEW_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+            }
         }
         let defer_view = view.as_ref().is_some_and(|v| v.has_held());
         self.slot_nulls[idx_u].store(null_view, Ordering::Relaxed);
@@ -1506,12 +1537,24 @@ impl MetalHeap {
     }
 
     /// The kept entry of view `(i, generation)` for this heap, if kept and live.
-    fn cached_view(&self, cache: bool, i: u32, generation: u32, frame: u64) -> Option<ResolvedCachedView> {
+    #[inline]
+    fn cached_view(
+        &self,
+        cache: bool,
+        i: u32,
+        generation: u32,
+        frame: u64,
+        stats: Option<&mut CacheStats>,
+    ) -> Option<ResolvedCachedView> {
         let _timed = SyncTimer::start(2);
         if cache && !self.sampler && buffer_cache_on()
             && let Some(hit) = lookup_buffer_cache(u64::from(generation) << 32 | u64::from(i))
         {
-            BUFFER_HITS.fetch_add(1, Ordering::Relaxed);
+            if let Some(stats) = stats {
+                stats.buffer_hits += 1;
+            } else {
+                BUFFER_HITS.fetch_add(1, Ordering::Relaxed);
+            }
             return Some(hit);
         }
         if !cache || !self.cacheable(generation) {
@@ -1522,7 +1565,11 @@ impl MetalHeap {
         } else {
             lookup_placed_cache(u64::from(generation) << 32 | u64::from(i), frame)?
         };
-        VIEW_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+        if let Some(stats) = stats {
+            stats.view_hits += 1;
+        } else {
+            VIEW_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+        }
         Some(hit)
     }
 
@@ -1779,12 +1826,12 @@ impl MetalHeap {
                 (None, None)
             } else if tag != VIEW_TAG || key == 0 {
                 (self.clear_in_stripe(&mut stripe.textures, index), None)
-            } else if let Some(hit) = self.cached_view(cache, i, generation, frame) {
+            } else if let Some(hit) = self.cached_view(cache, i, generation, frame, None) {
                 self.write_cached_in_stripe(&mut stripe.textures, index, key, hit)
             } else {
                 let forgot_before = super::views_forgot();
                 let view = view_at(i, generation);
-                let (d, n, cached) = self.write_view_in_stripe(&mut stripe.textures, index, key, generation, view, cache);
+                let (d, n, cached) = self.write_view_in_stripe(&mut stripe.textures, index, key, generation, view, cache, None);
                 let insert = cached.map(|c| (i, generation, c));
                 drop(stripe);
                 keep_cached(insert.into_iter(), forgot_before);
