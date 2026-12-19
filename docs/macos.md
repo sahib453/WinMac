@@ -689,6 +689,12 @@ Taking out AirPods mid-game, or connecting them after the start, still left the 
 
 The title's sound reaches macOS's screen recorder (`screencapture -v -A` and ScreenCaptureKit, in a whole-display capture and in a capture of the title's app alone) when **Include System Audio** is ticked in the Options menu of Cmd+Shift+5. ScreenCaptureKit lists the title as an app named `wine` with no bundle identifier, so a recorder that offers apps to pick by bundle identifier (OBS's per-application audio, for one) may not offer it: record the whole display's audio there instead.
 
+### `winemac-fullscreen-mask-offset.patch`: the green button's full screen is not black
+
+With the game window on an external display to the left of the built-in one (the external at x = -2560 in the virtual screen), the green button's full screen showed black with a strip of the picture 4 points wide at the left edge; Option-green (maximize) was fine. The game kept rendering and the Metal layer was presented at the screen's size: the black is Wine's. When a window covers its monitor and its window rect differs from its visible rect, `macdrv_WindowPosChanged` asks the Cocoa window for black bars (`setMask:`) that cover everything but the window rect. `setMask:` draws in the content view's coordinates, whose origin is the visible rect's, but the window rect is in the virtual screen's: here the stand-in window, captioned, had its frame hanging 4 points outside the screen, so Wine asked for bars, and the hole landed at the virtual screen's x = -2564 to 4, that is, 4 points of the view. The code is the same in upstream Wine.
+
+With this patch the hole is the window rect offset by the visible rect's origin, so a window whose frame hangs outside its monitor gets no bars and one in an emulated display mode smaller than its monitor gets them around it. The patch changes `dlls/winemac.drv/window.c`; `build-crossover-wine.sh` rebuilds `winemac.so` (the Mac driver's Unix library) and installs it.
+
 ### `coreaudio-underrun-cushion.patch`: the output stream says when it ran dry
 
 The title plays through one of Wine's spatial audio streams, which writes one 10 ms period at each of the driver's timer events into a 30 ms buffer. When CoreAudio asks for more than the buffer holds, `winecoreaudio.drv` fills the rest with silence and records nothing, so a log could not tell a gap made here from a mixer that fell behind. With the patch the driver counts those callbacks, and with `WINMAC_AUDIO_DIAG=1` a stream that ran dry writes a line every 5 s of audio:
@@ -734,7 +740,7 @@ starvation, not a count of audible glitches or CoreAudio underruns.
 
 ### Rebuilding after a patch changes
 
-`./setup.sh` compares a stamp of the patches with `target/wine-cx/.winmac-patches`. A Wine built before a patch was added or changed, or before SDL2 support, gets only its server, `ntdll.so` (ntdll's Unix library), `winebus.so` (the HID bus) and `winecoreaudio.so` (the CoreAudio driver) rebuilt and installed, which takes a few minutes, because `make install` would put Wine's own DLLs back over D3DMetal's, and D3DMetal replaces none of those four. A patch that changes anything outside `server/`, `dlls/ntdll/unix/` and `dlls/winecoreaudio.drv/coreaudio.c` needs a new Wine: remove `target/wine-cx` and run `./setup.sh` again.
+`./setup.sh` compares a stamp of the patches with `target/wine-cx/.winmac-patches`. A Wine built before a patch was added or changed, or before SDL2 support, gets only its server, `ntdll.so` (ntdll's Unix library), `winebus.so` (the HID bus), `winecoreaudio.so` (the CoreAudio driver) and `winemac.so` (the Mac driver) rebuilt and installed, which takes a few minutes, because `make install` would put Wine's own DLLs back over D3DMetal's, and D3DMetal replaces none of those five. A patch that changes anything outside `server/`, `dlls/ntdll/unix/`, `dlls/winecoreaudio.drv/coreaudio.c` and `dlls/winemac.drv/window.c` needs a new Wine: remove `target/wine-cx` and run `./setup.sh` again.
 
 `tools/macos/patches-optional` holds patches applied only on request (`WINMAC_WINE_XBOX_BLE=1`, below).
 
