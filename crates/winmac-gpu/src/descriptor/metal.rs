@@ -4338,10 +4338,28 @@ fn shared_sampler_id(key: SamplerKey) -> Option<u64> {
     Some(s.resource_id)
 }
 
-/// LOD bias is per heap entry. The Metal descriptor never consumes word 4.
-/// Keep the complete words in the static table key below, including bias.
+/// Quantizes D3D12 `MipLODBias` float bits to S4.6 fixed-point (`[-16.0, 15.984375]`,
+/// 1/64 steps) so near-duplicate biases share Metal argument-buffer sampler slots.
+pub(crate) fn quantize_lod_bias_s4_6(bits: u32) -> u32 {
+    let v = f32::from_bits(bits);
+    if !v.is_finite() || v == 0.0 {
+        return 0;
+    }
+    let q = (v.clamp(-16.0, 1023.0 / 64.0) * 64.0).round() / 64.0;
+    if q == 0.0 { 0 } else { q.to_bits() }
+}
+
+/// LOD bias is per heap entry when software bias is active, or baked into the
+/// native Metal sampler (`MTLSamplerDescriptor.lodBias`) when `native_lod_bias()`
+/// is enabled (with `metadata = 0` so shaders never double-bias).
 fn sampler_entry(mut words: SamplerKey) -> Entry {
-    let bias = std::mem::take(&mut words[4]);
+    let native = crate::metal::metal().is_some_and(|m| m.native_lod_bias());
+    let bias = if native {
+        words[4] = quantize_lod_bias_s4_6(words[4]);
+        0
+    } else {
+        std::mem::take(&mut words[4])
+    };
     let id = RECENT_SAMPLERS.with(|cache| cache.borrow().get(&words));
     let gpu = match id {
         Some(id) => id,
@@ -4498,6 +4516,7 @@ fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
         anisotropy: if anisotropic { u64::from(w[5].clamp(1, 16)) } else { 1 },
         lod_min: u64::from(w[11]),
         lod_max: u64::from(w[12]),
+        lod_bias: u64::from(w[4]),
         border,
         normalized: 1,
         ..Default::default()
@@ -4539,6 +4558,27 @@ mod tests {
         w[0] = 0x14; // standard linear with point mip -> stays nearest mip
         let std_pt = super::sampler_args(&w);
         assert_eq!((std_pt.reduction, std_pt.mip), (0, 1));
+    }
+
+    #[test]
+    fn sampler_lod_bias_quantizes_s4_6_and_passes_through() {
+        assert_eq!(super::quantize_lod_bias_s4_6(0.0f32.to_bits()), 0);
+        assert_eq!(super::quantize_lod_bias_s4_6((-0.0f32).to_bits()), 0);
+        assert_eq!(super::quantize_lod_bias_s4_6(f32::NAN.to_bits()), 0);
+        assert_eq!(super::quantize_lod_bias_s4_6(f32::INFINITY.to_bits()), 0);
+        assert_eq!(f32::from_bits(super::quantize_lod_bias_s4_6((-0.5f32).to_bits())), -0.5);
+        assert_eq!(f32::from_bits(super::quantize_lod_bias_s4_6((-20.0f32).to_bits())), -16.0);
+        assert_eq!(f32::from_bits(super::quantize_lod_bias_s4_6((20.0f32).to_bits())), 1023.0 / 64.0);
+        // Nearby floats within 1/128 quantize to the same S4.6 step.
+        assert_eq!(
+            super::quantize_lod_bias_s4_6((-0.501f32).to_bits()),
+            super::quantize_lod_bias_s4_6((-0.499f32).to_bits())
+        );
+
+        let mut w = [0u32; 13];
+        w[4] = (-0.5f32).to_bits();
+        let sa = super::sampler_args(&w);
+        assert_eq!(sa.lod_bias, u64::from((-0.5f32).to_bits()));
     }
 
     /// B8G8R8X8 textures (88, typeless 92, sRGB 93) are kept as BGRA8, whose fourth byte is not alpha:

@@ -180,7 +180,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 36
+#define ABI 37
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -618,6 +618,24 @@ static void make_resident(id<MTLAllocation> allocation)
     res_kick();
 }
 
+static int native_lod_bias_on(void)
+{
+#if WINMAC_HAVE_MTL4
+    static int v = -1;
+    if (v < 0) {
+        if (@available(macOS 26.0, *)) {
+            const char *e = getenv("WINMAC_METAL_NATIVE_LOD_BIAS");
+            v = (e && e[0]) ? (strcmp(e, "0") != 0) : (gpu_family >= 1010 ? 1 : 0);
+        } else {
+            v = 0;
+        }
+    }
+    return v;
+#else
+    return 0;
+#endif
+}
+
 static int mtl4_cmd_active(void);
 static void mtl4_cmd_init(void);
 static int mtl4_fx_enabled(void);
@@ -699,6 +717,8 @@ static NTSTATUS init(void *p)
         size_t tlen = sizeof(translated);
         if (sysctlbyname("sysctl.proc_translated", &translated, &tlen, NULL, 0) == 0 && translated == 1)
             hflags |= 2ull;
+        if (native_lod_bias_on())
+            hflags |= 4ull;
         a->host_flags = hflags;
         strncpy(a->name, device.name.UTF8String, sizeof(a->name) - 1);
         a->ok = 1;
@@ -3209,7 +3229,8 @@ static uint64_t ir_compat_flags(void)
     uint64_t flags = 1 | 2 | 4 | 16 | 0x80 | 0x600;
     // 0x100 stays off on Apple 7/8/9: there it gave flat-colour panels and a
     // black world (zeroed deferred lighting) on an M3 Max.
-    if (family < 1010) flags |= 8 | 32;
+    if (family < 1010) flags |= 32;
+    if (!native_lod_bias_on()) flags |= 8;
     if (native_samples) flags |= 32;
     // mac: no bounds checks on Apple 10; WINMAC_METAL_BOUNDS=1 keeps them. On a
     // 16 GB M5 with hardware rays, street walk at 960x544: GPU 64.7 to 62 ms a frame, 15.2 to 15.4-15.5 fps, the
@@ -8799,7 +8820,7 @@ static NTSTATUS make_texture(void *p)
 
 // 10: a sampler that heaps can hold. Filters, address modes and the compare
 // function are MTLSampler* values; LOD clamps are float bits.
-struct sampler_args { u64 min, mag, mip, u, v, w, compare, reduction, anisotropy, lod_min, lod_max, border, normalized, ok, handle, resource_id; };
+struct sampler_args { u64 min, mag, mip, u, v, w, compare, reduction, anisotropy, lod_min, lod_max, lod_bias, border, normalized, ok, handle, resource_id; };
 static NTSTATUS make_sampler(void *p)
 {
     struct sampler_args *a = p;
@@ -8827,6 +8848,20 @@ static NTSTATUS make_sampler(void *p)
         if (!(lod_max >= lod_min)) lod_max = lod_min;
         d.lodMinClamp = lod_min;
         d.lodMaxClamp = lod_max;
+#if WINMAC_HAVE_MTL4
+        if (native_lod_bias_on() && a->lod_bias) {
+            if (@available(macOS 26.0, *)) {
+                float lb = 0.0f;
+                uint32_t lb_bits = (uint32_t)a->lod_bias;
+                memcpy(&lb, &lb_bits, 4);
+                if (isfinite(lb)) {
+                    if (lb < -16.0f) lb = -16.0f;
+                    else if (lb > 15.999f) lb = 15.999f;
+                    d.lodBias = lb;
+                }
+            }
+        }
+#endif
         d.borderColor = (MTLSamplerBorderColor)a->border;
         d.normalizedCoordinates = a->normalized != 0;
         d.supportArgumentBuffers = YES;
