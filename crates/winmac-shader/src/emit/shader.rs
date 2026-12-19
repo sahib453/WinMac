@@ -760,6 +760,7 @@ impl Shader {
         if passes != 0 {
             self.m.optimise(passes);
         }
+        self.m.guard_material_work(self.pixel);
         // The flags of what lowering made, as the module writes it: what only
         // unread values or never-taken edges used is not written.
         let uses = self.m.uses();

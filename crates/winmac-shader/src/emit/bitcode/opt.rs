@@ -43,6 +43,7 @@ use std::collections::HashMap;
 
 #[cfg(test)]
 pub(crate) mod check;
+mod guarded;
 
 use super::{
     Attr, Bin, Cast, Const, Func, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
