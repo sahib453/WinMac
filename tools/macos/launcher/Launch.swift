@@ -653,9 +653,13 @@ struct Settings: Codable {
               let so = modified(root.appendingPathComponent("target/metal-fsr4/x86_64-unix/winmac_metal.so")),
               fm.fileExists(atPath: runtime.appendingPathComponent("build/fsr412_native_1080").path) else { return false }
         let built = min(dll, so)
-        for source in ["tools/macos/metal-bridge.sh", "tools/macos/fsr4/build.sh",
-                       "tools/metal/fg-projection/projected.h"] {
-            if let changed = modified(root.appendingPathComponent(source)), changed > built { return false }
+        if let changed = modified(root.appendingPathComponent("tools/metal/fg-projection/projected.h")), changed > built { return false }
+        // The bridge's build script with its sources, and the FSR 4 adapter's: every file in the two folders.
+        for folder in ["tools/macos/metal-bridge", "tools/macos/fsr4/build"] {
+            let dir = root.appendingPathComponent(folder)
+            for file in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] {
+                if let changed = modified(dir.appendingPathComponent(file)), changed > built { return false }
+            }
         }
         for folder in ["bridge", "frame-replay"] {
             let dir = root.appendingPathComponent("tools/metal/" + folder)

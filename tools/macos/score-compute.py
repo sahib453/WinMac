@@ -19,7 +19,7 @@ def measure(lines, count, details=False, frame_marker=None, skip_last=0, unmixed
     shaders = {}
     binaries = {}
     groups = {}
-    # Synthetic pipeline IDs from metal-bridge.sh. GT_ACCEL covers all
+    # Synthetic pipeline IDs from tools/macos/metal-bridge/bridge.m. GT_ACCEL covers all
     # acceleration structure commands in the encoder, including refits.
     names = {
         "0xa8b103": "ambient_gather", "0xa8b104": "ambient_raise",

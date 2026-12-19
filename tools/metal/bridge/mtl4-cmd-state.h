@@ -2,7 +2,7 @@
 // fault circuit breaker, disjoint blit hazard tracking, RT descriptors,
 // cross-queue interop helpers, and MTL4CounterHeap GPU timestamp pool.
 //
-// Included by tools/macos/metal-bridge.sh before submit(). All macOS 26+ APIs
+// Included by tools/macos/metal-bridge/bridge.m before submit(). All macOS 26+ APIs
 // are guarded by WINMAC_HAVE_MTL4 and @available(macOS 26.0, *) so both
 // -arch x86_64 and -arch arm64 compile cleanly at -mmacosx-version-min=15.0.
 

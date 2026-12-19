@@ -19,4 +19,4 @@ top=$!
 sleep "$dur"
 for p in $(kids "$top"); do kill "$p" 2>/dev/null; done; kill "$top" 2>/dev/null
 sleep 5
-"$REPO/tools/macos/score-bench.sh" "$log"
+"$REPO/tools/macos/score-bench/score-bench.sh" "$log"

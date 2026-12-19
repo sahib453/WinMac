@@ -61,7 +61,7 @@ input, device or execution error.
 
 ## Scope
 
-Presentation and motion sources come from `tools/macos/metal-bridge.sh`.
+Presentation and motion sources come from `tools/macos/metal-bridge/bridge.m`.
 The lighting fixture uses its own 96×54 grid and requires 32 SIMD lanes.
 The wide variant also requires support for 768 threads in a 16×48 group.
 These timings describe the fixture, not game FPS or the runtime's 160×90
@@ -131,7 +131,7 @@ be at most 4096 and the area at most 4,194,304 pixels. Extra encoder
 boundaries and GPU readbacks affect timing. Replay checks the snapshot
 kernel only and does not run the MetalFX interpolator.
 
-Run `tools/macos/tests/frame-replay.sh` on a compatible Mac with Python 3
+Run `tools/macos/tests/frame-replay/frame-replay.sh` on a compatible Mac with Python 3
 to check fixture generation, replay, reference mismatches and invalid inputs.
 
 ## Matrix multiplication
@@ -191,9 +191,9 @@ native paths use different resource bindings and synchronization, so the
 timings include more than arithmetic. The matrices are synthetic even
 when the shader comes from a cache.
 
-`tools/macos/tests/matmul-dispatch.sh` checks dispatch boundaries with a
+`tools/macos/tests/matmul-dispatch/matmul-dispatch.sh` checks dispatch boundaries with a
 mock encoder. Set `WINMAC_TEST_MATMUL_CACHE` to the verified cache path
-to include the optional converter checks in `tools/macos/tests/frame-replay.sh`.
+to include the optional converter checks in `tools/macos/tests/frame-replay/frame-replay.sh`.
 Keep samples, cache files, binaries, traces and reports outside the repository.
 
 ## Density shadow blur
@@ -231,11 +231,11 @@ log lines for successful horizontal and vertical dispatches, fallback reasons
 and pauses. Counts are printed at powers of two. A refused texture is named
 once per size (`extent input=... output=...`). Replay always measures the
 requested path. Only the live bridge pauses repeated extent failures.
-`tools/macos/tests/shadow-backoff.sh` checks pause length and axis independence.
+`tools/macos/tests/shadow-backoff/shadow-backoff.sh` checks pause length and axis independence.
 
 Set `WINMAC_TEST_SHADOW_CACHE` to the absolute shader cache directory
 containing the `f0` and `d3` subdirectories to run the optional comparisons
-in `tools/macos/tests/frame-replay.sh`.
+in `tools/macos/tests/frame-replay/frame-replay.sh`.
 
 ## Shadow mask dispatch coverage
 
@@ -267,7 +267,7 @@ Effective screen dimensions are zero so the shader exits before lighting.
 The results cover dispatch and early exits only. They cannot establish final
 shadow quality or game performance. To run the optional regression cases,
 set `WINMAC_TEST_MASK_CACHE` to the absolute cache directory containing
-the `97` and `26` subdirectories and run `tools/macos/tests/frame-replay.sh`.
+the `97` and `26` subdirectories and run `tools/macos/tests/frame-replay/frame-replay.sh`.
 
 ## HairOnly SIMD exchange
 
@@ -287,7 +287,7 @@ WINMAC_EXCHANGE_28=1 WINMAC_EXCHANGE_DXIL="$out/uniform.dxil" tools/macos/repro-
 
 Look for `exchange28: uniform HairOnly active=1`. An early cache miss defers
 the pipeline until the game requests it. Leave `WINMAC_EARLY_CACHED` at its
-default. Run `tools/macos/tests/exchange-bridge.sh "$hair"` to check variant
+default. Run `tools/macos/tests/exchange-bridge/exchange-bridge.sh "$hair"` to check variant
 activation, cache retries and fallback with the installed local bridge.
 
 ```sh

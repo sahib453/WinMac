@@ -4,7 +4,7 @@
 # The converter: MSC_LIB, else the one D3DMetal ships (next to WINE's), else
 # /usr/local/lib/libmetalirconverter.dylib. typed, stages, samplers and mesh compile their HLSL
 # with D3DMetal's DXC: they need WINE (CrossOver's wine) or DXC_LIB, and WINMAC_HELPER_DXC
-# (dxc-d3dmetal; tools/macos/dxc-d3dmetal.sh builds it). fold needs neither: its DXIL is
+# (dxc-d3dmetal; tools/macos/dxc-d3dmetal/dxc-d3dmetal.sh builds it). fold needs neither: its DXIL is
 # winmac-shader's own (tools/metal/msc-smoke, `typed`), so it needs cargo.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)

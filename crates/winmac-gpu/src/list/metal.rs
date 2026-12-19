@@ -3141,7 +3141,7 @@ impl Recording {
     /// `ExecuteIndirect` of a signature of one argument (a draw, an indexed
     /// draw, a dispatch or a mesh dispatch, as the D3D12 path runs them),
     /// its records in title memory, clamped on the GPU before they run
-    /// (`metal-bridge.sh`, as `crate::indirect` clamps them). False if it
+    /// (`tools/macos/metal-bridge/bridge.m`, as `crate::indirect` clamps them). False if it
     /// cannot run (counted as an indirect call dropped): other signatures,
     /// records or a count outside the wraps, geometry pipelines.
     fn indirect(

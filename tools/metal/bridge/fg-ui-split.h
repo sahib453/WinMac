@@ -1,7 +1,7 @@
 #pragma once
 
 // Single-plane Frame Generation UI composite pass recognition and tail safety.
-// Included by tools/macos/metal-bridge.sh after command stream `enum` definitions.
+// Included by tools/macos/metal-bridge/bridge.m after command stream `enum` definitions.
 
 // Only synchronization, readback, and pure buffer-to-buffer copies after the draw.
 // A buffer-only K_COPY cannot write a private MTLTexture backbuffer (matching

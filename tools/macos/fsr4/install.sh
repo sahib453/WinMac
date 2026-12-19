@@ -26,7 +26,7 @@ case "$port" in
 esac
 own="$HOME/Library/Application Support/WinMac/fsr4-native-macos-v$port"
 url=https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/download/crossover-v$port/fsr4-mac-v$port-crossover.zip
-supported() { sh "$here/build.sh" --check "$1" >/dev/null 2>&1; }
+supported() { sh "$here/build/build.sh" --check "$1" >/dev/null 2>&1; }
 if [ -n "${WINMAC_FSR4_ROOT:-}" ]; then
     root=$WINMAC_FSR4_ROOT
 elif [ "$port" = 3.2 ] && supported "$legacy" && [ -f "$legacy/src/fsr411_runtime.h" ]; then
@@ -44,7 +44,7 @@ case "$root" in /*) ;; *) echo "fsr4: WINMAC_FSR4_ROOT must be an absolute path"
 if [ -d "$root/src" ]; then
     # Said here, before a minute of compiling inside a folder that is not this script's to change.
     if ! supported "$root"; then
-        sh "$here/build.sh" --check "$root" || true
+        sh "$here/build/build.sh" --check "$root" || true
         if [ "$root" = "$own" ]; then
             echo "fsr4: WinMac's copy of the port is damaged: delete $root and run this again" >&2
         else
@@ -102,7 +102,7 @@ fi
 cd "$repo"
 passed=0
 for mode in $modes; do
-    if WINMAC_FSR4_ROOT="$root" WINMAC_FSR4=1 WINMAC_FSR4_MODE="$mode" sh "$here/smoke.sh" >/dev/null 2>"$repo/target/fsr4-smoke.log"; then
+    if WINMAC_FSR4_ROOT="$root" WINMAC_FSR4=1 WINMAC_FSR4_MODE="$mode" sh "$here/smoke/smoke.sh" >/dev/null 2>"$repo/target/fsr4-smoke.log"; then
         echo "fsr4: $mode runs on this GPU"
         passed=$((passed + 1))
     else
@@ -115,7 +115,7 @@ if [ "$passed" = 0 ]; then
     echo "fsr4: no model passed its check on this Mac, so FSR 4 is not set up; MetalFX temporal upscales as before" >&2
     exit 1
 fi
-WINMAC_FSR4_ROOT="$root" WINMAC_BUILD_FSR4=1 sh "$repo/tools/macos/metal-bridge.sh" "$repo/target/metal-fsr4" "$cc"
+WINMAC_FSR4_ROOT="$root" WINMAC_BUILD_FSR4=1 sh "$repo/tools/macos/metal-bridge/metal-bridge.sh" "$repo/target/metal-fsr4" "$cc"
 # The bridge reads this folder at run time: the launchers and the updater take it from here.
 printf '%s\n' "$root" > "$repo/target/metal-fsr4/fsr4-root"
 case " $modes " in *" lite-rg "*) ;; *) echo "fsr4: this is the port's v3.2 release, without the reduced-grid modes (lite-rg, full-rg) of v4.7" ;; esac

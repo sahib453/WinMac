@@ -39,7 +39,7 @@ Rosetta and a finished `./setup.sh`. It
    port's own tools, inside that folder (about a minute);
 3. runs `smoke.sh` for each mode on this Mac's GPU;
 4. builds the bridge with the adapter into `target/metal-fsr4`
-   (`WINMAC_BUILD_FSR4=1 tools/macos/metal-bridge.sh`). The regular bridge in
+   (`WINMAC_BUILD_FSR4=1 tools/macos/metal-bridge/metal-bridge.sh`). The regular bridge in
    `target/metal` is not touched and needs none of this.
 
 If every model fails its check the script stops with the reason and builds

@@ -11,7 +11,7 @@ REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 # capture code are compiled into the same library as the upscaler adapter.
 fsr_stale() {
     local input
-    for input in "$REPO/tools/macos/metal-bridge.sh" "$REPO/tools/macos/fsr4/build.sh" \
+    for input in "$REPO/tools/macos/metal-bridge"/* "$REPO/tools/macos/fsr4/build"/* \
                  "$REPO/tools/metal/bridge"/dualsense*.m "$REPO/tools/metal/bridge"/*.h \
                  "$REPO/tools/metal/bridge/msc-worker.c" \
                  "$REPO/tools/metal/fg-projection/projected.h" "$REPO/tools/metal/frame-replay"/*capture.h; do
@@ -48,7 +48,7 @@ case "${WINMAC_FSR4:-0}" in
         export WINMAC_FSR4_ROOT="${WINMAC_FSR4_ROOT:-${fsr_root:-$HOME/Library/Application Support/fsr4-native-macos}}"
         ;;
 esac
-BRIDGE_DIR="${BRIDGE_DIR:-metal}"                       # a folder under target/ made by tools/macos/metal-bridge.sh
+BRIDGE_DIR="${BRIDGE_DIR:-metal}"                       # a folder under target/ made by tools/macos/metal-bridge/metal-bridge.sh
 d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
 d WINMAC_GPU metal
 d WINMAC_METAL_DLL "Z:$(echo "$REPO" | tr '/' '\\')\\target\\$BRIDGE_DIR\\x86_64-windows\\winmac_metal.dll"

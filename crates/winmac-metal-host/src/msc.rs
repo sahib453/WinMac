@@ -629,7 +629,7 @@ mod layout_check {
     /// DXC's `profile` compile of HLSL `source` (an `ms_6_5` mesh shader, say), or
     /// `None` with a note where the compiler is not there: the front end
     /// `WINMAC_HELPER_DXC` names, else `target/dxc-d3dmetal` (what
-    /// `tools/macos/dxc-d3dmetal.sh` builds and `tools/macos/winmac.sh` makes), over
+    /// `tools/macos/dxc-d3dmetal/dxc-d3dmetal.sh` builds and `tools/macos/winmac.sh` makes), over
     /// D3DMetal's `libdxcompiler` (`DXC_LIB`, else the one next to the Wine `WINE`
     /// names, else CrossOver's cache). `WINMAC_REQUIRE_MSC=1` makes a missing
     /// converter or compiler a failure, not a note.
@@ -650,7 +650,7 @@ mod layout_check {
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| root.join("target/dxc-d3dmetal"));
         if !helper.is_file() {
-            return missing("no DXC front end (WINMAC_HELPER_DXC, tools/macos/dxc-d3dmetal.sh)");
+            return missing("no DXC front end (WINMAC_HELPER_DXC, tools/macos/dxc-d3dmetal/dxc-d3dmetal.sh)");
         }
         let resources = "lib/external/D3DMetal.framework/Versions/A/Resources/libdxcompiler.dylib";
         let lib = std::env::var_os("DXC_LIB")

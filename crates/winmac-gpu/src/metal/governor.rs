@@ -9,7 +9,7 @@
 //! the budget is the working set macOS recommends for the device
 //! (`recommendedMaxWorkingSetSize`, 17.8 GiB on a 24 GB Mac) and the use is
 //! what the device has allocated (`currentAllocatedSize`), both through one
-//! new bridge call a frame (tools/macos/metal-bridge.sh, entry 20). macOS
+//! new bridge call a frame (tools/macos/metal-bridge/bridge.m, entry 20). macOS
 //! does not refuse what goes past the working set either: on a 24 GB M5 Pro
 //! two sessions froze in GPU address faults with the device at 17.7 and
 //! 17.9 GiB of 17.8.

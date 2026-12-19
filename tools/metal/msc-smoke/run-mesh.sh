@@ -20,9 +20,9 @@ if [ -z "${WINE:-}" ]; then
     [ -x "$WINE" ] || WINE="$HOME/Library/Caches/winmac-macos/target/wine-cx/bin/wine"
 fi
 OUT=${MESH_OUT:-$ROOT/target/native-mesh}; mkdir -p "$OUT"
-# DXC through the dxc-d3dmetal helper (tools/macos/dxc-d3dmetal.sh builds it) over D3DMetal's library.
+# DXC through the dxc-d3dmetal helper (tools/macos/dxc-d3dmetal/dxc-d3dmetal.sh builds it) over D3DMetal's library.
 DXC=${WINMAC_HELPER_DXC:-$ROOT/target/dxc-d3dmetal}
-[ -x "$DXC" ] || sh "$ROOT/tools/macos/dxc-d3dmetal.sh" "$DXC"
+[ -x "$DXC" ] || sh "$ROOT/tools/macos/dxc-d3dmetal/dxc-d3dmetal.sh" "$DXC"
 export DXC_LIB=${DXC_LIB:-$(dirname "$WINE")/../lib/external/D3DMetal.framework/Versions/A/Resources/libdxcompiler.dylib}
 HLSL=tools/metal/msc-probes/hlsl
 "$DXC" -T ms_6_5 -E main -Fo "$OUT/ms.dxil" "$HLSL/ms_tri.hlsl"

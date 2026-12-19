@@ -511,7 +511,7 @@ mod tests {
     // Run alone, using a dedicated Metal bridge that never opens a device.
     #[cfg(windows)]
     #[test]
-    #[ignore = "run tools/metal/bridge/test-dualsense.sh --wine"]
+    #[ignore = "run tools/metal/bridge/test-dualsense/test-dualsense.sh --wine"]
     fn scripted_pad_over_wine() {
         let metal = crate::metal::metal().expect("test Metal bridge");
         let step = |buttons, connection, packet| {
