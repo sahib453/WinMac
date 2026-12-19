@@ -1034,6 +1034,7 @@ dependencies = [
  "winmac-game",
  "winmac-gpu",
  "winmac-loader",
+ "winmac-opus",
  "winmac-pe",
  "zlib-rs",
 ]
@@ -1072,6 +1073,13 @@ version = "0.1.10"
 dependencies = [
  "windows",
  "windows-sys",
+]
+
+[[package]]
+name = "winmac-opus"
+version = "0.1.9"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
