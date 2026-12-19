@@ -111,7 +111,7 @@ pub enum Refused {
     Unaligned,
     /// The misalignment does not fit the converter's 8-bit field.
     Misalign,
-    /// Wider than the device's texture buffers, or past the buffer's end.
+    /// Width exceeds the device or `u32` limit, or the view extends past the buffer.
     Range,
 }
 
@@ -138,17 +138,18 @@ pub fn fold(
     if misalign > 0xff {
         return Err(Refused::Misalign);
     }
-    let width = misalign + u64::from(elements);
+    let width = u32::try_from(misalign + u64::from(elements)).map_err(|_| Refused::Range)?;
+    // After narrowing, width and element are both u32, so their product fits in u64.
     let end = start
-        .checked_add(width * u64::from(element))
+        .checked_add(u64::from(width) * u64::from(element))
         .ok_or(Refused::Range)?;
-    if width > max_width || end > buffer {
+    if u64::from(width) > max_width || end > buffer {
         return Err(Refused::Range);
     }
     Ok(Fold {
         offset: start,
         misalign: misalign as u32,
-        width: width as u32,
+        width,
     })
 }
 
@@ -219,6 +220,52 @@ mod tests {
         // Bytes: up to 15 elements in.
         let f = fold(31, 1, 1, 16, 1 << 28, 4096).unwrap();
         assert_eq!((f.offset, f.misalign, f.width), (16, 15, 16));
+    }
+
+    #[test]
+    fn folded_width_must_fit_u32() {
+        let max = u64::from(u32::MAX);
+        assert_eq!(
+            fold(1, 1, u32::MAX - 1, 16, max + 1, max + 1),
+            Ok(Fold { offset: 0, misalign: 1, width: u32::MAX }),
+        );
+        assert_eq!(
+            fold(1, 1, u32::MAX, 16, max + 1, max + 1),
+            Err(Refused::Range),
+        );
+    }
+
+    #[test]
+    fn byte_length_uses_the_full_u64_product() {
+        let bytes = u64::from(u32::MAX).pow(2);
+        assert_eq!(
+            fold(0, u32::MAX, u32::MAX, 1, u64::from(u32::MAX), bytes),
+            Ok(Fold { offset: 0, misalign: 0, width: u32::MAX }),
+        );
+        assert_eq!(
+            fold(0, u32::MAX, u32::MAX, 1, u64::from(u32::MAX), bytes - 1),
+            Err(Refused::Range),
+        );
+    }
+
+    #[test]
+    fn folded_range_can_end_at_u64_max_but_not_past_it() {
+        let offset = u64::MAX - 3;
+        assert_eq!(
+            fold(offset, 1, 3, 16, 1 << 28, u64::MAX),
+            Ok(Fold { offset: u64::MAX - 15, misalign: 12, width: 15 }),
+        );
+        assert_eq!(fold(offset, 1, 3, 16, 1 << 28, u64::MAX - 1), Err(Refused::Range));
+        assert_eq!(fold(offset, 1, 4, 16, 1 << 28, u64::MAX), Err(Refused::Range));
+    }
+
+    #[test]
+    fn device_width_limit_includes_the_folded_gap() {
+        assert_eq!(
+            fold(20, 4, 3, 16, 4, 32),
+            Ok(Fold { offset: 16, misalign: 1, width: 4 }),
+        );
+        assert_eq!(fold(20, 4, 4, 16, 4, 36), Err(Refused::Range));
     }
 
     #[test]
