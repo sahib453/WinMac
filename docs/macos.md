@@ -114,6 +114,10 @@ The bindings and options (`sensitivity`, `ads_sensitivity`, `invert_y`, `wheel_i
 
 The PC layout shows bound keys by default. With native DualSense input enabled, prompts follow the last device used on supported builds. Choose **Button prompts** or set `WINMAC_PROMPTS` to `playstation`, `nintendo` or `xbox` for controller icons. Prompts follow the selected style and show the logical game button after remapping.
 
+### PlayStation layout (WinMac.app only)
+
+In WinMac.app choose **Controls → Control layout → PlayStation**. It is the PC layout with the prompts fixed to PlayStation symbols: the launcher starts the game with `WINMAC_KEYMAP=pc WINMAC_PROMPTS=playstation` (`play-main-mac.sh` accepts `WINMAC_KEYMAP=playstation` and does the same). Keys, bindings and controller routing are those of the PC layout, and **Button prompts** is unavailable while it is selected. The icons are redrawn in memory as in "PlayStation button pictures" below; no game file is changed.
+
 ### Xbox layout from before PR #21 (`WINMAC_KEYMAP=xbox`)
 
 In WinMac.app choose **Controls → Control layout → Xbox (pre-PR #21)** and restart the game. This bypasses the new camera, driving and prompt hooks. The game uses its own Xbox icons and the original fixed bindings. Your custom keyboard and controller mappings stay saved for when you switch back to PC. Connected controllers use separate slots by default, so disconnect them to use the keyboard.
