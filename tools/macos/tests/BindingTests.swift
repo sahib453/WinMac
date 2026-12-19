@@ -46,6 +46,27 @@ struct BindingTests {
         let reset = try load()
         precondition(reset.customized.isEmpty && reset.values["pad_b"] == "NONE" && reset.values["jump"] == "B")
         precondition(reset.original == "sensitivity = 2\n; jump = X\n; look_behind = n\npad_b = none\n; aim_key = mouse2\n")
+        // A mixed Mac and Windows file can have duplicate bindings alongside tuning options.
+        let mixed = "move_up = T\r\nmove_up = R ; old\nmove_down = K\r\npad_b = none\nmove_left = J\nsensitivity = 2"
+        try mixed.write(to: map.file, atomically: true, encoding: .utf8)
+        map = try load()
+        map.values["move_up"] = "U"
+        map.values["move_left"] = map.defaults["move_left"]
+        try map.save()
+        let edited = try load()
+        precondition(edited.original == "move_up = T\r\nmove_up = U ; old\nmove_down = K\r\npad_b = none\n; move_left = J\nsensitivity = 2")
+        precondition(edited.values["move_up"] == "U" && edited.values["move_down"] == "K")
+        try edited.resetKeys()
+        let resetMixed = try load()
+        precondition(resetMixed.original == "; move_up = T\r\n; move_up = U ; old\n; move_down = K\r\npad_b = none\n; move_left = J\nsensitivity = 2")
+        // Preserve a bare CR and a later LF independently, even when appending a key.
+        let legacy = "jump = X\rpad_b = none\n; keep"
+        try legacy.write(to: map.file, atomically: true, encoding: .utf8)
+        map = try load()
+        map.values["move_up"] = "U"
+        try map.save()
+        let appended = try load()
+        precondition(appended.original == legacy + "\nmove_up = U")
         print("Binding editor tests passed")
     }
 }
