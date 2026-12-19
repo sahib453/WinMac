@@ -207,7 +207,7 @@ fn buffer_cache_on() -> bool {
 /// Kept buffer entries a thread holds at most: past it its cache is emptied.
 const BUFFER_CACHE_CAP: usize = 8192;
 
-/// A hasher for record keys (64 bits already spread over generation and index): one multiply.
+/// Inline buffer records carry the aligned address in their low bits.
 #[derive(Default)]
 struct KeyHasher(u64);
 
@@ -221,7 +221,10 @@ impl std::hash::Hasher for KeyHasher {
         }
     }
     fn write_u64(&mut self, n: u64) {
-        self.0 = (n ^ (n >> 29)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let h = (n ^ (n >> 29)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        // Aligned CBVs of one size in the same 512 MiB region still share low bits.
+        // Fold high bits into the low bits used for the first bucket.
+        self.0 = h ^ (h >> 32);
     }
 }
 
@@ -4576,6 +4579,24 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn aligned_buffer_records_spread_across_initial_buckets() {
+        use std::hash::BuildHasher;
+
+        let cache = KeyMap::<()>::default();
+        for stride in [256, 4096] {
+            let mut buckets = [false; 512];
+            for i in 0..256 {
+                let view = View::Constant(0x1_0000_0000 + i * stride, 256);
+                let [index, generation] = super::super::inline::words(&view, false).unwrap();
+                let key = u64::from(generation) << 32 | u64::from(index);
+                buckets[cache.hasher().hash_one(key) as usize & 511] = true;
+            }
+            // Before folding, just two buckets for 256-byte strides and one for pages.
+            assert!(buckets.into_iter().filter(|&used| used).count() >= 128, "stride {stride}");
+        }
+    }
 
     #[test]
     fn scratch_releases_every_item_and_limits_retained_capacity() {
