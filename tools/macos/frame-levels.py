@@ -7,17 +7,69 @@ held against the median of the 31 frames around it:
   bright: 10 %+ over;   black: mean under 6 % of the whole window's median.
 A flash is a run of such frames ('-v' prints one letter a frame: n, d, b, K, or '.'). 'Jumps' are frames whose mean is
 10 %+ off the frame before. The counts are those of the night entry's screen videos (flash.py), from frames instead."""
-import re, sys
+import re
+import sys
+
+FRAME_LEVELS = re.compile(r"\bframe levels\b")
+TIMESTAMP = re.compile(r" t=([0-9]+)(?=[ \t\n])")
+BATCH = re.compile(
+    r" n=([0-9]+)(?: from=[0-9]+)?"
+    r" m=([0-9]+(?:,[0-9]+)*) w=([0-9]+(?:,[0-9]+)*)[ \t]*\n"
+)
+
+
+def read_levels(log, lo, hi):
+    means, whites = [], []
+    try:
+        with open(log, encoding="utf-8", errors="replace") as stream:
+            for line_number, line in enumerate(stream, 1):
+                marker = FRAME_LEVELS.search(line)
+                if not marker:
+                    continue
+                location = f"{log}:{line_number}"
+                timestamp = TIMESTAMP.match(line, marker.end())
+                if not timestamp:
+                    sys.exit(f"{location}: invalid frame-level timestamp")
+                try:
+                    second = int(timestamp[1])
+                except ValueError:
+                    sys.exit(f"{location}: invalid frame-level timestamp")
+                if not lo <= second <= hi:
+                    continue
+
+                # The bridge ends each batch with a newline. A cut in the last
+                # number may otherwise leave the expected number of tokens.
+                batch = BATCH.fullmatch(line, timestamp.end())
+                if not batch:
+                    sys.exit(f"{location}: malformed or truncated frame-level batch")
+                try:
+                    count = int(batch[1])
+                    batch_means = [int(value) for value in batch[2].split(',')]
+                    batch_whites = [int(value) for value in batch[3].split(',')]
+                except ValueError:
+                    sys.exit(f"{location}: invalid number in frame-level batch")
+                if not 0 < count == len(batch_means) == len(batch_whites):
+                    sys.exit(
+                        f"{location}: declared {count} frames, found {len(batch_means)} means "
+                        f"and {len(batch_whites)} whites (expected a positive matching count)"
+                    )
+                # The bridge records grey levels times ten and counts pixels
+                # in a 320x180 image.
+                if max(batch_means) > 2550 or max(batch_whites) > 320 * 180:
+                    sys.exit(f"{location}: frame-level sample out of range")
+                means.extend(value / 10 for value in batch_means)
+                whites.extend(batch_whites)
+    except OSError as error:
+        sys.exit(f"cannot read {log}: {error}")
+    return means, whites
+
+
 def med(v): s = sorted(v); return s[len(s) // 2]
 args = [a for a in sys.argv[1:] if not a.startswith('-')]
 log = args[0]; lo = int(args[1]) if len(args) > 1 else 0; hi = int(args[2]) if len(args) > 2 else 1 << 62
-means, whites = [], []
-for l in open(log, errors="replace"):
-    m = re.search(r"frame levels t=(\d+) n=\d+ (?:from=\d+ )?m=([\d,]+) w=([\d,]+)", l)
-    if m and lo <= int(m.group(1)) <= hi:
-        means += [int(x) / 10 for x in m.group(2).split(',')]; whites += [int(x) for x in m.group(3).split(',')]
+means, whites = read_levels(log, lo, hi)
 n = len(means)
-if not n: sys.exit(print("no frame levels in the window"))
+if not n: sys.exit("no frame levels in the window")
 all_med = med(means); kinds = []
 for i in range(n):
     a, b = max(0, i - 15), min(n, i + 16)
