@@ -37,8 +37,9 @@ if [ -z "${WINMAC_HELPER_DXC:-}" ] && [ -f "$DXC_LIB" ]; then
     # A build product of this checkout, as its target/ holds them.
     helper="$ROOT/target/dxc-d3dmetal"
     mkdir -p "$ROOT/target"
-    if [ ! -x "$helper" ] || [ tools/macos/dxc-d3dmetal.sh -nt "$helper" ]; then
-        sh tools/macos/dxc-d3dmetal.sh "$helper" || helper=
+    if [ ! -x "$helper" ] || [ tools/macos/dxc-d3dmetal/dxc-d3dmetal.sh -nt "$helper" ] ||
+        [ tools/macos/dxc-d3dmetal/dxc-d3dmetal.cpp -nt "$helper" ]; then
+        sh tools/macos/dxc-d3dmetal/dxc-d3dmetal.sh "$helper" || helper=
     fi
     if [ -n "$helper" ]; then
         export DXC_LIB WINMAC_HELPER_DXC="$helper"

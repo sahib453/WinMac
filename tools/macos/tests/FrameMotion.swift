@@ -4,7 +4,7 @@
 import Foundation
 import Metal
 
-let bridge = try String(contentsOfFile: "tools/macos/metal-bridge.sh", encoding: .utf8)
+let bridge = try String(contentsOfFile: "tools/macos/metal-bridge/bridge/frame-generation.m", encoding: .utf8)
 let start = bridge.range(
   of: "static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)\n{")!
 let lines = bridge[start.upperBound...].components(separatedBy: "NSError *err")[0]

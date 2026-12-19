@@ -1,11 +1,11 @@
 #!/bin/sh
 set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
-bridge="$root/tools/macos/metal-bridge.sh"
+bridge="$root/tools/macos/metal-bridge/bridge"
 source_dir="$root/tools/metal/frame-replay"
 binary="$root/target/frame-replay"
 rebuild=0
-for input in "$bridge" "$0" "$source_dir/../bridge/shadow-blur.h" "$source_dir/../bridge/shadow-mask.h" "$source_dir"/*.h "$source_dir/main.m" "$source_dir"/*.metal; do
+for input in "$bridge"/*.m "$0" "$source_dir/../bridge/shadow-blur.h" "$source_dir/../bridge/shadow-mask.h" "$source_dir"/*.h "$source_dir/main.m" "$source_dir"/*.metal; do
     if [ ! -x "$binary" ] || [ "$input" -nt "$binary" ]; then
         rebuild=1
         break
@@ -18,8 +18,8 @@ if [ "$rebuild" = 1 ]; then
     {
         sed -n '/^static NSString \*const PRESENT_SOURCE =/,/^    ".*";$/p
                 /^static MTLViewport picture_viewport(/,/^}/p
-                /^static void set_picture_viewport(/,/^}/p' "$bridge"
-        sed -n '/^    static NSString \*const src =$/,/^    NSError \*err = nil;/{ /^    NSError/!p; }' "$bridge"
+                /^static void set_picture_viewport(/,/^}/p' "$bridge/picture-viewport.m"
+        sed -n '/^    static NSString \*const src =$/,/^    NSError \*err = nil;/{ /^    NSError/!p; }' "$bridge/frame-generation.m"
         embed_shader() {
             sed 's/\\/\\\\/g; s/"/\\"/g; s/^/"/; s/$/\\n"/' "$@"
         }
@@ -47,7 +47,7 @@ if [ "${1:-}" = compare-exchange ] || [ "${1:-}" = compare-ballot ]; then
     fi
     temporary=$(mktemp -d "${TMPDIR:-/tmp}/winmac-exchange.XXXXXX")
     trap 'rm -f "$temporary/convert" "$temporary"/*.metallib; rmdir "$temporary"' EXIT
-    /bin/bash "$root/tools/macos/matmul-convert.sh" "$2" "$temporary" hair "${mode#compare-}"
+    /bin/bash "$root/tools/macos/matmul-convert/matmul-convert.sh" "$2" "$temporary" hair "${mode#compare-}"
     shift 2
     WINMAC_REPLAY_METALLIB="$temporary/original.metallib" "$binary" "$mode" hair "$@"
     exit 0
@@ -64,7 +64,7 @@ if [ "${1:-}" = compare-shadow ] || [ "${1:-}" = compare-masks ]; then
     esac
     temporary=$(mktemp -d "${TMPDIR:-/tmp}/winmac-shadow.XXXXXX")
     trap 'rm -f "$temporary/convert" "$temporary/original.metallib"; rmdir "$temporary"' EXIT
-    /bin/bash "$root/tools/macos/matmul-convert.sh" "$2" "$temporary" "$3"
+    /bin/bash "$root/tools/macos/matmul-convert/matmul-convert.sh" "$2" "$temporary" "$3"
     shift 2
     WINMAC_REPLAY_METALLIB="$temporary/original.metallib" "$binary" "$mode" "$@"
     exit 0
@@ -77,7 +77,7 @@ if [ "${1:-}" = compare-dxil ] || [ "${1:-}" = compare-mixed ]; then
     if [ "$1" = compare-mixed ]; then export WINMAC_REPLAY_MIXED=1; else export WINMAC_REPLAY_MIXED=0; fi
     temporary=$(mktemp -d "${TMPDIR:-/tmp}/winmac-matrix.XXXXXX")
     trap 'rm -f "$temporary/convert" "$temporary/original.metallib"; rmdir "$temporary"' EXIT
-    /bin/bash "$root/tools/macos/matmul-convert.sh" "$2" "$temporary"
+    /bin/bash "$root/tools/macos/matmul-convert/matmul-convert.sh" "$2" "$temporary"
     shift 2
     WINMAC_REPLAY_METALLIB="$temporary/original.metallib" "$binary" compare-dxil "$@"
     exit 0

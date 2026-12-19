@@ -4,7 +4,7 @@
 //! size class too) and samples the call stacks of allocations, one every [`interval`] bytes
 //! allocated, so that the bytes each call site still holds can be told. A line every ten
 //! seconds names the sites that hold the most and those that grew the most since the last
-//! line, as `winmac.exe+0x...` addresses (`tools/macos/symbolize-profile.sh` names them).
+//! line, as `winmac.exe+0x...` addresses (`tools/macos/symbolize-profile/symbolize-profile.sh` names them).
 //! `WINMAC_HEAP_PROFILE=<KiB>` sets the sampling interval (64 KiB with `1`).
 //!
 //! Nothing here allocates on the allocator's own paths: the tables are static, and a sampled

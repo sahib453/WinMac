@@ -15,8 +15,8 @@ const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
-    // Measuring scripts (tools/macos).
-    "py",
+    // Measuring scripts (tools/macos), and the awk programs of its shell scripts.
+    "py", "awk",
     // Source patches applied to the Wine WinMac runs on (tools/macos/patches).
     "patch",
 ];
@@ -181,7 +181,17 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
             | "tools/macos/tests/Updates.swift"
             | "tools/macos/launcher/Info.plist"
     ) || (path.starts_with("tools/macos/launcher/") && ext.as_deref() == Some("swift"));
+    // The sources that a script in tools/macos compiles or runs, in the folder named after the script, and the
+    // bundle description of the controller test's stand-in application.
+    let script_source = (path.starts_with("tools/macos/")
+        && matches!(ext.as_deref(), Some("m" | "mm" | "c" | "cpp" | "h")))
+        || matches!(
+            path,
+            "tools/macos/tests/single-clamp/check.swift"
+                | "tools/metal/bridge/test-dualsense/Info.plist"
+        );
     let allowed = path == "tools/macos/prewarm-window.swift"
+        || script_source
         || readme_art
         || launcher_source
         || metal_source
@@ -351,6 +361,11 @@ mod tests {
             .is_empty()
         );
         assert!(!check("tools/other/x.m", b"int main() {}\n").is_empty());
+        assert!(check("tools/macos/metal-bridge/bridge.m", b"int main() {}\n").is_empty());
+        assert!(check("tools/macos/fsr4/build/adapter.mm", b"int main() {}\n").is_empty());
+        assert!(check("tools/macos/dxc-d3dmetal/dxc-d3dmetal.cpp", b"int main() {}\n").is_empty());
+        assert!(!check("crates/x/src/x.cpp", b"int main() {}\n").is_empty());
+        assert!(!check("tools/macos/tests/x/other.swift", b"print(1)\n").is_empty());
         assert!(
             !check("tools/metal/x.m", b"MZ\x90\0").is_empty(),
             "magic still wins"

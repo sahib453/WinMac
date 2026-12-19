@@ -32,7 +32,7 @@ Wine built with a macOS 27 SDK used to crash on macOS 26 at its first start, in 
 Every launcher ends in `tools/macos/winmac.sh`, which takes `winmac.exe`'s arguments (`config`, `gpu-check`, `run --execute <exe>`, ...). It:
 
 - uses `target/wine-cx/bin/wine` unless `WINE` is set, and stops if D3DMetal is not installed in that Wine;
-- builds a minimal DXC front end over the `libdxcompiler.dylib` that D3DMetal ships (`tools/macos/dxc-d3dmetal.sh`) and sets `WINMAC_HELPER_DXC` to it, unless you set it yourself (see "The indirect argument clamp" below);
+- builds a minimal DXC front end over the `libdxcompiler.dylib` that D3DMetal ships (`tools/macos/dxc-d3dmetal/dxc-d3dmetal.sh`) and sets `WINMAC_HELPER_DXC` to it, unless you set it yourself (see "The indirect argument clamp" below);
 - signs Wine's loader ad hoc if it has no valid signature, because macOS services that check their caller, such as the Neural Engine behind MetalFX temporal upscaling, refuse an unsigned process; an unsigned loader leaves MetalFX on its spatial scaler;
 - builds `winmac.exe` (with the `diagnostics` feature when `WINMAC_DIAGNOSTICS=1`);
 - applies a switch set from `tools/macos/sets/<name>.txt` when `WINMAC_SET=<name>` is given (a variable already set wins over the set);
@@ -43,8 +43,8 @@ Every launcher ends in `tools/macos/winmac.sh`, which takes `winmac.exe`'s argum
 ### The launchers
 
 - `tools/macos/play-main-mac.sh <exe> [winmac arguments]` sets the launcher's defaults and runs `winmac.sh run`. Each default has a comment in the script saying what it does and what it measured; any switch you set before running it wins. With `WINMAC_GPU=metal` it also sets the native Metal defaults and reads the lighting mode `RAYS` asks for: `tools/macos/rays.sh` (hardware ray tracing with `RAYS=1` or custom tracing replacements), `tools/macos/rays-compute.sh` with `RAYS=compute` (the title's own ray programs and eight bundled compute helpers), or neither with `RAYS=0` (the default without custom tracing replacements).
-- `tools/macos/repro-native.sh <exe>` sets `WINMAC_GPU=metal`, the bridge built by `tools/macos/metal-bridge.sh` into `target/metal`, and the Series S profile (`WINMAC_CONSOLE=series-x` for Series X), then calls `play-main-mac.sh`.
-- `tools/macos/bench-native.sh` and `tools/macos/score-bench.sh` time a run; see [REPRODUCE.md](REPRODUCE.md).
+- `tools/macos/repro-native.sh <exe>` sets `WINMAC_GPU=metal`, the bridge built by `tools/macos/metal-bridge/metal-bridge.sh` into `target/metal`, and the Series S profile (`WINMAC_CONSOLE=series-x` for Series X), then calls `play-main-mac.sh`.
+- `tools/macos/bench-native.sh` and `tools/macos/score-bench/score-bench.sh` time a run; see [REPRODUCE.md](REPRODUCE.md).
 
 [tuning.md](tuning.md) says which launcher to pick and what each setting trades.
 
@@ -64,7 +64,7 @@ The older GPTK cask (Wine 7.7 with the D3DMetal of GPTK 1.1) gives a working D3D
 WINEDLLOVERRIDES="d3d12,d3d12core,dxgi=b" tools/macos/test-wine.sh --workspace --no-fail-fast
 ```
 
-`test-wine.sh` builds for `x86_64-pc-windows-gnullvm` and runs the tests under this checkout's Wine (`target/wine-cx`) unless `WINE` names another. The override makes Wine load D3DMetal's `d3d12`, `d3d12core` and `dxgi`, which the GPU tests need. The xtask policy test starts git from inside Wine, so run `cargo xtask policy` natively instead. Wine lacks three network exports (`WSAConnectByList`, `GetAddrInfoExA` and `WinHttpGetProxySettingsEx`), and WinMac fails those calls cleanly. Build-script regression checks for controller support (no controller or Wine build needed): `zsh tools/macos/tests/controller-build.sh`.
+`test-wine.sh` builds for `x86_64-pc-windows-gnullvm` and runs the tests under this checkout's Wine (`target/wine-cx`) unless `WINE` names another. The override makes Wine load D3DMetal's `d3d12`, `d3d12core` and `dxgi`, which the GPU tests need. The xtask policy test starts git from inside Wine, so run `cargo xtask policy` natively instead. Wine lacks three network exports (`WSAConnectByList`, `GetAddrInfoExA` and `WinHttpGetProxySettingsEx`), and WinMac fails those calls cleanly. Build-script regression checks for controller support (no controller or Wine build needed): `zsh tools/macos/tests/controller-build/controller-build.sh`.
 
 ## Controls
 
@@ -184,7 +184,7 @@ is a local text file of normalized peak amplitudes, one per line. All waveforms 
 Build both halves of the bridge together (ABI 33). With the controller paired in macOS or attached by USB, run
 
 ```bash
-sh tools/macos/metal-bridge.sh target/metal /opt/homebrew/bin/x86_64-w64-mingw32-gcc
+sh tools/macos/metal-bridge/metal-bridge.sh target/metal /opt/homebrew/bin/x86_64-w64-mingw32-gcc
 WINMAC_DUALSENSE=1 tools/macos/repro-native.sh "$GAME"
 ```
 
@@ -216,13 +216,13 @@ hold a request for up to four poll intervals (about 33 ms) from the original wri
 bridge discards any pending effect on focus loss or disconnect. This option leaves trigger
 levels and the strength of each pulse unchanged. It cannot supply effects absent from GameInput.
 
-Run `tools/metal/bridge/test-dualsense.sh` for the Mac and Rosetta synthetic tests. Add `--live` for a
+Run `tools/metal/bridge/test-dualsense/test-dualsense.sh` for the Mac and Rosetta synthetic tests. Add `--live` for a
 60-second interactive check outside Wine. Squeeze each trigger separately for light feedback. Options
 exits. In play, check one press per button, touchpad click, Create + Options, focus loss, disconnect and
 reconnect on both USB and Bluetooth. Check that vibration stops on exit. No performance or hardware
 compatibility claim is made from the synthetic tests.
 
-Run `tools/metal/bridge/test-dualsense.sh --wine` after setup to exercise the Windows to Mac
+Run `tools/metal/bridge/test-dualsense/test-dualsense.sh --wine` after setup to exercise the Windows to Mac
 controller interface without a game or controller. It builds a separate scripted bridge in
 `target/metal-dualsense-test`. The test checks vehicle changes, F10 map interruptions, light
 events, stereo haptic samples, mute, stale buffers and 64 reconnects. It runs the audio
@@ -279,7 +279,7 @@ push through to full throttle. Exit the car, switch focus and reconnect the cont
 stuck resistance after each transition. Repeat over USB and Bluetooth. The automated tests use a
 simulated trigger and cannot measure physical force or verify driving behaviour.
 
-To check just the controller, quit the game and run `tools/metal/bridge/test-dualsense.sh --live-notch`.
+To check just the controller, quit the game and run `tools/metal/bridge/test-dualsense/test-dualsense.sh --live-notch`.
 This opens a temporary Mac app. Click **Start test** and keep its window in front. Switching apps
 pauses the timer and releases R2. The launcher saves the log under `target/controller-tests`.
 Pull R2 slowly, releasing it fully between trials. Try R2 alone, then with Cross held (the vehicle
@@ -433,7 +433,7 @@ For a measurement without playback, select **Trace only** or set
 and buffer counts, without opening audio output or saving samples. A stored F10 choice
 overrides the launch mode. Choose **Default** in F10 to follow the launcher.
 
-Run `tools/metal/bridge/test-dualsense.sh --probe-usb` to check the device format without
+Run `tools/metal/bridge/test-dualsense/test-dualsense.sh --probe-usb` to check the device format without
 playing anything. With the game closed, `--probe-usb-output` also queues about 200 ms
 of silence. It checks that the output callback runs and closes the stream. Both the probe
 and the live USB path disable and verify all input streams for their own callback before
@@ -535,7 +535,7 @@ This is opt-in on the supported Series build. Setup and the launcher updater bui
 speaker bridge alongside the standard bridge. For a manual developer build, run
 
 ```sh
-sh tools/macos/metal-bridge.sh target/metal-speaker-trial /opt/homebrew/bin/x86_64-w64-mingw32-gcc --speaker-trial
+sh tools/macos/metal-bridge/metal-bridge.sh target/metal-speaker-trial /opt/homebrew/bin/x86_64-w64-mingw32-gcc --speaker-trial
 bash "Build Launcher.command"
 ```
 

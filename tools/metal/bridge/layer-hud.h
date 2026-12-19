@@ -1,5 +1,5 @@
 // The Metal layer on a window (make_layer) and the FPS overlay's numbers (fill_fps_hud), moved unchanged
-// out of tools/macos/metal-bridge.sh to keep that file under the repository's 512 KiB limit.
+// out of tools/macos/metal-bridge/bridge.m to keep that file under the repository's 512 KiB limit.
 // Included once, at the same place, inside the bridge source.
 
 #include <notify.h>

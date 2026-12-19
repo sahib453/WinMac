@@ -16,10 +16,10 @@ How WinMac is worked on. Mac details are in [docs/macos.md](docs/macos.md); the 
 ./setup.sh                    # first time: Wine, D3DMetal, WinMac
 cargo test --workspace        # native tests
 WINEDLLOVERRIDES="d3d12,d3d12core,dxgi=b" tools/macos/test-wine.sh --workspace --no-fail-fast   # GPU tests under Wine
-sh tools/macos/metal-bridge.sh target/metal <x86_64-w64-mingw32 compiler>                       # the Metal bridge
+sh tools/macos/metal-bridge/metal-bridge.sh target/metal <x86_64-w64-mingw32 compiler>                       # the Metal bridge
 ```
 
-Rebuild the Metal bridge after any change to `tools/macos/metal-bridge.sh`, including a field added to an argument struct: a stale bridge reads the wrong fields and input or rendering breaks.
+Rebuild the Metal bridge after any change in `tools/macos/metal-bridge/` (the build script, `bridge.m` and its parts in `bridge/`, the bridge's source), including a field added to an argument struct: a stale bridge reads the wrong fields and input or rendering breaks.
 
 `WINMAC_DIAGNOSTICS=1 tools/macos/winmac.sh ...` builds with the debugging switches (logs, frame capture).
 

@@ -1,0 +1,175 @@
+// Clamping indirect records on the GPU before they run.
+// One of the parts of ../bridge.m, which includes them all as one compiled unit.
+
+// Indirect records are clamped on the GPU before they run, as the D3D12
+// path clamps them (src/indirect-clamp.hlsl, the same rules): vertex and
+// index counts to 2^24, instances to 2^26 vertex instances, groups to
+// 65,535 a dimension (x up to `widest`) and 2^20 a dispatch, mesh
+// dispatches one-dimensional, and a budget of 2^27 vertex instances or
+// threads per command buffer past which records run empty. Records past
+// the count run empty too. The clamped records go to the command buffer's
+// scratch, 20 bytes each (a budget word first); indirect draws are clamped
+// before their render pass, so that nothing comes between its draws.
+static const char *CLAMP_SOURCE =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "static uint clamped(device const uint *a, device uint *d, uint kind, uint widest, uint vertices) {\n"
+    "    if (kind <= 1 || kind >= 4) {\n"
+    "        uint indexed = (kind == 1 || kind == 5) ? 1u : 0u;\n"
+    "        uint count = min(a[0], 1u << 24);\n"
+    "        uint instances = min(a[1], (1u << 26) / max(count, 1u));\n"
+    "        d[0] = count; d[1] = instances; d[2] = a[2]; d[3] = a[3]; d[4] = indexed ? a[4] : 0;\n"
+    "        if (kind >= 4) {\n"
+    "            uint gx = (count && instances && vertices) ? (count + vertices - 1u) / vertices : 0u;\n"
+    "            d[5] = gx; d[6] = gx ? instances : 0u; d[7] = gx ? 1u : 0u;\n"
+    "        }\n"
+    "        return count * instances;\n"
+    "    }\n"
+    "    uint3 g = uint3(a[0], a[1], a[2]);\n"
+    "    if (kind == 2) {\n"
+    "        g = uint3(g.x <= widest ? g.x : 65535u, min(g.y, 65535u), min(g.z, 65535u));\n"
+    "        if ((g.y != 0 && g.x > (1u << 20) / g.y) || (g.z != 0 && g.x * g.y > (1u << 20) / g.z)) g = uint3(0);\n"
+    "    } else {\n"
+    "#ifdef MESH_N00\n"
+    "        g = uint3(min(g.x, 65535u), g.x ? 1u : min(g.y, 1u), g.x ? 1u : min(g.z, 1u));\n"
+    "#else\n"
+    "        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));\n"
+    "#endif\n"
+    "    }\n"
+    "    d[0] = g.x; d[1] = g.y; d[2] = g.z; d[3] = 0; d[4] = 0;\n"
+    "    return g.x * g.y * g.z * (kind == 2 ? 64u : 128u);\n"
+    "}\n"
+    "struct ClampJob {\n"
+    "    ulong in_gpu;\n"
+    "    ulong count_gpu;\n"
+    "    uint out_off, kind, stride, records, counted, widest, vertices, _pad;\n"
+    "};\n"
+    "kernel void clamp_batch(device const ClampJob *jobs [[buffer(0)]], device atomic_uint *budget [[buffer(1)]],\n"
+    "                        device uchar *dest_base [[buffer(2)]], uint tg [[threadgroup_position_in_grid]],\n"
+    "                        uint lane [[thread_index_in_threadgroup]]) {\n"
+    "    ClampJob r = jobs[tg];\n"
+    "    device const uchar *args = (device const uchar *)r.in_gpu;\n"
+    "    device const uint *count = (device const uint *)r.count_gpu;\n"
+    "    device uint *dest = (device uint *)(dest_base + r.out_off);\n"
+    "    threadgroup uint costs[64];\n"
+    "    uint walked = r.counted ? min(r.records, count[0]) : r.records;\n"
+    "    uint words = r.kind >= 4 ? 8u : 5u;\n"
+    "#ifdef FAST_SINGLE_RECORD\n"
+    "    // A single record needs no threadgroup scratch exchange or prefix walk.\n"
+    "    if (r.records == 1u) {\n"
+    "        if (lane != 0u) return;\n"
+    "        if (!walked) {\n"
+    "            for (uint j = 0; j < words; j++) dest[j] = 0;\n"
+    "            return;\n"
+    "        }\n"
+    "        uint cost = clamped((device const uint *)args, dest, r.kind, r.widest, r.vertices);\n"
+    "        if (cost) {\n"
+    "            uint used = atomic_load_explicit(budget, memory_order_relaxed);\n"
+    "            if (cost <= (1u << 27) - min(used, 1u << 27)) {\n"
+    "                atomic_fetch_add_explicit(budget, cost, memory_order_relaxed);\n"
+    "            } else {\n"
+    "                dest[0] = 0;\n"
+    "                if (r.kind >= 4) { dest[5] = 0; dest[6] = 0; dest[7] = 0; }\n"
+    "            }\n"
+    "        }\n"
+    "        return;\n"
+    "    }\n"
+    "#endif\n"
+    "    for (uint tile = 0; tile < (r.records + 63) / 64; tile++) {\n"
+    "        uint record = tile * 64 + lane;\n"
+    "        device uint *d = dest + record * words;\n"
+    "        uint cost = 0;\n"
+    "        if (record < walked) cost = clamped((device const uint *)(args + record * r.stride), d, r.kind, r.widest, r.vertices);\n"
+    "        else if (record < r.records) {\n"
+    "            for (uint j = 0; j < words; j++) d[j] = 0;\n"
+    "        }\n"
+    "        costs[lane] = cost;\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        if (lane == 0 && tile * 64 < walked) {\n"
+    "            uint used = atomic_load_explicit(budget, memory_order_relaxed);\n"
+    "            uint left = (1u << 27) - min(used, 1u << 27);\n"
+    "            uint spent = 0;\n"
+    "            for (uint i = 0; i < 64; i++) {\n"
+    "                if (costs[i] > left) { costs[i] = 0xffffffffu; left = 0; } else { left -= costs[i]; spent += costs[i]; }\n"
+    "            }\n"
+    "            if (spent) atomic_fetch_add_explicit(budget, spent, memory_order_relaxed);\n"
+    "        }\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        if (costs[lane] == 0xffffffffu) {\n"
+    "            d[0] = 0;\n"
+    "            if (r.kind >= 4) { d[5] = 0; d[6] = 0; d[7] = 0; }\n"
+    "        }\n"
+    "    }\n"
+    "}\n";
+
+static id<MTLComputePipelineState> clamp_batch_pipeline(void)
+{
+    static id<MTLComputePipelineState> made;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSError *e = nil;
+        // WINMAC_METAL_MESH_N00=1: a mesh record whose first
+        // count is not zero runs as (n, 1, 1). The title writes such records as (n, 0, 0), which the clamp of the other two
+        // counts to at most 1 left at no groups at all: the sand next to the camera drew black. (0, y, z) stays empty.
+        MTLCompileOptions *co = nil;
+        const char *n00 = getenv("WINMAC_METAL_MESH_N00");
+        const char *fast = getenv("WINMAC_METAL_SINGLE_CLAMP");
+        NSMutableDictionary *macros = [NSMutableDictionary dictionary];
+        if (fast && !strcmp(fast, "1")) macros[@"FAST_SINGLE_RECORD"] = @1;
+        if (n00 && atoi(n00)) {
+            macros[@"MESH_N00"] = @1;
+            fprintf(stderr, "winmac_metal: mesh records (n, 0, 0) run as (n, 1, 1) (WINMAC_METAL_MESH_N00)\n");
+        }
+        if (macros.count) {
+            co = [MTLCompileOptions new];
+            co.preprocessorMacros = macros;
+        }
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:CLAMP_SOURCE] options:co error:&e];
+        id<MTLFunction> f = [l newFunctionWithName:@"clamp_batch"];
+        made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
+        if (!made) fprintf(stderr, "winmac_metal: indirect clamp did not build: %s\n", e.localizedDescription.UTF8String ?: "?");
+    });
+    return made;
+}
+
+struct clamp_job {
+    u64 in_gpu;
+    u64 count_gpu;
+    uint32_t out_off, kind, stride, records, counted, widest, vertices, _pad;
+};
+_Static_assert(sizeof(struct clamp_job) == 48, "clamp_job must match MSL ClampJob (48 bytes)");
+
+// Keep the sizing pass and the encoder on the same direct path. The input
+// starts at the first operand after the K_INDIRECT header.
+static inline int direct_dispatch(const u64 *o, int mode)
+{
+    return mode > 0 && o[0] == 2 && o[1] && o[4] == 1 && !o[5];
+}
+
+enum indirect_fence { IND_NONE, IND_BARRIER, IND_SWITCH };
+static inline enum indirect_fence indirect_fence_for(int mode, int barrier, int changed, u64 previous, u64 buffer)
+{
+    if (mode != 2 && mode != 3 && mode != 4) return IND_NONE;
+    if (barrier) return IND_BARRIER;
+    if (changed && (mode == 2 || (mode == 4 && previous != buffer))) return IND_SWITCH;
+    return IND_NONE;
+}
+
+static inline u64 clamp_bytes(const u64 *o, int mode)
+{
+    if (direct_dispatch(o, mode)) return 0;
+    u64 stride = o[0] >= 4 ? 32 : 20;
+    return ((o[4] * stride + 15) & ~15ull) + sizeof(struct clamp_job);
+}
+
+// Dispatches `n_jobs` clamp_job entries written at `scratch + jobs_off`.
+static void dispatch_clamp_batch(id<MTLComputeCommandEncoder> compute, id<MTLBuffer> scratch, u64 jobs_off, u64 n_jobs)
+{
+    id<MTLComputePipelineState> p = clamp_batch_pipeline();
+    if (!p || !scratch || !n_jobs) return;
+    [compute setComputePipelineState:p];
+    [compute setBuffer:scratch offset:jobs_off atIndex:0];
+    [compute setBuffer:scratch offset:0 atIndex:1];
+    [compute setBuffer:scratch offset:0 atIndex:2];
+    [compute dispatchThreadgroups:MTLSizeMake(n_jobs, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+}
