@@ -946,6 +946,29 @@ fn gpu_written_single_record_uncounted_indirect_dispatch_in_one_submission() {
     m.release(consumer.handle);
 }
 
+// The shared event may wake wait() before Metal's completion handler adds
+// the GPU duration. Drain that sample before taking the next baseline.
+fn gpu_sample_ns(before: u64, mut read: impl FnMut() -> u64) -> u64 {
+    let start = Instant::now();
+    loop {
+        let total = read();
+        if total > before {
+            return total - before;
+        }
+        assert!(start.elapsed() < Duration::from_secs(1), "no GPU timing after completion");
+        std::thread::sleep(Duration::from_micros(30));
+    }
+}
+
+#[test]
+fn delayed_gpu_times_stay_with_their_submission() {
+    let mut totals = [17, 17, 25, 25, 30].into_iter();
+    let mut read = || totals.next().unwrap();
+    assert_eq!(gpu_sample_ns(17, &mut read), 8);
+    assert_eq!(gpu_sample_ns(25, &mut read), 5);
+    assert_eq!(gpu_sample_ns(30, || 34), 4);
+}
+
 /// Compare WINMAC_METAL_DIRECT_INDIRECT_COMPUTE modes in separate processes.
 /// Each producer writes three valid records. Independent consumers alternate
 /// pipelines on those same arguments without an intervening barrier.
@@ -985,7 +1008,7 @@ fn indirect_pipeline_switch_cost() {
         let serial = m.submit(&mut list).expect("submit");
         assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
         let elapsed = start.elapsed();
-        let gpu = GPU_NS.load(Ordering::Relaxed) - before;
+        let gpu = gpu_sample_ns(before, || GPU_NS.load(Ordering::Relaxed));
         assert_eq!(m.errors(), errors);
         for batch in 0..32 {
             assert_eq!(memory.words()[batch * 256 + 128], 36, "batch {batch}, iteration {iteration}");
