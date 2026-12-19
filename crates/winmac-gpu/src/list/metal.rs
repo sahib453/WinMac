@@ -2447,6 +2447,7 @@ pub(crate) fn spatial_upscale(list: This, src: This, dst: This, input: [u32; 2],
     {
         return false;
     }
+    crate::mip_bias::set_scale(Some(input[0] as f32 / output[0] as f32));
     with(list, |r| {
         r.flush_clears_for(src);
         r.flush_clears_for(dst);
@@ -2480,6 +2481,7 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
     {
         return false;
     }
+    crate::mip_bias::set_scale(Some(desc.input_size[0] as f32 / desc.output_size[0] as f32));
     let opt_tex = |p: This| (!p.is_null() && crate::resource::is_resource(p)).then(|| crate::metal::texture::texture(p)).flatten();
     let depth = opt_tex(desc.depth);
     let motion = opt_tex(desc.motion);
