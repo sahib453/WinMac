@@ -681,6 +681,10 @@ With the patch, a failed address asks `mach_vm_region` for the mapping in the wa
 
 `WINMAC_WINE_ADDR=1` (off by default, not measured on a Mac) avoids those scans on an unpatched Wine as well: under Wine `xmem::low_guards` leaves 2.75 GiB of bottom-up slack below 4 GiB (keeping the top ~1 GiB below 4 GiB reserved for 32-bit `XMemVirtualAlloc` requests; `WINMAC_LOW_GUARDS=0` disables the low-address guards), and DirectStorage's whole-section and fallback `xmem` views ask for addresses at or above 2 TiB through `MapViewOfFile3`.
 
+### `setupapi-devinst-lock.patch`: a crash when a controller appears
+
+Wine's setupapi keeps its table of device ids without a lock. Both XInput modules enumerate from threads of their own, so when a controller first appeared one could read the table while the other was making it, and the game ended with `0xc0000005` in `setupapi.dll`. The patch puts a lock around the table. With 24 threads enumerating at once in a fresh process, 6 of 48 processes ended before and 0 of 48 after (M5 Pro, macOS 27.0.1).
+
 ### `coreaudio-follow-default-output.patch`: sound follows the default output
 
 CrossOver's `winecoreaudio.drv` opens each playback stream on the output device that was the default when the stream started (`kAudioUnitSubType_HALOutput` pinned to that `AudioDeviceID`). Plugging in or taking out EarPods, connecting AirPods, or picking another output in Control Center then leaves the title playing to the old device, or to none, until it is restarted. With the patch a playback stream opened on the default device uses `kAudioUnitSubType_DefaultOutput`, which CoreAudio moves to the new default device and resamples on its own; the stream's latency, stream and volume queries ask the unit which device it is on now. `WINMAC_AUDIO_FOLLOW_DEFAULT=0` gives the pinned behaviour back.

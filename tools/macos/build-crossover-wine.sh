@@ -88,21 +88,34 @@ fi
 # An installed Wine has D3DMetal's DLLs copied over Wine's own, and make
 # install would put Wine's back. Rebuild the server and the ntdll, HID bus and
 # CoreAudio Unix libraries, which D3DMetal does not replace. Patches must
-# still touch only the server, ntdll and the CoreAudio driver; the HID bus
+# still touch only the server, ntdll, setupapi and the CoreAudio driver; the HID bus
 # rebuild adds SDL2 support.
 installed=0
 if [[ -x $PREFIX/bin/wine ]]; then
   installed=1
   outside=($(grep -h '^+++ ' "${PATCHES[@]}" /dev/null | awk '{sub(/^b\//, "", $2); print $2}' |
-    grep -v -e '^server/' -e '^dlls/ntdll/unix/' -e '^dlls/winebus.sys/unixlib.h$' -e '^dlls/winecoreaudio\.drv/coreaudio\.c$' || true))
+    grep -v -e '^server/' -e '^dlls/ntdll/unix/' -e '^dlls/winebus.sys/unixlib.h$' -e '^dlls/winecoreaudio\.drv/coreaudio\.c$' -e '^dlls/setupapi/' || true))
   (( ${#outside} == 0 )) || { echo "the patches change ${outside[*]}: remove $PREFIX and build Wine again" >&2; exit 1; }
 fi
 
-# Each patch goes in once: one that already reverses cleanly is in. A patch
-# is applied only after a dry run shows all of it applies, and one that
-# neither applies nor reverses stops the build.
+# Each patch goes in once. Several change the same file, so one that is in no
+# longer reverses cleanly once a later one is in too. On a copy of the files
+# they change, the patches are taken out from the last to the first: those that
+# come out are in. The rest are applied after a dry run shows all of a patch
+# applies, and one that does not stops the build.
+undo="$(mktemp -d)"
+grep -h '^+++ ' "${PATCHES[@]}" /dev/null | awk '{sub(/^b\//, "", $2); print $2}' | sort -u | while read -r f; do
+  [[ ! -f $SRC/$f ]] || { mkdir -p "$undo/${f:h}"; cp "$SRC/$f" "$undo/$f"; }
+done
+applied=()
+for p in ${(Oa)PATCHES}; do
+  patch -d "$undo" -p1 -R -f -s --dry-run < "$p" > /dev/null 2>&1 || continue
+  patch -d "$undo" -p1 -R -f -s < "$p"
+  applied+=("$p")
+done
+rm -rf "$undo"
 for p in $PATCHES; do
-  patch -d "$SRC" -p1 -R -f -s --dry-run < "$p" > /dev/null 2>&1 && continue
+  (( ${applied[(Ie)$p]} )) && continue
   patch -d "$SRC" -p1 -f -s --dry-run < "$p" > /dev/null 2>&1 || { echo "${p:t} does not apply to CrossOver $VERSION" >&2; exit 1; }
   echo "applying ${p:t}"
   patch -d "$SRC" -p1 -f -s < "$p"
@@ -134,9 +147,10 @@ if [[ ! -f Makefile ]] || ! grep -q '^#define SONAME_LIBSDL2 ' include/config.h 
   grep -q '^#define SONAME_LIBSDL2 ' include/config.h || { echo "configure did not find SDL2 in $DEPS, see $OBJ/configure.log" >&2; exit 1; }
 fi
 if (( installed )); then
-  echo "rebuilding the server, ntdll, HID bus and CoreAudio of the installed CrossOver Wine"
+  echo "rebuilding the server, ntdll, setupapi, HID bus and CoreAudio of the installed CrossOver Wine"
   x86 make -j"$(sysctl -n hw.ncpu)" server/wineserver dlls/ntdll/ntdll.so \
-    dlls/winebus.sys/winebus.so dlls/winecoreaudio.drv/winecoreaudio.so > make.log 2>&1 || {
+    dlls/winebus.sys/winebus.so dlls/winecoreaudio.drv/winecoreaudio.so \
+    dlls/setupapi/x86_64-windows/setupapi.dll > make.log 2>&1 || {
       grep -E 'error:|\*\*\*' make.log | grep -v Wno-error | head -5
       exit 1
     }
@@ -144,6 +158,7 @@ if (( installed )); then
   install -m 755 dlls/ntdll/ntdll.so "$PREFIX/lib/wine/x86_64-unix/ntdll.so"
   install -m 755 dlls/winebus.sys/winebus.so "$PREFIX/lib/wine/x86_64-unix/winebus.so"
   install -m 755 dlls/winecoreaudio.drv/winecoreaudio.so "$PREFIX/lib/wine/x86_64-unix/winecoreaudio.so"
+  install -m 644 dlls/setupapi/x86_64-windows/setupapi.dll "$PREFIX/lib/wine/x86_64-windows/setupapi.dll"
   # Replace the inode so Rosetta cannot retain an old cached code signature.
   install -m 755 "$DEPS/lib/libSDL2-2.0.0.dylib" "$PREFIX/lib/"
 else
