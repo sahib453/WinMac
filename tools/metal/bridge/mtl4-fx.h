@@ -506,7 +506,7 @@ static BOOL fg_project_encode_mtl4(
     FGProjectParams args = {
         (uint32_t)w, (uint32_t)h, (uint32_t)outW, (uint32_t)outH,
         sx, sy, (uint32_t)reverse, valid ? 1u : 0u,
-        focal, 1.0f / focal, (float)(outW * h) / (float)(outH * w), 0
+        focal, 1.0f / focal, (float)(outW * h) / (float)(outH * w), 0.5f
     };
 
     id<MTL4ComputeCommandEncoder> ce = [cb_fg4 computeCommandEncoder];
