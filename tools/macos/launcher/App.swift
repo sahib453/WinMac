@@ -50,6 +50,7 @@ struct Launcher: View {
     @ObservedObject var updater: Updater
     @State private var page = Page.play
     @State private var warn = false
+    @State private var memory: MemoryCheck?
     @State private var reset = false
     @State private var search = ""
     @State private var copied = false
@@ -183,10 +184,10 @@ struct Launcher: View {
         .alert("WinMac Updates", isPresented: Binding(get: { updater.notice != nil }, set: { if !$0 { updater.notice = nil } })) {
             Button("OK", role: .cancel) {}
         } message: { Text(updater.notice ?? "") }
-        .alert("Shader warm-up", isPresented: $warn) {
+        .alert(memory?.warning == nil ? "Shader warm-up" : "Low memory", isPresented: $warn) {
             Button("Cancel", role: .cancel) {}
             Button("Start game") { s.start() }
-        } message: { Text(shaderAdvice) }
+        } message: { Text([memory?.warning, shaderAdvice].compactMap { $0 }.joined(separator: "\n\n")) }
         .alert("WinMac", isPresented: Binding(get: { s.error != nil }, set: { if !$0 { s.error = nil } })) {
             Button("View session") { page = .session }
             Button("OK", role: .cancel) {}
@@ -263,7 +264,7 @@ struct Launcher: View {
                         else if s.needsSetup { page = .system }
                         else if s.settings.exe.isEmpty { s.choose("exe") }
                         else if let issue = s.settings.problem(root: root) { s.error = issue }
-                        else { warn = true }
+                        else { memory = MemoryCheck.now(); warn = true }
                     } label: {
                         Label(s.running ? "View session" : s.needsSetup ? "Set up WinMac" : s.settings.exe.isEmpty ? "Choose .exe" : "Play game",
                               systemImage: s.running ? "waveform" : s.settings.exe.isEmpty ? "folder.fill" : "play.fill")
@@ -271,6 +272,16 @@ struct Launcher: View {
                     if !s.settings.exe.isEmpty { Button("Change game") { s.choose("exe") }.buttonStyle(.plain) }
                 }.padding(.top, 6)
             }.padding(26).frame(maxWidth: .infinity, alignment: .leading).background(Skyline()).clipShape(RoundedRectangle(cornerRadius: 18))
+            .task {
+                // Docker, browsers and editors left open take the memory the game needs; checked while this page shows.
+                while !Task.isCancelled {
+                    if !s.running { memory = MemoryCheck.now() }
+                    try? await Task.sleep(for: .seconds(10))
+                }
+            }
+            if !s.running, let text = memory?.warning {
+                Label(text, systemImage: "memorychip").foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
             if s.settings.values["WINMAC_SETTINGS_MENU"] != "0" {
                 Label("Press F10 (or fn + F10) in game to change quick settings.", systemImage: "keyboard")
                     .foregroundStyle(mint)

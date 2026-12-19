@@ -882,3 +882,116 @@ struct LaunchProfile {
         return settings
     }
 }
+
+/// What else holds the Mac's memory before a start. In the world the game holds about 12 GB (Series S at Quality,
+/// a 16 GB M6: the counter's RAM 12.5 to 12.7 GB). With far less available, macOS swaps while it plays: a run on that
+/// Mac with a Docker VM and editors open had frames of 2.6 to 10 s and 8.5 GB in swap. The Play page and the start
+/// dialog name the largest holders, so they can be quit first.
+struct MemoryCheck: Equatable {
+    struct Holder: Equatable {
+        let name: String
+        let bytes: UInt64
+    }
+
+    /// Physical memory, and what macOS could hand the game without swapping: all of it less app memory, wired memory
+    /// and the compressor's pages, as Activity Monitor counts them (file cache counts as available).
+    let physical: UInt64
+    let available: UInt64
+    /// Apps by footprint, largest first, helpers counted with their app; virtual machines under the app running them.
+    let holders: [Holder]
+
+    /// What a session in the world holds.
+    static let need: UInt64 = 12 << 30
+    /// Less than this available is worth saying: some of the rest macOS can still compress or drop.
+    static let enough: UInt64 = 10 << 30
+    /// Holders smaller than this are not named.
+    static let named: UInt64 = 512 << 20
+
+    static func gb(_ bytes: UInt64) -> String { String(format: "%.1f GB", Double(bytes) / 1_073_741_824) }
+
+    /// The warning for the Play page and the start dialog: `nil` with enough memory available, and with nothing large
+    /// to quit (on a Mac with only the system running the warning would ask for nothing that can be done).
+    var warning: String? {
+        let big = holders.filter { $0.bytes >= Self.named }.prefix(3)
+        guard available < Self.enough, !big.isEmpty else { return nil }
+        return "Only \(Self.gb(available)) of \(physical >> 30) GB memory is free, and the game uses about \(Self.gb(Self.need)). "
+            + "Using the most: " + big.map { "\($0.name) \(Self.gb($0.bytes))" }.joined(separator: ", ") + ". "
+            + "Quit what you can before playing: short of memory, macOS swaps and the game freezes for seconds at a time."
+    }
+
+    /// Apps that run their Linux or other virtual machine in Apple's virtualization service.
+    static let machineHosts: Set = ["Docker", "OrbStack", "Rancher Desktop", "Podman Desktop", "UTM", "Parallels Desktop",
+                                    "VMware Fusion", "limactl", "colima"]
+
+    /// The app a process belongs to, by its executable's path: the outermost `.app` bundle's name, else the file's
+    /// own name. Web pages Safari and other apps show run in WebKit's own processes. `nil` for the system's other
+    /// processes, which cannot be quit.
+    static func holderName(path: String) -> String? {
+        if path.contains("com.apple.WebKit.WebContent") { return "Web pages (Safari or other apps)" }
+        for prefix in ["/System/", "/usr/", "/bin/", "/sbin/", "/Library/Apple/"] where path.hasPrefix(prefix) {
+            return nil
+        }
+        let parts = path.split(separator: "/")
+        if let app = parts.first(where: { $0.hasSuffix(".app") }) { return String(app.dropLast(4)) }
+        return parts.last.map(String.init)
+    }
+
+    /// Sums footprints of `(path, bytes)` processes into holders, largest first. Apple's virtualization service is
+    /// counted with the one app running virtual machines (Docker Desktop's Linux VM is most of its memory), else
+    /// on its own.
+    static func holders(of processes: [(path: String, bytes: UInt64)]) -> [Holder] {
+        var sums: [String: UInt64] = [:]
+        var machines: UInt64 = 0
+        for (path, bytes) in processes {
+            if path.contains("com.apple.Virtualization.VirtualMachine") { machines += bytes; continue }
+            guard let name = holderName(path: path) else { continue }
+            sums[name, default: 0] += bytes
+        }
+        if machines > 0 {
+            let hosts = sums.keys.filter(machineHosts.contains)
+            sums[hosts.count == 1 ? hosts[0] : "Virtual machines", default: 0] += machines
+        }
+        return sums.map { Holder(name: $0.key, bytes: $0.value) }.sorted { $0.bytes != $1.bytes ? $0.bytes > $1.bytes : $0.name < $1.name }
+    }
+
+    /// The figures now. Reads the VM statistics and every process this user may look at (others are skipped).
+    static func now() -> MemoryCheck {
+        let physical = ProcessInfo.processInfo.physicalMemory
+        return MemoryCheck(physical: physical, available: availableNow(physical: physical) ?? physical, holders: holders(of: processesNow()))
+    }
+
+    private static let host = mach_host_self()
+
+    static func availableNow(physical: UInt64) -> UInt64? {
+        var stats = vm_statistics64()
+        var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride)
+        let result = withUnsafeMutablePointer(to: &stats) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { host_statistics64(host, HOST_VM_INFO64, $0, &count) }
+        }
+        guard result == KERN_SUCCESS else { return nil }
+        let internalPages = UInt64(stats.internal_page_count)
+        let appPages = internalPages - min(internalPages, UInt64(stats.purgeable_count))
+        let held = (appPages + UInt64(stats.wire_count) + UInt64(stats.compressor_page_count)) * UInt64(getpagesize())
+        return physical > held ? physical - held : 0
+    }
+
+    static func processesNow() -> [(path: String, bytes: UInt64)] {
+        let count = proc_listallpids(nil, 0)
+        guard count > 0 else { return [] }
+        var pids = [pid_t](repeating: 0, count: Int(count) + 64)
+        let listed = pids.withUnsafeMutableBytes { proc_listallpids($0.baseAddress, Int32($0.count)) }
+        guard listed > 0 else { return [] }
+        let me = getpid()
+        var path = [CChar](repeating: 0, count: 4096)
+        var found: [(path: String, bytes: UInt64)] = []
+        for pid in pids.prefix(Int(listed)) where pid > 0 && pid != me {
+            var usage = rusage_info_v2()
+            let read = withUnsafeMutablePointer(to: &usage) {
+                $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V2, $0) }
+            }
+            guard read == 0, proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { continue }
+            found.append((String(cString: path), usage.ri_phys_footprint))
+        }
+        return found
+    }
+}
