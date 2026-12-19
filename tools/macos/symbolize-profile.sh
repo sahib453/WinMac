@@ -20,13 +20,23 @@ llvm=${LLVM_BIN:-/opt/homebrew/opt/llvm/bin}
 [[ -f $exe ]] || { print -u2 "symbolize-profile.sh: no $exe"; exit 2; }
 [[ -f $report ]] || { print -u2 "symbolize-profile.sh: no $report"; exit 2; }
 
-base=$("$llvm/llvm-readobj" --file-headers "$exe" | awk '/ImageBase:/ {print $2; exit}')
 pattern="${module//./\\.}\\+0x[0-9a-fA-F]+"
-rvas=(${(u)${(f)"$(grep -aoE "$pattern" "$report" | sed "s/^.*+//")"}})
+matches=$(grep -aoE "$pattern" "$report") || { rc=$?; (( rc == 1 )) || exit "$rc"; }
+rvas=(${(u)${(f)matches}##*+})
 if (( ${#rvas} == 0 )); then
   cat "$report"
   exit 0
 fi
+# Drain readobj even after ImageBase so pipefail cannot mistake SIGPIPE for a failure.
+set -o pipefail
+base=$("$llvm/llvm-readobj" --file-headers "$exe" | awk '$1 == "ImageBase:" && !seen++ {print $2}') || {
+  print -u2 "symbolize-profile.sh: llvm-readobj failed"
+  exit 1
+}
+[[ $base =~ '^0[xX][0-9a-fA-F]+$' ]] || {
+  print -u2 "symbolize-profile.sh: missing or invalid ImageBase"
+  exit 1
+}
 table=$(mktemp -t symbolize-profile)
 trap 'rm -f "$table"' EXIT
 # One block per address from the symbolizer: function and file:line:column, once per inlined
@@ -34,7 +44,7 @@ trap 'rm -f "$table"' EXIT
 for rva in $rvas; do printf '0x%x\n' $(( base + rva )); done |
   "$llvm/llvm-symbolizer" --obj="$exe" --inlining --demangle |
   awk -v list="${(j: :)rvas}" '
-    BEGIN { split(list, rva, " "); i = 1; frames = 0 }
+    BEGIN { count = split(list, rva, " "); i = 1; frames = 0 }
     function short(s) { sub(/::h[0-9a-f]+$/, "", s); return s }
     function where(s) {
       if (s ~ /^\?\?/) return ""
@@ -44,14 +54,24 @@ for rva in $rvas; do printf '0x%x\n' $(( base + rva )); done |
       return " (" s ")"
     }
     /^$/ {
-      if (frames && inner !~ /^\?\?/) print rva[i] "\t" inner (frames > 1 ? " in " outer : "")
+      if (!frames || i > count) exit 1
+      if (inner !~ /^\?\?/) print rva[i] "\t" inner (frames > 1 ? " in " outer : "")
       i++; frames = 0; next
     }
-    { fn = $0; getline loc; frames++; text = short(fn) where(loc); if (frames == 1) inner = text; outer = text }
-  ' > "$table"
+    {
+      fn = $0
+      if ((getline loc) != 1 || loc == "") exit 1
+      outer = short(fn) where(loc)
+      if (++frames == 1) inner = outer
+    }
+    END { if (frames || i != count + 1) exit 1 }
+  ' > "$table" || {
+    print -u2 "symbolize-profile.sh: llvm-symbolizer failed or returned malformed output"
+    exit 1
+  }
 PATTERN=$pattern awk -F'\t' -v skip=$(( ${#module} + 1 )) '
   BEGIN { pattern = ENVIRON["PATTERN"] }
-  NR == FNR { name[$1] = $2; next }
+  FILENAME == ARGV[1] { name[$1] = $2; next }
   # Page starts are no code of their own: the 4 KiB table is left as it is.
   /^== / { pages = ($0 ~ /4 KiB pages/) }
   pages { print; next }
