@@ -13,11 +13,13 @@ static BOOL fg_project_adaptive;
 
 static BOOL fg_project_size(NSUInteger w, NSUInteger h, NSUInteger outW, NSUInteger outH)
 {
-    // motionRank leaves 20 bits for the source pixel index.
-    if (!w || !h || w > (1u << 20) / h) return NO;
+    // 10-bit motionRank leaves 22 bits for the source pixel index (up to 4,194,304 px).
+    if (!w || !h || w > (1u << 22) / h) return NO;
     if (outW == 1920 && outH == 1080)
         return (w == 1120 && h == 624) || (w == 1280 && h == 720) || (fg_project_adaptive && w == 960 && h == 544);
-    return outW == 2560 && outH == 1440 && w == 1280 && h == 720;
+    if (outW == 2560 && outH == 1440)
+        return (w == 1280 && h == 720) || (w == 1600 && h == 900) || (w == 1706 && h == 960);
+    return outW == 3840 && outH == 2160 && w == 2560 && h == 1440;
 }
 
 typedef struct {
@@ -81,12 +83,12 @@ static BOOL fg_project_compile(id<MTLDevice> d)
             @"    float f, invF, pixelAspect, pad;\n"
             @"};\n"
             @"// The field already has one value per input pixel. A key is the\n"
-            @"// monotone depth rank (zero is reserved for an empty cell) and the\n"
-            @"// original 20-bit pixel index. Ties are independent of execution order.\n"
+            @"// 10-bit monotone depth rank (zero is reserved for an empty cell) and the\n"
+            @"// original 22-bit pixel index. Ties are independent of execution order.\n"
             @"inline uint motionRank(float d, uint reverse)\n"
             @"{\n"
             @"    float z = clamp(reverse ? d : 1.0f - d, 0.0f, 1.0f);\n"
-            @"    return 1u + ((max(0x30000000u, as_type<uint>(z)) - 0x30000000u) >> 16);\n"
+            @"    return 1u + ((max(0x30000000u, as_type<uint>(z)) - 0x30000000u) >> 18);\n"
             @"}\n"
             @"inline float2 velocity(texture2d<float, access::read> m, uint2 p, constant MotionParams &a)\n"
             @"{\n"
@@ -218,7 +220,7 @@ static BOOL fg_project_compile(id<MTLDevice> d)
             @"            float oldD = oldZ.read(p).r;\n"
             @"            uint priority = isfinite(oldD) ? motionRank(oldD, a.reverse) : 1u;\n"
             @"            uint slot = a.w * a.h + hit.y * a.w + hit.x;\n"
-            @"            atomic_fetch_max_explicit(mid + slot, (priority << 20) | (p.y * a.w + p.x), memory_order_relaxed);\n"
+            @"            atomic_fetch_max_explicit(mid + slot, (priority << 22) | (p.y * a.w + p.x), memory_order_relaxed);\n"
             @"        }\n"
             @"    }\n"
             @"    float2 now = velocity(m, p, a);\n"
@@ -227,7 +229,7 @@ static BOOL fg_project_compile(id<MTLDevice> d)
             @"    uint2 to = uint2(q);\n"
             @"    float d = z.read(p).x;\n"
             @"    uint rank = isfinite(d) ? motionRank(d, a.reverse) : 1u;\n"
-            @"    uint key = (rank << 20) | (p.y * a.w + p.x);\n"
+            @"    uint key = (rank << 22) | (p.y * a.w + p.x);\n"
             @"    atomic_fetch_max_explicit(mid + to.y * a.w + to.x, key, memory_order_relaxed);\n"
             @"}\n"
             @"inline float nearD(texture2d<float, access::read> tex, uint2 p, constant MotionParams &a)\n"
@@ -241,7 +243,7 @@ static BOOL fg_project_compile(id<MTLDevice> d)
             @"}\n"
             @"inline uint2 location(uint key, constant MotionParams &a)\n"
             @"{\n"
-            @"    uint id = key & 0xfffffu;\n"
+            @"    uint id = key & 0x3fffffu;\n"
             @"    return uint2(id % a.w, id / a.w);\n"
             @"}\n"
             @"// This kernel only reads the atlas, after a buffer barrier. The depth\n"
@@ -274,7 +276,7 @@ static BOOL fg_project_compile(id<MTLDevice> d)
             @"    float2 curve = float2(0);\n"
             @"    half prevWeight = 0.5h;\n"
             @"    uint back = history ? mid[a.w * a.h + cell.y * a.w + cell.x] : 0u;\n"
-            @"    bool useHistory = back && (!key || (back >> 20) > (key >> 20) + 14u);\n"
+            @"    bool useHistory = back && (!key || (back >> 22) > (key >> 22) + 4u);\n"
             @"    if (useHistory) {\n"
             @"        uint2 from = location(back, a);\n"
             @"        float2 ov = velocity(oldM, from, a);\n"

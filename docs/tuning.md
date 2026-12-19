@@ -471,7 +471,7 @@ When the title supplies a separate overlay plane, the bridge projects the scene 
 
 For a single picture, the bridge looks for one final, blended six-vertex draw into the presented RGBA8 texture. It keeps a copy of the scene just before that draw and projects motion toward the middle of the frame interval. Nearer samples win overlaps. Where the final draw changed a pixel, the generated picture uses the current composite. A cut or a change between separated and combined pictures starts a new history.
 
-Eligible motion grids are 1120×624 and 1280×720 for 1920×1080 output, and 1280×720 for 2560×1440 output. Other sizes and unrecognized single-plane final passes use the regular MetalFX path. This switch does not select a resolution. The extra motion and depth history plus scratch buffers take about 14 MiB at 1280×720 with RG16F motion, or 18 MiB with RG32F.
+Eligible motion grids are 1120×624 and 1280×720 for 1920×1080 output, 1280×720, 1600×900 and 1706×960 for 2560×1440 output, and 2560×1440 for 3840×2160 output. Other sizes and unrecognized single-plane final passes use the regular MetalFX path. This switch does not select a resolution. The extra motion and depth history plus scratch buffers take about 14 MiB at 1280×720 with RG16F motion (18 MiB with RG32F), or about 56 MiB at 2560×1440 with RG16F motion (70 MiB with RG32F).
 
 The final draw is a heuristic. Earlier UI, transparent details, newly visible surfaces and quick changes of direction can still produce artifacts. The colour guard is skipped on separated pictures because comparing the two scenes can erase the HUD.
 
