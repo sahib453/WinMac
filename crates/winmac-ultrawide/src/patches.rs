@@ -791,12 +791,22 @@ fn near_addresses(base: usize, size: usize, bytes: usize) -> impl Iterator<Item 
 
 /// Fresh executable memory within rel32 reach of the game image.
 fn alloc_near(base: usize, read: Read, bytes: usize) -> Option<usize> {
-    let pe = u32::from_le_bytes(read(0x3c, 4)?.try_into().ok()?) as usize;
-    let size = u32::from_le_bytes(read(pe + 0x50, 4)?.try_into().ok()?) as usize;
-    near_addresses(base, size, bytes).find_map(|a| {
+    alloc_near_with(base, read, bytes, |a| {
+        // SAFETY: the address is a reservation request. No existing memory is dereferenced.
         let p = unsafe { VirtualAlloc(a as *mut c_void, bytes, 0x3000, 0x40) }; // commit|reserve, rwx
         (!p.is_null()).then_some(p as usize)
     })
+}
+
+fn alloc_near_with(
+    base: usize,
+    read: Read,
+    bytes: usize,
+    allocate: impl FnMut(usize) -> Option<usize>,
+) -> Option<usize> {
+    let pe = u32::from_le_bytes(read(0x3c, 4)?.try_into().ok()?) as usize;
+    let size = u32::from_le_bytes(read(pe + 0x50, 4)?.try_into().ok()?) as usize;
+    near_addresses(base, size, bytes).find_map(allocate)
 }
 
 /// Camera field of view multiplier.
@@ -1142,20 +1152,61 @@ mod tests {
         assert!(!usable.is_empty() && usable.iter().all(|a| *a < HIGH_BASE), "nothing fits above: {:#x?}", usable.first());
     }
 
-    #[cfg(windows)]
+    // A header with only the image size, the only field alloc_near needs.
+    fn image_header(rva: usize, _: usize) -> Option<Vec<u8>> {
+        let value = match rva {
+            0x3c => 0x80,
+            0xd0 => super::BUILDS[0].1,
+            _ => return None,
+        };
+        Some(value.to_le_bytes().to_vec())
+    }
+
     #[test]
     fn a_game_at_the_top_of_the_address_space_still_gets_its_memory() {
-        // A header with only the image size; alloc_near reads nothing else.
-        let size = super::BUILDS[0].1;
-        let read = |rva: usize, _: usize| Some(match rva { 0x3c => 0x80u32, 0xd0 => size, _ => 0 }.to_le_bytes().to_vec());
-        let at = super::alloc_near(HIGH_BASE, &read, super::HUD_MEM).expect("memory near the game");
-        assert!(at + super::HUD_MEM <= HIGH_BASE);
-        let byte = at as *mut u8;
-        // SAFETY: the block just allocated, and nothing else has it.
-        unsafe {
-            byte.write_volatile(0xc3);
-            assert_eq!(byte.read_volatile(), 0xc3);
+        // Wine can report this address limit without a single usable page near it.
+        // Model the ceiling and an occupied first slot below the image.
+        let bytes = super::HUD_MEM;
+        let mut rejected_above = false;
+        let mut occupied = None;
+        let at = super::alloc_near_with(HIGH_BASE, &image_header, bytes, |a| {
+            if a + bytes > USER_END {
+                rejected_above = true;
+                return None;
+            }
+            assert!(a + bytes <= HIGH_BASE);
+            if occupied.is_none() {
+                occupied = Some(a);
+                return None;
+            }
+            Some(a)
+        });
+        assert!(rejected_above);
+        assert!(at.expect("memory below the image") < occupied.unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn memory_near_a_typical_image_is_writable() {
+        unsafe extern "system" {
+            fn VirtualFree(address: *mut std::ffi::c_void, bytes: usize, kind: u32) -> i32;
         }
+
+        let base = 0x1_4000_0000;
+        let size = super::BUILDS[0].1 as usize;
+        let bytes = super::HUD_MEM;
+        let at = super::alloc_near(base, &image_header, bytes).expect("memory near the image");
+        let byte = at as *mut u8;
+        // SAFETY: this test owns the entire reservation until MEM_RELEASE.
+        let (value, released) = unsafe {
+            byte.write_volatile(0xc3);
+            let value = byte.read_volatile();
+            (value, VirtualFree(byte.cast(), 0, 0x8000))
+        };
+        assert_ne!(released, 0);
+        assert_eq!(value, 0xc3);
+        assert!(at + bytes <= base || at >= base + size);
+        assert!((at + bytes).max(base + size) - at.min(base) < 1 << 31);
     }
 
     #[test]
