@@ -78,6 +78,10 @@ static BOOL maskRun(NSDictionary *sample,NSString *variant,int count,NSString *o
     descriptor.maxTotalThreadsPerThreadgroup=threads.width*threads.height;
     id<MTLComputePipelineState> original=[gpu newComputePipelineStateWithDescriptor:descriptor options:0 reflection:nil error:&error];
     check(original!=nil,error.description);
+    BOOL multi = [mode isEqual:@"compare-multi"];
+    if (multi) check(hair, @"Two-light comparison requires HairOnly");
+    if (multi || [mode isEqual:@"compare-mask-lighting"])
+        return maskLighting(queue,descriptor,original,path,sample,hair,count,output,multi);
     maskPrepare(gpu,1,hair?0x62263841688637baull:0x79cff452a9d03aefull);
     check(maskPipeline!=nil,@"Missing mask bounds kernel");
     id<MTLTexture> flags=upload(gpu,MTLPixelFormatR32Float,52,29,sample[@"flags"]);
