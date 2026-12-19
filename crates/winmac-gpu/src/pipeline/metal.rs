@@ -18,6 +18,9 @@
 //! draw's buffers. Not yet: input layouts in rectangle lists; such
 //! pipelines are refused and counted ([`refused`]).
 
+mod arguments;
+pub(crate) use arguments::{ArgumentPlan, Binding};
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -29,7 +32,7 @@ use super::d3d12_types::*;
 
 use super::Shader;
 use super::host::{GraphicsState, QUADS, RECTANGLES, host_blend};
-use super::layout::{Layout, layout};
+use super::layout::layout;
 use crate::metal::format::{self, mtl};
 #[cfg(windows)]
 use crate::metal::stream::GeometrySizes;
@@ -59,8 +62,8 @@ pub(crate) struct MetalPipeline {
     /// The depth-stencil state (0: none, for compute).
     pub(crate) depth: Handle,
     pub(crate) raster: Raster,
-    /// Where each stage's bindings are (the stages in `stages`' order).
-    pub(crate) layout: Layout,
+    /// Stage-local binding plans in the same order as `stages`.
+    pub(crate) arguments: Vec<ArgumentPlan>,
     pub(crate) stages: Vec<(Arc<Shader>, Visibility)>,
     /// A pipeline with a geometry program: its draw sizes. Its vertex
     /// program's arguments go to the object stage.
@@ -71,10 +74,6 @@ pub(crate) struct MetalPipeline {
     /// is a rectangle-list pipeline with an input layout (expanded to triangles
     /// by `crate::primitive::expand_rects` on `DrawInstanced`).
     pub(crate) rect_inputs: Vec<(u32, u32, u32)>,
-    /// Per-stage GPU address of its static samplers' table (in `stages` order,
-    /// matching `layout.root.for_stage(v).samplers`), which the converter reads
-    /// after that stage's root arguments (0: none).
-    pub(crate) static_samplers: Vec<u64>,
     /// What a render pipeline is made of again for other target formats (`None` for compute).
     variant_src: Option<VariantSource>,
     /// Pipelines made for target formats other than the ones the title's pipeline names ([`MetalPipeline::handle_for`]).
@@ -494,20 +493,10 @@ impl MetalPipeline {
         let host: Vec<(&winmac_shader::emit::HostShader, Visibility)> =
             stages.iter().map(|(s, v)| Some((&s.translated()?.host, *v))).collect::<Option<_>>()?;
         let layout = layout(&host, compute.is_some(), true);
-        let stage_samplers = |v: Visibility| {
-            if prebuild {
-                return 0;
-            }
-            #[cfg(windows)]
-            {
-                let s = layout.root.for_stage(v).samplers;
-                if s.is_empty() { 0 } else { crate::descriptor::metal::static_sampler_table(&s).unwrap_or(0) }
-            }
-            #[cfg(not(windows))]
-            {
-                let _ = v;
-                0
-            }
+        // Only a ready pipeline needs plans. Drop the full layout once the
+        // containers and plans have both been built from the final stages.
+        let arguments = || {
+            host.iter().map(|&(shader, v)| ArgumentPlan::new(shader, &layout.root.for_stage(v), prebuild)).collect()
         };
         let container = |shader: &winmac_shader::emit::HostShader, v: Visibility| {
             with_root_signature(&shader.dxil, &layout.root.for_stage(v).serialize())
@@ -520,7 +509,6 @@ impl MetalPipeline {
                     return refuse(2, "container", shaders);
                 }
             };
-            let compute_samplers = vec![stage_samplers(Visibility::All)];
             dump_compute(&shaders[0].hash, &c, host[0].0);
             return match m.compute_pipeline(&c) {
                 Ok(p) => {
@@ -536,12 +524,11 @@ impl MetalPipeline {
                     threads: p.threads,
                     depth: 0,
                     raster: Raster::default(),
-                    layout,
+                    arguments: arguments(),
                     stages,
                     geometry: None,
                     vertex_slots: 0,
                     rect_inputs: Vec::new(),
-                    static_samplers: compute_samplers,
                     variant_src: None,
                     variants: Default::default(),
                     barrier_after,
@@ -647,7 +634,6 @@ impl MetalPipeline {
             let _ = (depth_args, depth_used);
             0
         };
-        let static_samplers = stages.iter().map(|&(_, v)| stage_samplers(v)).collect();
         Some(count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, MetalPipeline {
             compute: false,
             mesh: is_mesh,
@@ -655,12 +641,11 @@ impl MetalPipeline {
             threads: pipeline.threads,
             depth,
             raster,
-            layout,
+            arguments: arguments(),
             stages,
             geometry: geometry.map(|_| pipeline.threads),
             vertex_slots,
             rect_inputs,
-            static_samplers,
             variant_src: Some(VariantSource {
                 containers: containers.clone(),
                 glass: glass.clone(),
