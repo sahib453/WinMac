@@ -933,12 +933,35 @@ fn merge_window(work: &VecDeque<SubmitJob>, wider: bool) -> usize {
     }
 }
 
+fn detach_followers(
+    first: &SubmitJob,
+    queue: &mut VecDeque<SubmitJob>,
+    detached: &mut VecDeque<SubmitJob>,
+    limit: usize,
+) {
+    let (mut size, mut upload) = match first {
+        SubmitJob::Uploads { stream, .. } => (stream.words().len(), true),
+        SubmitJob::Batch { words, .. } if !words.is_empty() => (words.len(), false),
+        _ => return,
+    };
+    while let Some(SubmitJob::Batch { words, .. }) = queue.front() {
+        if words.is_empty() || (!upload && size + words.len() > limit) {
+            break;
+        }
+        size += words.len() + usize::from(!upload);
+        upload = false;
+        detached.push_back(queue.pop_front().unwrap());
+    }
+}
+
 /// Starts, once, the dedicated Metal submit worker and completion worker.
 fn workers() {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
         let _ = std::thread::Builder::new().name("winmac metal submit".into()).spawn(|| {
             let wider = std::env::var("WINMAC_PACKET_WINDOW").as_deref() == Ok("1");
+            let detach = crate::switch::on("WINMAC_METAL_DETACH_MERGE");
+            let mut detached = VecDeque::new();
             let Some(m) = super::metal() else { return };
             let mut scratch = Vec::new();
             loop {
@@ -958,6 +981,15 @@ fn workers() {
                         q = SUBMIT_CV.wait_timeout(q, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner()).0;
                     }
                     let limit = merge_window(&q, wider);
+                    let mut locked = if detach {
+                        debug_assert!(detached.is_empty());
+                        detach_followers(&first, &mut q, &mut detached, limit);
+                        drop(q);
+                        None
+                    } else {
+                        Some(q)
+                    };
+                    let q = locked.as_deref_mut().unwrap_or(&mut detached);
                     // Coalesce an Uploads job with an immediately-following non-empty Batch,
                     // and coalesce back-to-back queued non-empty Batches within the window so
                     // steady-state CB count stays low while an idle queue still commits immediately.
