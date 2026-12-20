@@ -354,13 +354,13 @@ static NSMutableArray<id<MTLHeap>> *tex_heaps, *rt_heaps, *buf_heaps;
 // NSGenericException ("Collection was mutated while being enumerated").
 static os_unfair_lock tex_heap_lock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock buf_heap_lock = OS_UNFAIR_LOCK_INIT;
-static double pool_used;
-static double pool_gib(NSMutableArray<id<MTLHeap>> *pool, int *n)
+// The pool's size in GiB; its count in *n and its used bytes in GiB in *used. Call with the pool's lock held.
+static double pool_gib(NSMutableArray<id<MTLHeap>> *pool, int *n, double *used)
 {
     double t = 0, u = 0;
     *n = (int)pool.count;
     for (id<MTLHeap> h in pool) { t += h.size; u += h.usedSize; }
-    pool_used = u / 1073741824.0;
+    *used = u / 1073741824.0;
     return t / 1073741824.0;
 }
 
@@ -370,12 +370,12 @@ static _Atomic long long placed_heaps, placed_heap_bytes;
 static void say_memory(const char *when)
 {
     int nt = 0, nr = 0, nb = 0;
-    double gt, ut, gr, ur, gb, ub;
+    double gt, ut = 0, gr, ur = 0, gb, ub = 0;
     os_unfair_lock_lock(&tex_heap_lock);
-    gt = pool_gib(tex_heaps, &nt); ut = pool_used; gr = pool_gib(rt_heaps, &nr); ur = pool_used;
+    gt = pool_gib(tex_heaps, &nt, &ut); gr = pool_gib(rt_heaps, &nr, &ur);
     os_unfair_lock_unlock(&tex_heap_lock);
     os_unfair_lock_lock(&buf_heap_lock);
-    gb = pool_gib(buf_heaps, &nb); ub = pool_used;
+    gb = pool_gib(buf_heaps, &nb, &ub);
     os_unfair_lock_unlock(&buf_heap_lock);
     fprintf(stderr, "winmac_metal: by kind: wraps %.2f GiB, buffers %.2f GiB, textures %.2f GiB, tex heaps %d (%.2f GiB, %.2f used), rt heaps %d (%.2f GiB, %.2f used), buf heaps %d (%.2f GiB, %.2f used)\n",
             mem_wrap / 1073741824.0, mem_buf / 1073741824.0, mem_tex / 1073741824.0, nt, gt, ut, nr, gr, ur, nb, gb, ub);
