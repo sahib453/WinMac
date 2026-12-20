@@ -212,12 +212,6 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # Title commits of 64 MiB or more are wrapped as 32 MiB steps made resident only once used, so memory the title
   # commits and never writes is not wired (wired memory 15.9 -> 14.3 GiB, far fewer memory-pressure warnings). 0 turns it off.
   d WINMAC_METAL_LAZY_RESIDENCY 1
-  # Compute dispatches overlap until a direct dispatch changes the pipeline or the title's own barrier, and a single
-  # uncounted indirect dispatch runs from the title's arguments with no clamp ahead of it (5 ms less GPU time a frame).
-  # 0 turns each off; WINMAC_METAL_SERIAL_COMPUTE=1 is the old order (`pipeline` showed wrong exposure, 0 a white screen
-  # without WINMAC_METAL_BARRIER_AFTER_PIPES=d511f57ab09c0a90 after the exposure histogram clear).
-  # With it WINMAC_METAL_CONCURRENT_RUN has nothing to do.
-  d WINMAC_METAL_SERIAL_COMPUTE direct
   # Indirect dispatches go through the clamp again since 20 Dec 2026: with the 20 Dec defaults below, running them from
   # the title's arguments made far trees and buildings blink for a frame (seen on Apple family 10, 24 GB M5 Pro, FSR 4,
   # hardware rays; 0 stopped it at once). Which of the new defaults it needs is not found yet, and the GPU time 0 costs
@@ -345,10 +339,18 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # out-of-range read could now fault the GPU: WINMAC_METAL_BOUNDS=1 puts the checks back.
   d WINMAC_METAL_BOUNDS 0
   d WINMAC_METAL_IR_YIELD 0
-  # Barriers: targeted compute barriers in place of serial compute, enhanced-barrier no-op filter and stage/access
-  # scoping, one clamp pass.
-  d WINMAC_METAL_SERIAL_COMPUTE 0
-  d WINMAC_METAL_BARRIER_AFTER_PIPES d511f57ab09c0a90
+  # The exposure histogram clear needs its own barrier before removing barriers at direct pipeline changes.
+  # Measured in #458 on M4 Pro and M5 Pro only, with hardware rays and unclamped indirect dispatches.
+  # Keep direct ordering with the clamp, a custom barrier list or an unknown GPU family.
+  exposure_clear=d511f57ab09c0a90
+  d WINMAC_METAL_BARRIER_AFTER_PIPES "$exposure_clear"
+  if { [ "$fg_family" = 1009 ] || [ "$fg_family" = 1010 ]; } &&
+     [ "$lighting" = hardware ] && [ "$WINMAC_METAL_DIRECT_INDIRECT_COMPUTE" = 1 ] &&
+     [ "$WINMAC_METAL_BARRIER_AFTER_PIPES" = "$exposure_clear" ]; then
+    d WINMAC_METAL_SERIAL_COMPUTE 0
+  else
+    d WINMAC_METAL_SERIAL_COMPUTE direct
+  fi
   d WINMAC_METAL_BARRIER_FILTER 1
   d WINMAC_METAL_SCOPED_BARRIERS 1
   d WINMAC_METAL_SINGLE_CLAMP 1
