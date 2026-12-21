@@ -35,7 +35,7 @@ struct Option: Identifiable {
 
 let quick = [
     Option("CONSOLE", "Console profile", "series-x:Series X (not tested)", "Series X needs more memory and GPU power."),
-    Option("OUTPUT", "Output size", "1280x720:1280 × 720|1664x936:1664 × 936|1728x1080:1728 × 1080 (16:10, fills a MacBook screen)|1920x1080:1920 × 1080|2304x1440:2304 × 1440 (16:10, fills a MacBook screen)|2560x1440:2560 × 1440|3840x2160:3840 × 2160", "Series S normally outputs 1920 × 1080. The 16:10 sizes fill a MacBook screen with no black bars; sizes from 2304 × 1440 up need the Series X profile."),
+    Option("OUTPUT", "Output size", "1280x720:1280 × 720|1664x936:1664 × 936|1728x1080:1728 × 1080 (16:10, fills a MacBook screen)|1920x1080:1920 × 1080|2560x1080:2560 × 1080 (21:9, ultrawide)|2304x1440:2304 × 1440 (16:10, fills a MacBook screen)|2560x1440:2560 × 1440|3440x1440:3440 × 1440 (21:9, ultrawide)|3840x2160:3840 × 2160", "Series S normally outputs 1920 × 1080. The 16:10 sizes fill a MacBook screen and the 21:9 sizes fill an ultrawide display with no black bars; sizes from 2304 × 1440 up need the Series X profile."),
     Option("RAYS", "Lighting", "0:No rays (fill)|1:Hardware rays|compute:Compute rays|hybrid:Hybrid (experimental)")
 ]
 let renderQuality = Option("UPSCALER_MODE", "Render quality",
@@ -386,7 +386,7 @@ struct Settings: Codable {
     }
 
     func supportsOutput(_ size: String) -> Bool {
-        values["WINMAC_CONSOLE"] == "series-x" || !["2304x1440", "2560x1440", "3840x2160"].contains(size)
+        values["WINMAC_CONSOLE"] == "series-x" || !["2304x1440", "2560x1440", "3440x1440", "3840x2160"].contains(size)
     }
 
     var hardwareRays: Bool { values["RAYS"] == "1" }

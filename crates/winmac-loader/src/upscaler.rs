@@ -644,6 +644,8 @@ mod tests {
         };
         assert_eq!(at("balanced", (2304, 1440)), (1344, 840));
         assert_eq!(at("balanced", (2560, 1440)), (1472, 828));
+        assert_eq!(at("balanced", (3440, 1440)), (1984, 830));
+        assert_eq!(at("performance", (3440, 1440)), (1712, 716));
         assert_eq!(at("balanced", (1728, 1080)), (1008, 630));
         assert_eq!(at("balanced", (1920, 1080)), (1120, 630));
         for out in [(1920, 1080), (1728, 1080), (2304, 1440), (2560, 1440), (3440, 1440), (3840, 2160)] {
