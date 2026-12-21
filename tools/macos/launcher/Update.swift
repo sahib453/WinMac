@@ -11,6 +11,9 @@ struct Release: Decodable {
     let assets: [Asset]
     let draft: Bool
     let prerelease: Bool
+    /// The Git mirror that offered this release when GitHub did not answer. Such a release has no ZIP or checksum:
+    /// mirror-update.sh installs it from its SSH-signed tag.
+    var mirror: String? = nil
 
     var archive: String { "WinMac-\(tag_name)-macOS-arm64.zip" }
     var digest: String? { assets.first { $0.name == archive }?.digest }
@@ -21,7 +24,12 @@ struct Release: Decodable {
         return current.compare(String(tag_name.dropFirst()), options: .numeric) == .orderedAscending
     }
 
-    func install(in directory: URL, script: URL) async throws {
+    func install(in directory: URL, resources: URL) async throws {
+        if let mirror {
+            let signers = resources.appendingPathComponent("release-signers.txt")
+            return try run(resources.appendingPathComponent("mirror-update.sh"),
+                           [directory.path, mirror, tag_name, signers.path])
+        }
         guard let digest, digest.hasPrefix("sha256:") else {
             throw UpdateError(L("GitHub has no SHA-256 checksum for this release."))
         }
@@ -32,9 +40,13 @@ struct Release: Decodable {
         let bytes = try Data(contentsOf: file, options: .mappedIfSafe)
         let hash = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
         guard digest == "sha256:" + hash else { throw UpdateError(L("The downloaded checksum did not match.")) }
+        try run(resources.appendingPathComponent("update.sh"), [directory.path, file.path, tag_name])
+    }
+
+    private func run(_ script: URL, _ arguments: [String]) throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/bash")
-        process.arguments = [script.path, directory.path, file.path, tag_name]
+        process.arguments = [script.path] + arguments
         process.standardInput = FileHandle.nullDevice
         let pipe = Pipe()
         process.standardError = pipe
@@ -49,12 +61,25 @@ struct Release: Decodable {
 
     // Translate the installer's messages for the alert only. Keep shell output and unknown diagnostics intact.
     func installDiagnostic(_ output: String) -> String {
-        output.components(separatedBy: "\n").map { line in
-            if line == "This checkout already has \(tag_name), but its launcher could not be built. Run Build Launcher.command." {
-                return LF("This checkout already has %@, but its launcher could not be built. Run Build Launcher.command.", tag_name)
+        let messages = [
+            "This checkout already has %@, but its launcher could not be built. Run Build Launcher.command.",
+            "This checkout has commits that %@ does not. Update it manually (git pull).",
+            "The mirror changed %@ during the update.",
+            "Couldn’t download %@ from the mirror. Try again later.",
+            "%@ on the mirror is not signed.",
+            "%@ on the mirror is not signed by the WinMac release key. Nothing was installed."
+        ]
+        return output.components(separatedBy: "\n").map { line in
+            if let match = messages.first(where: { $0.replacingOccurrences(of: "%@", with: tag_name) == line }) {
+                return LF(match, tag_name)
             }
-            if line == "This checkout has commits that \(tag_name) does not. Update it manually (git pull)." {
-                return LF("This checkout has commits that %@ does not. Update it manually (git pull).", tag_name)
+            let build = "The launcher of \(tag_name) could not be built. "
+            if line.hasPrefix(build) {
+                return LF("The launcher of %@ could not be built. %@", tag_name, String(line.dropFirst(build.count)))
+            }
+            let version = "\(tag_name) holds version "
+            if line.hasPrefix(version), line.hasSuffix(".") {
+                return LF("%@ holds version %@.", tag_name, String(line.dropFirst(version.count).dropLast()))
             }
             return line.isEmpty ? line : L(line)
         }.joined(separator: "\n")
@@ -63,6 +88,42 @@ struct Release: Decodable {
     static func validate(_ response: URLResponse) throws {
         guard let http = response as? HTTPURLResponse, http.statusCode == 200,
               response.url?.scheme == "https" else { throw UpdateError(L("Couldn’t reach the GitHub release. Try again later.")) }
+    }
+
+    /// The newest release tag in `git ls-remote` output from a mirror.
+    static func newest(lsRemote output: String, mirror: String) -> Release? {
+        output.split(separator: "\n").compactMap { line -> Release? in
+            guard let ref = line.split(separator: "\t").last, ref.hasPrefix("refs/tags/") else { return nil }
+            let release = Release(tag_name: String(ref.dropFirst(10)), assets: [], draft: false, prerelease: false,
+                                  mirror: mirror)
+            return release.newer(than: "0") ? release : nil
+        }.max { $0.tag_name.compare($1.tag_name, options: .numeric) == .orderedAscending }
+    }
+
+    /// Lists a mirror's release tags with Git, given 20 s. Nil when the mirror did not answer.
+    static func tags(at mirror: String) async -> String? {
+        await withCheckedContinuation { done in
+            DispatchQueue.global().async {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+                process.arguments = ["-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=15",
+                                     "ls-remote", "--tags", "--refs", mirror, "refs/tags/v*"]
+                var environment = ProcessInfo.processInfo.environment
+                environment["GIT_TERMINAL_PROMPT"] = "0"
+                process.environment = environment
+                let pipe = Pipe()
+                process.standardOutput = pipe
+                process.standardError = FileHandle.nullDevice
+                process.standardInput = FileHandle.nullDevice
+                guard (try? process.run()) != nil else { return done.resume(returning: nil) }
+                let stop = DispatchWorkItem { process.terminate() }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 20, execute: stop)
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                process.waitUntilExit()
+                stop.cancel()
+                done.resume(returning: process.terminationStatus == 0 ? String(decoding: data, as: UTF8.self) : nil)
+            }
+        }
     }
 }
 
@@ -79,24 +140,43 @@ final class Updater: ObservableObject {
     @Published var notice: String?
     private var started = false
 
+    /// HTTPS Git mirrors (one per line in mirrors.txt), asked when GitHub does not answer.
+    static var mirrors: [String] {
+        guard let url = Bundle.main.url(forResource: "mirrors", withExtension: "txt"),
+              let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        return text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { $0.hasPrefix("https://") }
+    }
+
     func check(manual: Bool = false) {
         guard !checking, !installing, manual || !started else { return }
         started = true
         checking = true
         Task {
             defer { checking = false }
+            guard let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String else {
+                if manual { notice = L("Can’t read the installed version.") }
+                return
+            }
             do {
                 let url = URL(string: "https://api.github.com/repos/sahib453/WinMac/releases/latest")!
                 let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
                 let (data, response) = try await URLSession.shared.data(for: request)
                 try Release.validate(response)
                 let release = try JSONDecoder().decode(Release.self, from: data)
-                guard let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String else {
-                    throw UpdateError(L("Can’t read the installed version."))
-                }
                 available = release.newer(than: version) ? release : nil
                 if manual && available == nil { notice = LF("WinMac v%@ is up to date.", version) }
             } catch {
+                // GitHub did not answer: ask the mirrors, in order, for a newer signed release tag.
+                for mirror in Self.mirrors {
+                    guard let output = await Release.tags(at: mirror) else { continue }
+                    let release = Release.newest(lsRemote: output, mirror: mirror)
+                    available = release.flatMap { $0.newer(than: version) ? $0 : nil }
+                    if manual && available == nil {
+                        notice = LF("WinMac v%@ is up to date. GitHub didn’t answer, so a mirror was checked.", version)
+                    }
+                    return
+                }
                 if manual { notice = error.localizedDescription }
             }
         }
@@ -104,11 +184,11 @@ final class Updater: ObservableObject {
 
     func install() {
         guard let release = available, !installing, !checking,
-              let script = Bundle.main.url(forResource: "update", withExtension: "sh") else { return }
+              let resources = Bundle.main.resourceURL else { return }
         installing = true
         Task {
             do {
-                try await release.install(in: root, script: script)
+                try await release.install(in: root, resources: resources)
                 available = nil
                 let configuration = NSWorkspace.OpenConfiguration()
                 configuration.createsNewApplicationInstance = true

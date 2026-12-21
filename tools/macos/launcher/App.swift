@@ -28,6 +28,7 @@ struct WinMacApp: App {
 
 enum Page: String, CaseIterable {
     case play = "Play", graphics = "Graphics", controls = "Controls", performance = "Performance"
+    case presets = "Configs"
     case system = "System", session = "Session", advanced = "Advanced", support = "Help"
     var icon: String {
         switch self {
@@ -35,6 +36,7 @@ enum Page: String, CaseIterable {
         case .graphics: "display"
         case .controls: "gamecontroller"
         case .performance: "gauge.with.dots.needle.50percent"
+        case .presets: "square.grid.2x2"
         case .system: "macwindow"
         case .session: "text.alignleft"
         case .advanced: "slider.horizontal.3"
@@ -59,20 +61,20 @@ struct Launcher: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 2) {
                 HStack {
                     Image(systemName: "mountain.2.fill").foregroundStyle(mint)
                     Text("WinMac").bold()
-                }.font(.title).padding(.leading, 12).padding(.bottom, 16)
+                }.font(.title).padding(.leading, 12).padding(.bottom, 10)
                 ForEach(Page.allCases, id: \.self) { item in
                     if item == .support { Spacer() }
-                    if item == .system { Divider().padding(.vertical, 7) }
+                    if item == .system { Divider().padding(.vertical, 4) }
                     Button { page = item } label: {
                         HStack(spacing: 10) {
                             Image(systemName: item.icon).frame(width: 22)
                             Text(L(item.rawValue))
                             Spacer()
-                        }.padding(.horizontal, 12).padding(.vertical, 7).contentShape(Rectangle())
+                        }.padding(.horizontal, 12).padding(.vertical, 6).contentShape(Rectangle())
                             .background(item == page ? mint.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 10))
                     }.buttonStyle(.plain).foregroundStyle(item == page ? mint : .white.opacity(0.78))
                 }
@@ -83,26 +85,27 @@ struct Launcher: View {
                         Text(L("Community"))
                         Spacer()
                         Image(systemName: "arrow.up.right").font(.caption)
-                    }.padding(12).contentShape(Rectangle())
+                    }.padding(.horizontal, 12).padding(.vertical, 8).contentShape(Rectangle())
                 }.buttonStyle(.plain).foregroundStyle(.white.opacity(0.78))
-                Divider().padding(.vertical, 8)
+                Divider().padding(.vertical, 4)
                 HStack(spacing: 10) {
                     Image(systemName: "heart.fill").foregroundStyle(.red).frame(width: 22)
                     Text(L("Support")).bold()
                 }.padding(.horizontal, 12).padding(.bottom, 4)
                 VStack(spacing: 6) {
-                    Link(destination: URL(string: "https://ko-fi.com/sahib453")!) {
-                        Label("Ko-fi", systemImage: "cup.and.saucer.fill").font(.headline).foregroundStyle(.white)
+                    Link(destination: URL(string: "https://buymeacoffee.com/sahib453")!) {
+                        Label("Buy Me a Coffee", systemImage: "cup.and.saucer.fill").font(.headline)
+                            .foregroundStyle(.black)
+                            .frame(maxWidth: .infinity).frame(height: 44)
+                            .background(Color(red: 1, green: 0.867, blue: 0), in: RoundedRectangle(cornerRadius: 10))
+                    }.buttonStyle(.plain).help(L("Buy the maintainer a coffee"))
+                    Link(destination: URL(string: "https://github.com/sponsors/sahib453")!) {
+                        Label("GitHub Sponsors", systemImage: "heart.fill").font(.headline).foregroundStyle(.white)
                             .frame(maxWidth: .infinity).frame(height: 44)
                             .background(.red, in: RoundedRectangle(cornerRadius: 10))
-                    }.buttonStyle(.plain).help(L("Support WinMac on Ko-fi"))
-                    Link(destination: URL(string: "https://github.com/sponsors/sahib453")!) {
-                        Label("GitHub Sponsors", systemImage: "heart").font(.callout)
-                            .frame(maxWidth: .infinity).frame(height: 32)
-                            .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
-                    }.buttonStyle(.plain).foregroundStyle(.white.opacity(0.85)).help(L("Sponsor the project on GitHub"))
+                    }.buttonStyle(.plain).help(L("Sponsor the project on GitHub"))
                 }.padding(.leading, 12)
-                Divider().padding(.vertical, 7)
+                Divider().padding(.vertical, 4)
                 HStack {
                     Label(s.status, systemImage: "circle.fill").foregroundStyle(s.running ? mint : .secondary)
                     Spacer()
@@ -110,7 +113,7 @@ struct Launcher: View {
                         Text("v" + version).foregroundStyle(.secondary)
                     }
                 }.font(.caption).padding(.horizontal, 12)
-            }.padding(.horizontal, 14).padding(.top, 42).padding(.bottom, 24).frame(width: 195).background(slate.opacity(0.6))
+            }.padding(.horizontal, 14).padding(.top, 42).padding(.bottom, 16).frame(width: 195).background(slate.opacity(0.6))
             VStack(spacing: 0) {
                 HStack {
                     Text(L(page.rawValue)).font(.system(size: 28, weight: .bold))
@@ -119,7 +122,7 @@ struct Launcher: View {
                     if page == .play {
                         Text("\(ProcessInfo.processInfo.physicalMemory >> 30) GB   /   macOS \(ProcessInfo.processInfo.operatingSystemVersion.majorVersion)")
                             .foregroundStyle(.secondary)
-                    } else if page != .support && page != .session {
+                    } else if page != .support && page != .session && page != .presets {
                         Button(L("Reset launch options")) { reset = true }.buttonStyle(.link)
                     }
                 }.padding(.top, 36).padding(.horizontal, 32).padding(.bottom, 18)
@@ -127,11 +130,18 @@ struct Launcher: View {
                     HStack {
                         if updater.installing {
                             ProgressView().controlSize(.small)
-                            Text(LF("Installing %@… Keep WinMac open.", release.tag_name))
+                            Text(release.mirror == nil ? LF("Installing %@… Keep WinMac open.", release.tag_name)
+                                 : LF("Building %@ from the mirror (a few minutes)… Keep WinMac open.", release.tag_name))
                         } else {
                             Text(LF("WinMac %@ is available.", release.tag_name)).bold()
+                            if release.mirror != nil {
+                                Text(L("From the mirror, as GitHub didn’t answer.")).foregroundStyle(.secondary)
+                            }
                             Spacer()
-                            Link(L("Release notes"), destination: URL(string: "https://github.com/sahib453/WinMac/releases/latest")!)
+                            if release.mirror == nil {
+                                Link(L("Release notes"),
+                                     destination: URL(string: "https://github.com/sahib453/WinMac/releases/latest")!)
+                            }
                             Button(L("Later")) { updater.available = nil }
                             Button(L("Update & Restart")) { updater.install() }
                                 .buttonStyle(.borderedProminent)
@@ -147,11 +157,17 @@ struct Launcher: View {
                         case .play: play
                         case .graphics:
                             options(display)
-                            Button(L("Prepare recent pipelines")) {
-                                s.start(prepareRecent: true)
-                                if s.running { page = .session }
-                            }.disabled(s.running || s.needsSetup || s.settings.exe.isEmpty)
-                            Text(L("Uses previous play history to rebuild matching Metal pipelines. This can take several minutes and leaves your Play settings unchanged."))
+                            HStack(spacing: 10) {
+                                Button(L("Prepare all pipelines")) {
+                                    s.start(prewarmMode: "pipelines")
+                                    if s.running { page = .session }
+                                }.disabled(s.running || s.needsSetup || s.settings.exe.isEmpty)
+                                Button(L("Prepare recent pipelines")) {
+                                    s.start(prepareRecent: true)
+                                    if s.running { page = .session }
+                                }.disabled(s.running || s.needsSetup || s.settings.exe.isEmpty)
+                            }
+                            Text(L("Prepare all pipelines prebuilds every graphics and compute pipeline from the shader pack ahead of play; Prepare recent pipelines rebuilds only the pipelines used in earlier sessions. Both leave your Play settings unchanged."))
                                 .foregroundStyle(.secondary)
                             heading(L("World detail"))
                             options(world)
@@ -163,6 +179,7 @@ struct Launcher: View {
                             Controls(settings: s.settings)
                             options(inputOptions.filter { opt in s.settings.active.contains { $0.id == opt.id } })
                         case .performance: options(memoryOptions)
+                        case .presets: CommunityPresets(s: s)
                         case .system: system
                         case .session: session
                         case .advanced: advanced
@@ -207,7 +224,9 @@ struct Launcher: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(opt.name).fontWeight(.medium)
                         let hint = opt.id == "RAYS" ? s.settings.lightingHint
-                            : opt.id == upscaler.id ? s.settings.upscalerHint(fsrInstalled: s.fsrInstalled) : opt.hint
+                            : opt.id == upscaler.id ? s.settings.upscalerHint(fsrInstalled: s.fsrInstalled)
+                            : opt.id == wineRuntime.id ? s.settings.runtimeHint(arm64Installed: s.arm64Installed, crossArch: s.arm64CrossArch)
+                            : opt.hint
                         if !hint.isEmpty { Text(hint).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
                     }
                     Spacer()
@@ -224,12 +243,19 @@ struct Launcher: View {
                         let label = opt.id == "WINMAC_PROMPTS" ? s.settings.padDefault(opt) : opt.defaultLabel
                         Text(opt.id == upscaler.id ? s.settings.upscalerDefault(fsrInstalled: fsr) : label).tag(nil as String?)
                         ForEach(opt.id == upscaler.id ? s.settings.upscalerChoices : opt.choices, id: \.0) { value, label in
-                            Text(s.settings.upscalerLabel(value, label, fsrInstalled: fsr, reducedGrid: grid)).tag(Optional(value))
+                            let itemLabel = opt.id == wineRuntime.id
+                                ? s.settings.runtimeLabel(value, label, arm64Installed: s.arm64Installed, crossArch: s.arm64CrossArch)
+                                : s.settings.upscalerLabel(value, label, fsrInstalled: fsr, reducedGrid: grid)
+                            let runtimeDisabled = opt.id == wineRuntime.id && (
+                                (value == "arm64-crossarch" && (!s.arm64Installed || !s.arm64CrossArch))
+                                || (value == "arm64-fex" && !s.arm64Installed))
+                            Text(itemLabel).tag(Optional(value))
                                 .disabled((opt.id == "WINMAC_OUTPUT" && !s.settings.supportsOutput(value))
                                           || (!fsr && value.hasPrefix("fsr4-"))
-                                          || (!grid && Settings.needsReducedGrid(value)))
+                                          || (!grid && Settings.needsReducedGrid(value))
+                                          || runtimeDisabled)
                         }
-                    }.labelsHidden().frame(width: opt.id == upscaler.id ? 310 : 195, alignment: .trailing)
+                    }.labelsHidden().frame(width: [upscaler.id, wineRuntime.id, "WINMAC_OUTPUT"].contains(opt.id) ? 310 : 195, alignment: .trailing)
                         .disabled(!active.contains(opt.id))
                 }.help(opt.id)
                 if opt.id == "WINMAC_KEYMAP" {
@@ -269,7 +295,7 @@ struct Launcher: View {
             switch s.settings.values["RAYS"] {
             case "compute": options(compute)
             case "1":
-                Label(L("Replacement shaders on · 64 tracing shaders and 8 helpers"), systemImage: "checkmark.circle.fill")
+                Label(L("The game's own ray programs, translated to Metal ray queries"), systemImage: "checkmark.circle.fill")
                     .foregroundStyle(mint)
                 if s.settings.ignoredOverrides.contains(where: { s.settings.extra[$0] != nil }) {
                     Text(L("Hardware rays ignores conflicting Advanced overrides for tracing and replacement shaders.")).foregroundStyle(.secondary)
@@ -313,6 +339,26 @@ struct Launcher: View {
                 path(L("Game folder"), s.settings.folder, "folder")
                 path(L("Optional title profile"), s.settings.profile, "toml")
                 Text(L("Choosing an executable sets the game folder to its parent. For nested executables, choose the game’s root folder separately.")).foregroundStyle(.secondary)
+            }
+            heading(L("Saves"))
+            Panel {
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(L("Saves folder")).bold()
+                        Text(s.savesFolder.path).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(s.savesFolder.path)
+                    }
+                    Spacer()
+                    Button(L("Show in Finder")) {
+                        try? fm.createDirectory(at: s.savesFolder, withIntermediateDirectories: true)
+                        NSWorkspace.shared.open(s.savesFolder)
+                    }
+                    if !s.savesDefault { Button(L("Use default")) { s.resetSavesFolder() }.disabled(s.running) }
+                    Button(L("Change…")) { s.chooseSavesFolder() }.disabled(s.running)
+                }
+                Text(s.savesShared
+                     ? L("Saves, in-game settings and controls, shared by Rosetta 2 and Native ARM64 Wine. Changing the folder copies everything into the new one and leaves the old one as it is; when two copies differ, the newest saves are used and the other copy goes to Backups in the folder.")
+                     : L("WINMAC_DATA_DIR, WINMAC_SAVES_FOLDER=0 or data_dir in winmac.toml keeps saves elsewhere, so this folder is not used."))
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
     }

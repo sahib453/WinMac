@@ -60,6 +60,17 @@ struct LocalizationTests {
         let diagnostic = update.installDiagnostic("error 100%\n" + message)
         precondition(diagnostic.hasPrefix("error 100%\n") && diagnostic.contains("v1.2.3"))
         precondition(diagnostic.hasSuffix(message) != chinese)
+        let mirror = update.installDiagnostic("Couldn’t download v1.2.3 from the mirror. Try again later.")
+        precondition(mirror.contains("v1.2.3") && mirror.contains("镜像") == chinese)
+        for key in ["Configs", "Saves folder", "Native ARM64 Wine", "Reset keys…", "Prepare all pipelines"]
+            + CommunitySort.allCases.map(\.label) + builtinConfigs.flatMap({ [$0.name, $0.note, $0.author] }) {
+            precondition(en[key] != nil && zh[key] != key, key)
+        }
+        let output = quick.first { $0.id == "WINMAC_OUTPUT" }!
+        for size in ["1728x1080", "2304x1440"] {
+            let label = output.choices.first { $0.0 == size }!.1
+            precondition(label.contains("16:10") && label.contains("MacBook") && label.contains("屏幕") == chinese)
+        }
         if !chinese {
             for option in allOptions + PadOptions.all {
                 for key in [option.name, option.defaultLabel, option.hint] where !key.isEmpty {
@@ -91,6 +102,24 @@ struct LocalizationTests {
             let process = saved.process(root: root)
             hash.update(data: encoded)
             hash.update(data: Data(saved.command.utf8))
+            hash.update(data: try encoder.encode(process.arguments))
+            hash.update(data: try encoder.encode(process.environment))
+        }
+        Settings.arm64Supported = true
+        for (choice, translator) in [("arm64-crossarch", "crossarch"), ("arm64-fex", "fex")] {
+            let settings = Settings(values: [wineRuntime.id: choice, "WINMAC_OUTPUT": "1728x1080", "WINMAC_PREWARM": "full"])
+            let saved = SavedConfig(name: "Play", from: settings)
+            let shared = saved.switches
+            precondition(shared[wineRuntime.id] == nil && shared["WINMAC_OUTPUT"] == "1728x1080")
+            precondition(shared["WINMAC_PREWARM"] == "full")
+            let restored = ConfigMapping.apply(shared, to: settings)
+            precondition(restored.values[wineRuntime.id] == choice)
+            let process = restored.process(root: root, prewarmMode: "pipelines")
+            precondition(process.environment?["WINMAC_ARM64_TRANSLATOR"] == translator)
+            precondition(process.environment?["WINMAC_PREWARM"] == "pipelines")
+            hash.update(data: Data(SwitchLine.format(shared).utf8))
+            hash.update(data: try encoder.encode(restored))
+            hash.update(data: Data(restored.command.utf8))
             hash.update(data: try encoder.encode(process.arguments))
             hash.update(data: try encoder.encode(process.environment))
         }
