@@ -72,9 +72,12 @@
 //! stops the pad's input with no disconnect. Wine turns PS4 rumble over
 //! Bluetooth on (`bus_sdl.c`, "CW HACK 19629"). Without our rumble SDL still
 //! writes at open and, in its enhanced mode, a keep-alive after 0.5 s without
-//! a report; `SDL_JOYSTICK_HIDAPI_PS4_RUMBLE=0` in the environment beats
-//! Wine's hint (`SDL_hints.c:58`) and keeps a pad switched on afresh out of
-//! that mode (a pad already in it stays there until switched off).
+//! a report (`SDL_hidapi_ps4.c`). `SDL_JOYSTICK_HIDAPI_PS4_RUMBLE=0` in the
+//! environment beats Wine's hint (`SDL_hints.c:58`), and
+//! `patches-sdl/sdl-hidapi-ps4-bluetooth-output.patch` makes SDL honor it for
+//! Bluetooth pads: no enhanced mode and no output reports while the hint is
+//! unset or 0, with input parsing unchanged. winmac.sh exports it as 0 by
+//! default.
 //!
 //! `WINMAC_ONE_PAD=1`: the title sees one pad that
 //! is always there, the keyboard's stand-in, fed by the keyboard, the scripted

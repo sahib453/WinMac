@@ -1,0 +1,118 @@
+SDL hidapi PS4: gate Bluetooth enhanced mode and output writes on the rumble hint.
+
+Wine's HID bus turns SDL's PS4 rumble on over Bluetooth ("CW HACK 19629" in
+bus_sdl.c). SDL's PS4 driver then switches the pad into enhanced report mode
+and sends output reports from SDL_HIDAPI_SendRumble. The rumble thread holds
+the device's dev_lock while SDL_hid_write reaches IOHIDDeviceSetReport, which
+has no timeout; HIDAPI_UpdateDevices skips any device whose dev_lock is held,
+so a blocked write stops input updates with no disconnect. SDL also sends an
+output report when opening or entering enhanced mode and a keep-alive after
+0.5 s without reports, even when the title itself does not rumble.
+
+Setting SDL_JOYSTICK_HIDAPI_PS4_RUMBLE=0 in the environment beats Wine's
+SDL_SetHint from bus_sdl.c, but SDL 2.32.10 still enables enhanced mode from
+the Bluetooth state reports it receives and still sends output reports. Make
+the hint authoritative for Bluetooth PS4 pads: when it is unset or false,
+InitDevice, UpdateDevice, OpenJoystick, SetEnhancedMode, UpdateEffects,
+SendJoystickEffect and TickleBluetooth do not enter enhanced mode or send
+output reports. Incoming Bluetooth state reports are still parsed by the same
+UpdateDevice handler. Setting the hint to 1 keeps the original behaviour.
+
+Applied by tools/macos/build-deps.sh to SDL2 2.32.10 before building.
+--- a/src/joystick/hidapi/SDL_hidapi_ps4.c
++++ b/src/joystick/hidapi/SDL_hidapi_ps4.c
+@@ -160,6 +160,14 @@
+ 
+ static int HIDAPI_DriverPS4_SendJoystickEffect(SDL_HIDAPI_Device *device, SDL_Joystick *joystick, const void *effect, int size);
+ 
++/* Bluetooth output reports can block input updates in the HIDAPI lock, so only
++   send them when the PS4 rumble hint (which enables extended reports) is set. */
++static SDL_bool HIDAPI_DriverPS4_OutputAllowed(SDL_HIDAPI_Device *device)
++{
++    return !device->is_bluetooth ||
++           SDL_GetHintBoolean(SDL_HINT_JOYSTICK_HIDAPI_PS4_RUMBLE, SDL_FALSE);
++}
++
+ static void HIDAPI_DriverPS4_RegisterHints(SDL_HintCallback callback, void *userdata)
+ {
+     SDL_AddHintCallback(SDL_HINT_JOYSTICK_HIDAPI_PS4, callback, userdata);
+@@ -308,7 +316,8 @@
+ #endif
+             if (size > 0 &&
+                 data[0] >= k_EPS4ReportIdBluetoothState1 &&
+-                data[0] <= k_EPS4ReportIdBluetoothState9) {
++                data[0] <= k_EPS4ReportIdBluetoothState9 &&
++                HIDAPI_DriverPS4_OutputAllowed(device)) {
+                 ctx->enhanced_mode = SDL_TRUE;
+             }
+         }
+@@ -643,7 +652,8 @@
+     SDL_DriverPS4_Context *ctx = (SDL_DriverPS4_Context *)device->context;
+     DS4EffectsState_t effects;
+ 
+-    if (!ctx->enhanced_mode || !ctx->effects_supported) {
++    if (!ctx->enhanced_mode || !ctx->effects_supported ||
++        !HIDAPI_DriverPS4_OutputAllowed(device)) {
+         return SDL_Unsupported();
+     }
+ 
+@@ -671,7 +681,7 @@
+ {
+     SDL_DriverPS4_Context *ctx = (SDL_DriverPS4_Context *)device->context;
+ 
+-    if (ctx->enhanced_mode) {
++    if (ctx->enhanced_mode && HIDAPI_DriverPS4_OutputAllowed(device)) {
+         /* This is just a dummy packet that should have no effect, since we don't set the CRC */
+         Uint8 data[78];
+ 
+@@ -699,6 +709,10 @@
+ {
+     SDL_DriverPS4_Context *ctx = (SDL_DriverPS4_Context *)device->context;
+ 
++    if (!HIDAPI_DriverPS4_OutputAllowed(device)) {
++        return;
++    }
++
+     if (!ctx->enhanced_mode) {
+         ctx->enhanced_mode = SDL_TRUE;
+ 
+@@ -769,11 +783,12 @@
+         joystick->epowerlevel = SDL_JOYSTICK_POWER_WIRED;
+     }
+ 
+-    if (ctx->enhanced_mode) {
++    if (ctx->enhanced_mode && HIDAPI_DriverPS4_OutputAllowed(device)) {
+         /* Force initialization when opening the joystick */
+         ctx->enhanced_mode = SDL_FALSE;
+         HIDAPI_DriverPS4_SetEnhancedMode(device, joystick);
+     } else {
++        ctx->enhanced_mode = SDL_FALSE;
+         SDL_AddHintCallback(SDL_HINT_JOYSTICK_HIDAPI_PS4_RUMBLE,
+                             SDL_PS4RumbleHintChanged, ctx);
+     }
+@@ -838,12 +853,15 @@
+     Uint8 data[78];
+     int report_size, offset;
+ 
+-    if (!ctx->effects_supported) {
++    if (!ctx->effects_supported || !HIDAPI_DriverPS4_OutputAllowed(device)) {
+         return SDL_Unsupported();
+     }
+ 
+     if (!ctx->enhanced_mode) {
+         HIDAPI_DriverPS4_SetEnhancedMode(device, joystick);
++        if (!ctx->enhanced_mode) {
++            return SDL_Unsupported();
++        }
+     }
+ 
+     SDL_zeroa(data);
+@@ -1187,7 +1205,7 @@
+         case k_EPS4ReportIdBluetoothState7:
+         case k_EPS4ReportIdBluetoothState8:
+         case k_EPS4ReportIdBluetoothState9:
+-            if (!ctx->enhanced_mode) {
++            if (!ctx->enhanced_mode && HIDAPI_DriverPS4_OutputAllowed(device)) {
+                 /* This is the extended report, we can enable effects now */
+                 HIDAPI_DriverPS4_SetEnhancedMode(device, joystick);
+             }

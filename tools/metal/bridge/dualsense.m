@@ -118,7 +118,7 @@ static void count_request(FeedbackStats *s, const Sample *a)
 
 // GameInput bit order, matching gameinput.rs. Create and touchpad click both
 // mean View. The OS keeps the PS button. Up on the thumbsticks is positive.
-static Sample read_pad(GCDualSenseGamepad *p)
+static Sample read_pad(GCExtendedGamepad *p)
 {
     GCControllerButtonInput *buttons[] = {
         p.buttonMenu, p.buttonOptions, p.buttonA, p.buttonB, p.buttonX, p.buttonY,
@@ -132,7 +132,11 @@ static Sample read_pad(GCDualSenseGamepad *p)
     };
     for (unsigned i = 0; i < sizeof(buttons) / sizeof(buttons[0]); i++)
         if (buttons[i].isPressed) s.buttons |= 1ULL << i;
-    if (p.touchpadButton.isPressed) s.buttons |= 2;
+    if ([p isKindOfClass:GCDualSenseGamepad.class]) {
+        if (((GCDualSenseGamepad *)p).touchpadButton.isPressed) s.buttons |= 2;
+    } else if ([p isKindOfClass:GCDualShockGamepad.class]) {
+        if (((GCDualShockGamepad *)p).touchpadButton.isPressed) s.buttons |= 2;
+    }
     return s;
 }
 
@@ -351,6 +355,7 @@ static void submit(Sample *a, double now)
 // Controller state stays on the main queue. A handle engine can be absent,
 // even when the pad has adaptive triggers. Keep input and L2/R2 independent.
 static GCController *controller;
+static bool is_dualsense;
 static uint64_t generation;
 // Stable addresses for delayed callbacks. The first slot also serves the
 // single-player fallback for controllers without per-handle engines.
@@ -698,15 +703,17 @@ static void release_pad(void)
 {
     post_usb((UsbRequest){0});
     report_feedback(CACurrentMediaTime(), true);
-    GCDualSenseGamepad *p = (id)controller.extendedGamepad;
-    if (applied[0].kind) [p.leftTrigger setModeOff];
-    if (applied[1].kind) [p.rightTrigger setModeOff];
-    memset(applied, 0, sizeof(applied));
-    left_trigger(p.leftTrigger, 0, 0);
-    right_trigger(p.rightTrigger, 0, 0);
-    trigger_dirty = false;
+    if (is_dualsense) {
+        GCDualSenseGamepad *p = (id)controller.extendedGamepad;
+        if (applied[0].kind) [p.leftTrigger setModeOff];
+        if (applied[1].kind) [p.rightTrigger setModeOff];
+        memset(applied, 0, sizeof(applied));
+        left_trigger(p.leftTrigger, 0, 0);
+        right_trigger(p.rightTrigger, 0, 0);
+        trigger_dirty = false;
+    }
     stop_handles();
-    if (colored && old_color) controller.light.color = old_color;
+    if (colored && old_color && controller.light) controller.light.color = old_color;
     colored = false;
     old_color = nil;
     retry = 0;
@@ -720,19 +727,25 @@ static void select_pad(NSArray<GCController *> *pads)
     native_count = 0;
     for (GCController *c in pads)
         if ([c.extendedGamepad isKindOfClass:GCDualSenseGamepad.class]) native_count++;
-    if ([controller.extendedGamepad isKindOfClass:GCDualSenseGamepad.class] &&
+    GCExtendedGamepad *current = controller.extendedGamepad;
+    if (([current isKindOfClass:GCDualSenseGamepad.class] || [current isKindOfClass:GCDualShockGamepad.class]) &&
         [pads containsObject:controller]) return;
     if (controller) {
         release_pad();
         controller = nil;
-        fprintf(stderr, "winmac_metal: DualSense disconnected\n");
+        is_dualsense = false;
+        fprintf(stderr, "winmac_metal: native controller disconnected\n");
     }
     for (GCController *c in pads) {
-        if (![c.extendedGamepad isKindOfClass:GCDualSenseGamepad.class]) continue;
+        GCExtendedGamepad *gp = c.extendedGamepad;
+        bool ds = [gp isKindOfClass:GCDualSenseGamepad.class];
+        if (!ds && ![gp isKindOfClass:GCDualShockGamepad.class]) continue;
         controller = c;
+        is_dualsense = ds;
         generation++;
         split = separate_grips(c.haptics.supportedLocalities);
-        fprintf(stderr, "winmac_metal: native DualSense connected (grips %s, light %s)\n",
+        fprintf(stderr, "winmac_metal: native %s connected (grips %s, light %s)\n",
+                ds ? "DualSense" : "DualShock 4",
                 !c.haptics.supportedLocalities.count ? "unavailable" : split ? "separate" : "combined",
                 c.light ? "yes" : "no");
         break;
@@ -925,12 +938,14 @@ static void tick(void)
     bool focused = controller && (!NSApp || NSApp.isActive);
     if (!focused && was_focused) release_pad();
     was_focused = focused;
-    GCDualSenseGamepad *p = (id)controller.extendedGamepad;
+    GCExtendedGamepad *p = (id)controller.extendedGamepad;
+    bool ds = is_dualsense;
     Sample s = focused ? read_pad(p) : (Sample){0};
-    if (focused && active_tuning.touchpad) {
-        GCControllerDirectionPad *one = p.touchpadPrimary, *two = p.touchpadSecondary;
+    if (focused && ds && active_tuning.touchpad) {
+        GCDualSenseGamepad *dp = (id)p;
+        GCControllerDirectionPad *one = dp.touchpadPrimary, *two = dp.touchpadSecondary;
         float x = one.xAxis.value, y = one.yAxis.value, u = two.xAxis.value, v = two.yAxis.value;
-        bool click = p.touchpadButton.isPressed;
+        bool click = dp.touchpadButton.isPressed;
         os_unfair_lock_lock(&lock);
         bool map = now < touch.until;
         bool suppress = map || touch.menu || !(active_tuning.touchpad & 2);
@@ -942,10 +957,10 @@ static void tick(void)
         gesture = (struct swipe){0};
     }
     s.connection = controller ? generation : 0;
-    UsbReply usb = focused && active_tuning.audio ? read_usb(now) : (UsbReply){0};
-    s.motors[1] = usb.status;
+    UsbReply usb = focused && ds && active_tuning.audio ? read_usb(now) : (UsbReply){0};
+    s.motors[1] = ds ? usb.status : 0;
 #if defined(WM_USB_SPEAKER) && !defined(WM_SPEAKER_FIXTURE)
-    if (focused) s.motors[2] = active_tuning.audio ? usb.speaker :
+    if (focused && ds) s.motors[2] = active_tuning.audio ? usb.speaker :
         (active_tuning.speaker_enabled && active_tuning.speaker_level ? 2 : 1);
 #endif
     s.packet = ++packet;
@@ -962,24 +977,27 @@ static void tick(void)
     } else {
         handles(out.motors[0], out.motors[1], now);
     }
-    if (!game_trigger(p.leftTrigger, 0, brake_level))
-        left_trigger(p.leftTrigger, out.motors[2], brake_level);
-    if (!game_trigger(p.rightTrigger, 1, notch_level))
-        right_trigger(p.rightTrigger, out.motors[3], notch_level);
-    static bool audio_active;
-    if (active_tuning.audio || audio_active) {
-        audio_active = active_tuning.audio != 0;
-        post_usb((UsbRequest){
-            .connection = s.connection, .audio = active_tuning.audio,
-            .gain = active_tuning.gain, .pads = native_count, .triggers = trigger_dirty,
-            .standard = grips[0].low || grips[0].high || grips[1].low || grips[1].high,
+    if (ds) {
+        GCDualSenseGamepad *dp = (id)p;
+        if (!game_trigger(dp.leftTrigger, 0, brake_level))
+            left_trigger(dp.leftTrigger, out.motors[2], brake_level);
+        if (!game_trigger(dp.rightTrigger, 1, notch_level))
+            right_trigger(dp.rightTrigger, out.motors[3], notch_level);
+        static bool audio_active;
+        if (active_tuning.audio || audio_active) {
+            audio_active = active_tuning.audio != 0;
+            post_usb((UsbRequest){
+                .connection = s.connection, .audio = active_tuning.audio,
+                .gain = active_tuning.gain, .pads = native_count, .triggers = trigger_dirty,
+                .standard = grips[0].low || grips[0].high || grips[1].low || grips[1].high,
 #ifdef WM_USB_SPEAKER
-            .level = active_tuning.speaker_enabled ? active_tuning.speaker_level : 0,
-            .scanner = active_tuning.scanner,
+                .level = active_tuning.speaker_enabled ? active_tuning.speaker_level : 0,
+                .scanner = active_tuning.scanner,
 #endif
-        });
+            });
+        }
+        trigger_dirty = false;
     }
-    trigger_dirty = false;
     report_feedback(now, false);
 }
 
