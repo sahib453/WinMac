@@ -27,12 +27,34 @@ pub enum Target {
     /// The frame-rate counter in the window's corner (`winmac_gpu::live`):
     /// 0 off, 1 on.
     FrameCounter,
+    /// The title's own frame-rate limit (its settings block, `video.frameRateLimit`): frames a second,
+    /// from which the title makes its frame interval and its game clock's least step.
+    FrameRate,
+    /// First-person camera view (`crate::firstperson`): 0 off, 1 on (also toggled with F7).
+    FirstPerson,
+    /// First-person horizontal FOV in degrees (70..=120, 0 = title default).
+    FirstPersonFov,
+    /// Post-processing screen effects (next-launch shader strips or code patches).
+    ScreenEffect(ScreenEffect),
+    /// Title motion blur settings (`frame_settings_mgr_apply` / `needs_update`).
+    MotionBlur(MotionBlur),
     /// One of the mouse controls (`crate::modules::gameinput`, its
     /// `controls`; the Controls page).
     Control(Control),
+    /// Physical gamepad stick radial sensitivity (percent / 100.0).
+    StickSensitivity(Stick),
+    /// Physical gamepad stick response curve (0 linear, 1 quadratic).
+    StickCurve(Stick),
     /// Options for the native Apple GameController route.
     DualSense(Feedback),
     TestSpeaker,
+}
+
+/// Which physical thumbstick a response curve setting applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stick {
+    Left,
+    Right,
 }
 
 /// The controls the Controls page sets (`crate::modules::gameinput`).
@@ -58,11 +80,31 @@ pub enum Control {
     ClickFights,
 }
 
+/// Screen effects that can be disabled on next launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenEffect {
+    Vignette,
+    DarkEdges,
+    DepthOfField,
+    HeatHaze,
+    AimVignette,
+}
+
+/// Title motion blur controls applied via the frame settings manager.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MotionBlur {
+    Enabled,
+    Limit,
+    Scale,
+}
+
 /// When a changed value takes effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum When {
     /// While the title runs.
     Now,
+    /// On the next launch.
+    NextLaunch,
 }
 
 /// The page of the menu and the section of the file.
@@ -102,6 +144,11 @@ const fn c(text: &'static str, value: f64) -> Choice {
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+const STICK_SENSITIVITY: &[Choice] = &[
+    c("25%", 0.25), c("50%", 0.5), c("75%", 0.75), c("100%", 1.0),
+    c("125%", 1.25), c("150%", 1.5), c("200%", 2.0),
+];
+const STICK_CURVE: &[Choice] = &[c("linear", 0.0), c("quadratic", 1.0)];
 const STRENGTH: &[Choice] = &[
     c("off", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("5", 5.0),
     c("6", 6.0), c("7", 7.0), c("8", 8.0), c("9", 9.0), c("10", 10.0),
@@ -152,6 +199,112 @@ pub const SETTINGS: &[Setting] = &[
         about: "The counter in the window's top left corner, all of it: the frame rate and frame time (with frame generation making frames, the rate shown, marked FG), the Mac's CPU and the program's memory, and while Metal pipelines are being built, how many are pending and done.",
         target: Target::FrameCounter,
         choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "frame_rate",
+        page: Page::Picture,
+        label: "Frame-rate limit",
+        about: "The most frames a second the title makes. It is the title's own setting, so the world keeps its speed at any limit (physics, driving and animation follow it). Set it only as high as your Mac holds steadily.",
+        target: Target::FrameRate,
+        choices: &[
+            c("20", 20.0), c("25", 25.0), c("30", 30.0), c("35", 35.0), c("40", 40.0), c("45", 45.0),
+            c("50", 50.0), c("55", 55.0), c("60", 60.0), c("72", 72.0), c("90", 90.0), c("120", 120.0),
+        ],
+        when: When::Now,
+    },
+    Setting {
+        key: "first_person",
+        page: Page::Picture,
+        label: "First-person view",
+        about: "Switches to the title's first-person camera (also toggled at any time with F7).",
+        target: Target::FirstPerson,
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "first_person_fov",
+        page: Page::Picture,
+        label: "First-person FOV",
+        about: "Horizontal 16:9 field of view in first-person mode (70 to 120 degrees); default keeps the title's own lens.",
+        target: Target::FirstPersonFov,
+        choices: &[
+            c("70", 70.0), c("75", 75.0), c("80", 80.0), c("85", 85.0), c("90", 90.0),
+            c("95", 95.0), c("100", 100.0), c("105", 105.0), c("110", 110.0), c("115", 115.0),
+            c("120", 120.0),
+        ],
+        when: When::Now,
+    },
+    Setting {
+        key: "vignette",
+        page: Page::Picture,
+        label: "Vignette",
+        about: "Post-processing screen vignette. Turn off to strip from shaders on next launch.",
+        target: Target::ScreenEffect(ScreenEffect::Vignette),
+        choices: SWITCH,
+        when: When::NextLaunch,
+    },
+    Setting {
+        key: "dark_edges",
+        page: Page::Picture,
+        label: "Dark screen edges",
+        about: "Dark edge gradient on composites and local exposure. Turn off to strip on next launch.",
+        target: Target::ScreenEffect(ScreenEffect::DarkEdges),
+        choices: SWITCH,
+        when: When::NextLaunch,
+    },
+    Setting {
+        key: "depth_of_field",
+        page: Page::Picture,
+        label: "Depth of field",
+        about: "Post-processing depth of field blur. Turn off to strip from shaders on next launch.",
+        target: Target::ScreenEffect(ScreenEffect::DepthOfField),
+        choices: SWITCH,
+        when: When::NextLaunch,
+    },
+    Setting {
+        key: "heat_haze",
+        page: Page::Picture,
+        label: "Heat haze",
+        about: "Post-processing heat distortion shimmer. Turn off to strip from shaders on next launch.",
+        target: Target::ScreenEffect(ScreenEffect::HeatHaze),
+        choices: SWITCH,
+        when: When::NextLaunch,
+    },
+    Setting {
+        key: "aim_vignette",
+        page: Page::Picture,
+        label: "Aim & speed vignette",
+        about: "Darker exposure spot-meter vignette when aiming or moving fast. Takes effect on next launch.",
+        target: Target::ScreenEffect(ScreenEffect::AimVignette),
+        choices: SWITCH,
+        when: When::NextLaunch,
+    },
+    Setting {
+        key: "motion_blur",
+        page: Page::Picture,
+        label: "Motion blur",
+        about: "The title's motion blur.",
+        target: Target::MotionBlur(MotionBlur::Enabled),
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "motion_blur_limit",
+        page: Page::Picture,
+        label: "Motion blur limit",
+        about: "Maximum motion blur length in pixels (the title's default is 16).",
+        target: Target::MotionBlur(MotionBlur::Limit),
+        choices: &[c("4", 4.0), c("8", 8.0), c("12", 12.0), c("16", 16.0), c("24", 24.0), c("32", 32.0)],
+        when: When::Now,
+    },
+    Setting {
+        key: "motion_blur_scale",
+        page: Page::Picture,
+        label: "Motion blur scale",
+        about: "Strength multiplier on motion blur length (the title's default is 1).",
+        target: Target::MotionBlur(MotionBlur::Scale),
+        choices: &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0)],
         when: When::Now,
     },
     Setting {
@@ -233,6 +386,42 @@ pub const SETTINGS: &[Setting] = &[
         about: "With no weapon out, the left button also presses X, the fight button.",
         target: Target::Control(Control::ClickFights),
         choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "left_stick_sensitivity",
+        page: Page::Controls,
+        label: "Left stick sensitivity",
+        about: "Radial sensitivity multiplier for the physical left thumbstick during gameplay.",
+        target: Target::StickSensitivity(Stick::Left),
+        choices: STICK_SENSITIVITY,
+        when: When::Now,
+    },
+    Setting {
+        key: "left_stick_curve",
+        page: Page::Controls,
+        label: "Left stick curve",
+        about: "Response curve for the physical left thumbstick: linear or quadratic (finer control near center).",
+        target: Target::StickCurve(Stick::Left),
+        choices: STICK_CURVE,
+        when: When::Now,
+    },
+    Setting {
+        key: "right_stick_sensitivity",
+        page: Page::Controls,
+        label: "Right stick sensitivity",
+        about: "Radial sensitivity multiplier for the physical right thumbstick during gameplay.",
+        target: Target::StickSensitivity(Stick::Right),
+        choices: STICK_SENSITIVITY,
+        when: When::Now,
+    },
+    Setting {
+        key: "right_stick_curve",
+        page: Page::Controls,
+        label: "Right stick curve",
+        about: "Response curve for the physical right thumbstick: linear or quadratic (finer aim near center).",
+        target: Target::StickCurve(Stick::Right),
+        choices: STICK_CURVE,
         when: When::Now,
     },
     Setting {

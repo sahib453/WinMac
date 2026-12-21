@@ -5,7 +5,7 @@ members = ["crates/*", "apps/*", "xtask"]
 exclude = ["tests/fixtures"]
 
 [workspace.package]
-version = "0.1.9"
+version = "0.1.14"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
@@ -22,8 +22,11 @@ winmac-shader = { path = "crates/winmac-shader" }
 winmac-formats = { path = "crates/winmac-formats" }
 winmac-pipeline = { path = "crates/winmac-pipeline" }
 winmac-game = { path = "crates/winmac-game" }
+winmac-ultrawide = { path = "crates/winmac-ultrawide" }
 
 # External crates
+# BCPack, AVX2 with scalar fallback (MIT OR Apache-2.0). Verify parity before updating.
+fast-bcpack = "=0.2.0"
 anyhow = "1.0.104"
 thiserror = "2.0.21"
 clap = { version = "4.6.9", features = ["derive"] }
@@ -65,10 +68,12 @@ opt-level = 2
 debug = "line-tables-only"
 # Across crates: the title's calls enter winmac-hle and cross into winmac-gpu, and without this nothing is inlined
 # over that line.
-lto = "thin"
+lto = "fat"
+codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p winmac --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
+codegen-units = 16

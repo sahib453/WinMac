@@ -3,6 +3,8 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
+use std::io::Write;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::xgameruntime::{
     Guid, HRESULT, Interface, Methods, NOT_SUPPORTED, Object, add_ref, missing, put, text,
@@ -127,13 +129,93 @@ fn last_error() -> HRESULT {
     (0x8007_0000 | (code & 0xffff)) as i32
 }
 
-// shortcut: screenshots fail as if capture were unavailable. Taking one needs
-// a hook in the GPU side: the last presented frame read back as BGRA8 (size,
-// row pitch, bytes) on request, e.g. `winmac_gpu::last_frame() ->
-// Option<Frame>`, copied from the back buffer after `PresentX`.
-extern "system" fn take_screenshot(_: This, _user: *const c_void, _result: *mut c_void) -> HRESULT {
-    tracing::info!("screenshot not taken");
-    NOT_SUPPORTED
+/// `XAppCaptureTakeScreenshotResult` from `XAppCapture.h`.
+#[repr(C)]
+struct XAppCaptureTakeScreenshotResult {
+    local_id: [u8; 250],
+    available_formats: u16,
+}
+
+const _: () = assert!(size_of::<XAppCaptureTakeScreenshotResult>() == 252);
+const _: () = assert!(align_of::<XAppCaptureTakeScreenshotResult>() == 2);
+const _: () = assert!(std::mem::offset_of!(XAppCaptureTakeScreenshotResult, local_id) == 0);
+const _: () = assert!(std::mem::offset_of!(XAppCaptureTakeScreenshotResult, available_formats) == 250);
+
+impl XAppCaptureTakeScreenshotResult {
+    fn sdr(id: &str) -> Option<Self> {
+        const SDR: u16 = 1;
+        let mut result = Self {
+            local_id: [0; 250],
+            available_formats: SDR,
+        };
+        if id.len() >= result.local_id.len() {
+            return None;
+        }
+        result.local_id[..id.len()].copy_from_slice(id.as_bytes());
+        Some(result)
+    }
+}
+
+type Screenshot = Result<XAppCaptureTakeScreenshotResult, Box<dyn std::error::Error>>;
+
+extern "system" fn take_screenshot(
+    _: This,
+    _user: *const c_void,
+    result: *mut XAppCaptureTakeScreenshotResult,
+) -> HRESULT {
+    screenshot_with(result, save_screenshot)
+}
+
+fn screenshot_with(
+    result: *mut XAppCaptureTakeScreenshotResult,
+    save: impl FnOnce() -> Screenshot,
+) -> HRESULT {
+    const E_FAIL: HRESULT = 0x8000_4005u32 as i32;
+    if result.is_null() {
+        return super::xasync::E_INVALIDARG;
+    }
+    match save() {
+        Ok(value) => put(result, value),
+        Err(e) => {
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| {
+                tracing::warn!(
+                    error = %e,
+                    "screenshot: PNG not saved, check the data directory and try again in photo mode (said once)"
+                )
+            });
+            E_FAIL
+        }
+    }
+}
+
+fn save_screenshot() -> Screenshot {
+    let folder = winmac_core::config::Config::load()?.data_subdir("screenshots")?;
+    let (id, png) = winmac_gpu::photo::capture_png()?;
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let local_id = format!("photo-{timestamp}-{}-{id}", std::process::id());
+    let result = XAppCaptureTakeScreenshotResult::sdr(&local_id).ok_or("screenshot ID too long")?;
+    let path = folder.join(format!("{local_id}.png"));
+    winmac_core::policy::ensure_outside_repo(&path)?;
+    write_new(&path, |file| file.write_all(&png))?;
+    tracing::info!(%local_id, "screenshot: saved PNG in the data directory's screenshots folder");
+    Ok(result)
+}
+
+fn write_new(
+    path: &std::path::Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut file = std::fs::File::create_new(path)?;
+    if let Err(error) = write(&mut file) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(())
 }
 
 static HDR_VTABLE: Methods<5> = Methods([

@@ -38,16 +38,19 @@ Rosetta and a finished `./setup.sh`. It
 2. compiles the graphs and native weights for every mode below with the
    port's own tools, inside that folder (about a minute);
 3. runs `smoke.sh` for each mode on this Mac's GPU, with one log per mode at
-   `target/fsr4-smoke-<mode>.log`;
+   `target/fsr4-smoke-<arch>-<mode>.log`;
 4. if a mode passed, builds the bridge with the adapter into `target/metal-fsr4`
    (`WINMAC_BUILD_FSR4=1 tools/macos/metal-bridge.sh`). The regular bridge in
    `target/metal` is not touched and needs none of this.
 
 After the bridge builds, the installer records which modes passed in
 `target/metal-fsr4/validated-modes`, alongside the runtime folder they were
-tested against. It reports ready when every mode offered by that runtime
-passes. A partial install makes only passing modes available. If every check
-fails or the bridge build fails, the installer exits with an error. Starting
+tested against. Native ARM64 uses its own checks and record under
+`target/metal-arm64-fsr4`. Each bridge only uses modes verified for its
+architecture. The installer reports ready when every mode offered by that runtime
+passes. A partial install makes only passing modes available. If all checks fail for an
+architecture, the installer still checks the other architecture when configured
+and exits with an error. A bridge build failure also stops the install. Starting
 revalidation clears the previous result and keeps the model data on disk.
 
 ### Validate an existing installation
@@ -93,7 +96,10 @@ modes and the MetalFX choices. M1 to M4 run FSR 4 on the port's slower kernels.
 FSR 4 takes MetalFX temporal's place on the title's own FidelityFX upscale,
 with the same color, depth, motion and jitter, at whatever render size is set
 (`WINMAC_UPSCALER_MODE`; Balanced by default). The graphs are for 1920 × 1080
-output. A run that uses it logs `winmac_metal: first FSR 4 frame encoded
+output; the Lite model also gets its 2160 tier, for outputs above that (the
+Series X profile at 2560 × 1440 with `WINMAC_UPSCALER=metalfx`: seen running on
+an M5 Pro, Apple family 10, at 1484 × 834 to 2560 × 1440; the full models fall
+back to MetalFX temporal there). A run that uses it logs `winmac_metal: first FSR 4 frame encoded
 <render size> -> 1920x1080`; a frame the adapter refuses logs
 `winmac_fsr4: fallback (<reason>)` and MetalFX temporal upscales it.
 

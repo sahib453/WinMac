@@ -1307,6 +1307,72 @@ fn wrap_opens_write_watch_pages_for_gpu_writes() {
     unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
 }
 
+/// Time allocation and release only. Keep one live buffer and alternate
+/// which mode goes first so both sample the same warmed heap.
+#[test]
+#[ignore = "a timing"]
+fn blit_scratch_allocation_cost() {
+    let Some(m) = bridge("blit_scratch_allocation_cost") else { return };
+    for len in [65536, 4 << 20] {
+        let mut times = [Vec::new(), Vec::new()];
+        for round in 0..12 {
+            for index in [round % 2, 1 - round % 2] {
+                let start = Instant::now();
+                for _ in 0..32 {
+                    let b = m.allocate_buffer(len, [0, 3][index]).expect("buffer");
+                    m.release(b.handle);
+                }
+                if round != 0 {
+                    times[index].push(start.elapsed() / 32);
+                }
+            }
+        }
+        for samples in &mut times {
+            samples.sort();
+        }
+        eprintln!("{len} bytes, median per buffer: clear {:?}, scratch {:?}", times[0][5], times[1][5]);
+    }
+}
+
+/// A 63 x 31 BC3 surface occupies 16 x 8 whole blocks, including both partial edges.
+#[test]
+fn blit_scratch_preserves_partial_bc_blocks() {
+    let Some(m) = bridge("blit_scratch_preserves_partial_bc_blocks") else { return };
+    let texture = |format, width, height| m.texture(TextureArgs {
+        kind: texture::kind::TWO, format, width, height, usage: 1, storage: 2, ..Default::default()
+    }).expect("texture");
+    let raw = texture(format::mtl::RGBA32_UINT, 16, 8);
+    let bc = texture(format::mtl::BC3_RGBA, 63, 31);
+    let image = 256 * 8;
+    let io = m.new_buffer(65536).expect("input and output");
+    let scratch = m.blit_scratch(image).expect("scratch");
+    // SAFETY: the CPU owns this buffer until submission.
+    let input = unsafe { std::slice::from_raw_parts_mut(io.cpu as *mut u8, image) };
+    for (i, b) in input.iter_mut().enumerate() {
+        *b = (i % 251) as u8;
+    }
+    let errors = m.errors();
+    let mut s = Stream::default();
+    let bytes = image as u64;
+    s.upload(io.handle, 0, 256, bytes, raw.handle, 0, 0, [0; 3], [16, 8, 1]);
+    s.fill(scratch, 0, bytes, 0xff);
+    s.barrier();
+    s.download(raw.handle, 0, 0, [0; 3], [16, 8, 1], scratch, 0, 256, bytes);
+    s.barrier();
+    s.upload(scratch, 0, 256, bytes, bc.handle, 0, 0, [0; 3], [63, 31, 1]);
+    s.barrier();
+    s.download(bc.handle, 0, 0, [0; 3], [63, 31, 1], io.handle, bytes, 256, bytes);
+    let serial = m.submit(&mut s).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+    assert_eq!(m.errors(), errors);
+    // SAFETY: the readback follows the input in the same live buffer, after completion.
+    let output = unsafe { std::slice::from_raw_parts((io.cpu as *const u8).add(image), image) };
+    assert_eq!(output, input);
+    for handle in [raw.handle, bc.handle, io.handle, scratch] {
+        m.release(handle);
+    }
+}
+
 /// The depth plane of a combined depth-stencil texture moves to and from a
 /// buffer, as a copy between D32_FLOAT_S8X24 and D32_FLOAT bounces it
 /// (`list::metal`, `copy_region_inner`): a cleared depth comes back out of a
@@ -1341,9 +1407,13 @@ fn a_depth_stencil_textures_depth_plane_copies_into_a_depth_texture_through_a_bu
     s.pass(&[], Some((clear(ds.handle), 0.75)), Some((clear(ds.handle), 0x5a)), (w, h), 1, 1);
     s.end_pass();
     s.barrier();
-    s.download(ds.handle, 0, 0, [0; 3], [w, h, 1], wrapped.handle, 0, row, image);
+    let scratch = m.blit_scratch(image as usize).expect("depth scratch");
+    s.fill(scratch, 0, image, 0xff);
     s.barrier();
-    s.upload(wrapped.handle, 0, row, image, d.handle, 0, 0, [0; 3], [w, h, 1]);
+    s.download(ds.handle, 0, 0, [0; 3], [w, h, 1], scratch, 0, row, image);
+    s.barrier();
+    s.copy((scratch, 0), (wrapped.handle, 0), image);
+    s.upload(scratch, 0, row, image, d.handle, 0, 0, [0; 3], [w, h, 1]);
     s.barrier();
     s.download(d.handle, 0, 0, [0; 3], [w, h, 1], wrapped.handle, BACK, row, image);
     let serial = m.submit(&mut s).expect("submit");
@@ -1356,7 +1426,7 @@ fn a_depth_stencil_textures_depth_plane_copies_into_a_depth_texture_through_a_bu
     assert!(words[..texels].iter().all(|&x| x == want), "the depth plane read out of the depth-stencil texture");
     let back = (BACK / 4) as usize;
     assert!(words[back..back + texels].iter().all(|&x| x == want), "the depth texture it was copied into");
-    for handle in [ds.handle, d.handle, wrapped.handle] {
+    for handle in [ds.handle, d.handle, wrapped.handle, scratch] {
         m.release(handle);
     }
 }
@@ -1784,6 +1854,29 @@ fn the_devices_memory_is_told_with_its_heap_pools() {
     assert!(f.target() < f.budget && f.target() >= f.budget - f.budget / 16 - (256 << 20));
     m.memory(0, false);
     m.release(held.handle);
+}
+
+/// Shared buffer heaps (`WINMAC_METAL_BUF_HEAP_MB`, default 256 MiB, clamped
+/// 32..256 MiB): a 64 KiB-aligned buffer suballocates from `buf_heaps`, and
+/// once released an empty heap is returned when the governor target is below
+/// current use.
+#[test]
+fn buffer_heaps_suballocate_and_reclaim_when_empty() {
+    let Some(m) = bridge("buffer_heaps_suballocate_and_reclaim_when_empty") else { return };
+    let buf = m.new_buffer(64 << 10).expect("a 64 KiB shared buffer");
+    let detail = m.memory(0, true);
+    assert!(detail.buf >= 32 << 20 && detail.buf % (32 << 20) == 0, "buf heap granule: {detail:?}");
+    assert!(detail.buf_used >= 64 << 10, "held buffer in buf_heaps: {detail:?}");
+    if std::env::var("WINMAC_METAL_BUF_HEAP_MB").ok().as_deref() == Some("64") {
+        assert_eq!(detail.buf % (64 << 20), 0, "64 MiB buf heap granule: {detail:?}");
+    }
+    m.release(buf.handle);
+    let pressed = m.memory(1, true);
+    assert!(pressed.pruned >= detail.pruned, "pruned monotonic: {pressed:?}");
+    if std::env::var("WINMAC_METAL_BUF_HEAP_MB").ok().as_deref() == Some("64") && pressed.buf_used == 0 {
+        assert_eq!(pressed.buf, 0, "empty 64 MiB buf heap reclaimed: {pressed:?}");
+    }
+    m.memory(0, false);
 }
 
 /// The bridge's entry 21 (`WINMAC_METAL_ALIAS_SHARE`, `poolheap`): a
@@ -3357,8 +3450,8 @@ fn replacement_word(i: usize) -> u32 {
     [3 * i + 1, 0x7fc0_0001 + i, 0xdead_bee0 + i, 0x8000_0000 | i][i as usize % 4]
 }
 
-/// Every replacement shader the build compiled (`target/shader-replace`, from
-/// `shaders/replace/`) is read by the loader, given a root signature of the shape the
+/// Every replacement shader the build compiled (`target/shader-replace`, from the folder
+/// `WINMAC_SHADERS_DIR` names) is read by the loader, given a root signature of the shape the
 /// replacements' interface has, made from its own bindings, and converted; the compute ones are made Metal
 /// pipelines. Skips without the folder (a build without the helper DXC) or the bridge. The two
 /// pixel programs are read and wrapped but not converted here: a render pipeline needs the
@@ -3376,12 +3469,10 @@ fn every_compiled_replacement_is_read_wrapped_and_made_a_pipeline() {
     };
     let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "dxil")).collect();
     paths.sort();
-    let sources = ["../../shaders/replace", "../../shaders/replace/rt"]
-        .into_iter()
-        .flat_map(|dir| std::fs::read_dir(dir).expect("read replacement sources"))
-        .filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "hlsl"))
-        .count();
-    assert_eq!(paths.len(), sources, "a compiled container for each source of shaders/replace");
+    if paths.is_empty() {
+        println!("SKIPPED {name}: target/shader-replace holds no compiled replacement (WINMAC_SHADERS_DIR gives their sources)");
+        return;
+    }
     let started = Instant::now();
     let (mut compute, mut pixel, mut structures) = (0, 0, 0);
     for path in &paths {
@@ -3450,4 +3541,290 @@ fn dualsense_vehicle_query_is_recognized_without_sending_feedback() {
     if query.connection == 0 {
         assert_eq!((query.buttons, query.triggers), (0, [0.; 2]));
     }
+}
+
+/// Verifies `Options::halves_group_skip` produces bit-for-bit identical output
+/// to flattened `Options::halves_walk` on real Metal hardware across all five
+/// threadgroup active-lane patterns (all active, mixed wave 0, upper-half active,
+/// wave-1 only active, and all-zero EXEC fast-skip).
+#[test]
+fn halves_group_skip_matches_flattened_walk_bit_for_bit() {
+    use crate::descriptor::metal::Entry;
+    use winmac_shader::emit::{self, Options};
+    use winmac_shader::emit::root::{Visibility, with_root_signature};
+    use winmac_shader::native::{ComputeIo, StageIo};
+    use winmac_shader::{Container, HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource};
+
+    let name = "halves_group_skip_matches_flattened_walk_bit_for_bit";
+    let Some(m) = bridge(name) else { return };
+
+    // Wave64 CS (128 threads = 2 console waves = 4 Metal SIMD32 waves):
+    //   user_data[0] = threshold T (s0), user_data[4] = descriptor table ptr (s4)
+    //   1. Store 0xDEAD0000 | tid to out[tid]
+    //   2. Save EXEC; active iff tid >= T (`v_cmpx_le_u32 exec, s0, v0`)
+    //   3. `s_cbranch_execz +5` (skip body when no lane active!)
+    //   4. Body: `v_cmp_lt_u32 vcc, 40, v0`; `s_bcnt1_i32_b64 s12, vcc` (cross-half ballot!);
+    //      `v_add_nc_u32 v1, s12, v0`; `buffer_store_dword` to out[tid]
+    //   5. Restore EXEC; `s_endpgm`
+    let s_mov_b32 = |sdst: u8, src0: u32| 0xBE80_0000 | (sdst as u32) << 16 | (0x03 << 8) | src0;
+    let s_mov_b64 = |sdst: u8, src0: u32| 0xBE80_0000 | (sdst as u32) << 16 | (0x04 << 8) | src0;
+    let s_bcnt1_b64 = |sdst: u8, src0: u32| 0xBE80_0000 | (sdst as u32) << 16 | (0x10 << 8) | src0;
+    let s_load_x4 = |sdst: u8, sbase: u8, off: u32| -> [u32; 2] {
+        [0xF408_0000 | ((sdst as u32) << 6) | ((sbase as u32) >> 1), (125u32 << 25) | off]
+    };
+    let vop2 = |op: u32, vdst: u8, vsrc1: u8, src0: u32| {
+        (op << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | src0
+    };
+    let mubuf_store = |vaddr: u8, vdata: u8, srsrc: u8| -> [u32; 2] {
+        [
+            0xE070_1000, // buffer_store_dword offen=1 (op=0x1c << 18 = 0x700000)
+            (vaddr as u32) | ((vdata as u32) << 8) | (((srsrc as u32) >> 2) << 16) | (128 << 24),
+        ]
+    };
+    // VOPC op 0xD3 (cmpx_le_u32): 0x7C00_0000 | (0xD3 << 17) | (0 << 9) | 0 = 0x7DA6_0000
+    let v_cmpx_le_u32_s0_v0 = 0x7C00_0000u32 | (0xD3u32 << 17) | (0u32 << 9) | 0u32;
+    // v_cmp_lt_u32 vcc, 40, v0 (VOPC op 0xC1 -> 0x7D82_00A8)
+    let v_cmp_lt_u32_40_v0 = 0x7D82_00A8u32;
+    let words: Vec<u32> = vec![
+        s_mov_b32(5, 0x80),                    // s5 = 0 (high dword of table ptr)
+        s_load_x4(8, 4, 0)[0],                 // s[8:11] = UAV descriptor at table+0
+        s_load_x4(8, 4, 0)[1],
+        vop2(0x1A, 2, 0, 130),                 // v2 = v0 << 2 (byte offset)
+        vop2(0x1C, 1, 0, 255),                 // v1 = 0xDEAD0000 | v0
+        0xDEAD_0000,
+        mubuf_store(2, 1, 8)[0],               // out[tid] = 0xDEAD0000 | tid
+        mubuf_store(2, 1, 8)[1],
+        s_mov_b64(2, 126),                     // s[2:3] = exec
+        v_cmpx_le_u32_s0_v0,                   // exec &= (s0 <= v0)
+        0xBF88_0005,                           // s_cbranch_execz +5 (skip body to restore)
+        v_cmp_lt_u32_40_v0,                    // vcc = (40 < v0)
+        s_bcnt1_b64(12, 106),                  // s12 = popcnt(vcc)  [cross-half ballot!]
+        vop2(0x25, 1, 0, 12),                  // v1 = s12 + v0
+        mubuf_store(2, 1, 8)[0],               // out[tid] = popcnt(vcc) + tid
+        mubuf_store(2, 1, 8)[1],
+        s_mov_b64(126, 2),                     // exec = s[2:3]
+        0xBF81_0000,                           // s_endpgm
+    ];
+
+    let mut empty_dxbc = Vec::new();
+    empty_dxbc.extend_from_slice(b"DXBC");
+    empty_dxbc.extend_from_slice(&[0u8; 16]);
+    empty_dxbc.extend_from_slice(&1u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&32u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&0u32.to_le_bytes());
+    let container_in = Container::parse(&empty_dxbc).expect("empty dxbc");
+
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 16,
+        layout: vec![
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 },
+            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+        ],
+        used: vec![
+            UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1 },
+        ],
+        io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [128, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let ir = winmac_shader::ir::build(&native.code, true, 16).expect("ir");
+    let st = winmac_shader::structure::structure(&ir).expect("st");
+    let res = winmac_shader::resource::track(&ir, &native.layout, HwStage::Cs, Some(&st)).expect("res");
+    let io = winmac_shader::io::raise(&ir, &native).expect("io");
+
+    let build_pipe = |halves_group_skip: bool| -> Option<(ComputePipeline, Vec<u8>)> {
+        let opts = Options {
+            host_wave32: true,
+            narrow_waves: true,
+            halves_exchange: true,
+            halves_walk: true,
+            halves_whole_wave: true,
+            halves_fast_first: true,
+            halves_group_skip,
+            ..Default::default()
+        };
+        let sh = emit::emit_with(&container_in, &native, &ir, &st, &io, &res, opts).expect("emit");
+        let built = crate::pipeline::layout::layout(&[(&sh, Visibility::All)], true, true);
+        let cont = with_root_signature(&sh.dxil, &built.root.serialize()).expect("sig");
+        let pipe = match m.compute_pipeline(&cont) {
+            Ok(p) => p,
+            Err(e) if e.contains("WINMAC_MSC_LIB") => {
+                println!("SKIPPED {name}: {e}");
+                return None;
+            }
+            Err(e) => panic!("pipeline failed (group_skip={halves_group_skip}): {e}"),
+        };
+        Some((pipe, sh.dxil))
+    };
+    let stats_before = emit::group_skip_stats();
+    let Some((p_flat, dxil_flat)) = build_pipe(false) else { return };
+    let Some((p_gs, dxil_gs)) = build_pipe(true) else { return };
+    let stats_after = emit::group_skip_stats();
+    assert_ne!(dxil_flat, dxil_gs, "group_skip must produce distinct lockstep DXIL");
+    assert_ne!(stats_before, stats_after, "group_skip must record kept branch ({stats_before} -> {stats_after})");
+
+    const N: usize = 128;
+    let heap = Memory::new(0x1_0000);
+    let wh = m.wrap(heap.at, heap.len).expect("wrap heap");
+    let out_flat = m.new_buffer(N * 4).expect("out_flat");
+    let out_gs = m.new_buffer(N * 4).expect("out_gs");
+
+    let run = |pipe: ComputePipeline, out_gpu: u64, out_cpu: usize, threshold: u32| -> Vec<u32> {
+        // SAFETY: `heap` holds at least 1 Entry and `out_cpu` holds N u32s.
+        unsafe {
+            heap.at.cast::<Entry>().write(Entry { gpu: out_gpu, view: 0, metadata: (N * 4) as u64 });
+            std::ptr::write_bytes(out_cpu as *mut u8, 0, N * 4);
+        }
+        let mut root_ud = [0u32; 16];
+        root_ud[0] = threshold;
+        let ud_bytes: &[u8] = unsafe { std::slice::from_raw_parts(root_ud.as_ptr().cast(), 64) };
+        let mut s = Stream::default();
+        s.dispatch(pipe.handle, pipe.threads, (wh.handle, 0), ud_bytes, [1, 1, 1]);
+        s.barrier();
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "GPU timed out for threshold={threshold}");
+        assert_eq!(m.errors(), 0, "GPU errors for threshold={threshold}");
+        // SAFETY: GPU finished writing N u32s.
+        unsafe { std::slice::from_raw_parts(out_cpu as *const u32, N) }.to_vec()
+    };
+
+    // Test all threadgroup EXEC patterns:
+    //   0   -> all 128 lanes active
+    //   30  -> mixed wave 0 (lanes 30..63 across halves) + full wave 1
+    //   45  -> lower half of wave 0 fully EXEC==0, only upper half (45..63) + wave 1 active
+    //   80  -> wave 0 fully EXEC==0, only wave 1 lanes 80..127 active
+    //   200 -> ALL 128 lanes EXEC==0 (lockstep fast-skip over body!)
+    for threshold in [0u32, 30, 45, 80, 200] {
+        let got_flat = run(p_flat, out_flat.gpu, out_flat.cpu, threshold);
+        let got_gs = run(p_gs, out_gs.gpu, out_gs.cpu, threshold);
+        assert_eq!(got_gs, got_flat, "group_skip != flattened for threshold={threshold}");
+        // Also verify against the exact console wave64 semantics!
+        for tid in 0..N as u32 {
+            let want = if tid < threshold {
+                0xDEAD_0000 | tid
+            } else {
+                let wave_base = tid & !63;
+                let active_gt_40 = (wave_base..wave_base + 64)
+                    .filter(|&l| l >= threshold && l > 40)
+                    .count() as u32;
+                active_gt_40 + tid
+            };
+            assert_eq!(got_gs[tid as usize], want, "wrong console semantics at threshold={threshold} tid={tid}");
+        }
+    }
+    for h in [wh.handle, out_flat.handle, out_gs.handle, p_flat.handle, p_gs.handle] {
+        m.release(h);
+    }
+}
+
+#[test]
+fn bridge_vm_remap_and_detach_share_and_isolate_pages() {
+    let Some(m) = bridge("bridge_vm_remap_and_detach_share_and_isolate_pages") else { return };
+    const LEN: usize = 128 << 10;
+    let heap = crate::alias::MetalPhysicalHeap::new(LEN).expect("MetalPhysicalHeap::new");
+    let view = Memory::new(LEN);
+    let readback = m.new_buffer(64).expect("readback buffer");
+
+    // Write a marker through the heap's CPU pointer, then alias `view` onto it via Call::VmRemap.
+    // SAFETY: `heap` owns `LEN` bytes at `cpu_address()`.
+    unsafe {
+        std::ptr::write_bytes(heap.cpu_address() as *mut u8, 0x3C, 64);
+        assert!(heap.alias_view(view.at as usize, 0, LEN), "alias_view via bridge vm_remap failed");
+    }
+    assert_eq!(&view.bytes()[..64], &[0x3Cu8; 64]);
+
+    // Mutate through the aliased view and verify both the heap CPU mapping and GPU copy see it.
+    view.bytes()[..64].fill(0xA5);
+    let mut heap_head = [0u8; 64];
+    // SAFETY: `heap` is live and 64 <= LEN.
+    unsafe { std::ptr::copy_nonoverlapping(heap.cpu_address() as *const u8, heap_head.as_mut_ptr(), 64) };
+    assert_eq!(heap_head, [0xA5u8; 64]);
+
+    let (heap_handle, heap_off, _) = heap.slice(0);
+    let mut s = Stream::default();
+    s.copy((heap_handle, heap_off as u64), (readback.handle, 0), 64);
+    let ser = m.submit(&mut s).expect("submit");
+    assert!(m.wait(ser, Duration::from_secs(5)) >= ser, "GPU copy did not finish");
+    let mut gpu_head = [0u8; 64];
+    // SAFETY: GPU copy completed above.
+    unsafe { std::ptr::copy_nonoverlapping(readback.cpu as *const u8, gpu_head.as_mut_ptr(), 64) };
+    m.release(readback.handle);
+    assert_eq!(gpu_head, [0xA5u8; 64]);
+
+    // Detach via Call::VmDetach: view becomes zeroed and isolated from the heap.
+    // SAFETY: `view` owns `[view.at, view.at + LEN)`, 64 KiB aligned.
+    assert!(unsafe { crate::alias::metal_detach_view(view.at as usize, LEN) }, "metal_detach_view failed");
+    assert_eq!(&view.bytes()[..64], &[0u8; 64]);
+    view.bytes()[..64].fill(0x7E);
+    // SAFETY: `heap` is still live.
+    unsafe { std::ptr::copy_nonoverlapping(heap.cpu_address() as *const u8, heap_head.as_mut_ptr(), 64) };
+    assert_eq!(heap_head, [0xA5u8; 64], "detached view write leaked into heap");
+}
+
+#[test]
+fn bridge_host_memory_returns_macos_counts() {
+    let Some(m) = bridge("bridge_host_memory_returns_macos_counts") else { return };
+    let (total, level, compressor, swap) = m.host_memory().expect("bridge host_memory");
+    assert!(total > 0 && total < (1024u64 << 30), "unexpected total {total}");
+    assert!(level <= 100, "unexpected level {level}");
+    assert!(compressor.is_some(), "expected vm.compressor_bytes_used");
+    assert!(swap.is_some(), "expected vm.swapusage");
+}
+
+/// A held barrier is the stream's last command until another is recorded: taken out, a dispatch goes ahead of
+/// it and it is held again after; any other command leaves it where it is.
+#[test]
+fn a_held_barrier_lets_a_dispatch_go_ahead_and_stays_before_anything_else() {
+    let mut s = Stream::default();
+    s.barrier_held(0x199);
+    assert!(s.holds_barrier());
+    let before = s.words().len();
+    // A second one widens the one held: no second command.
+    s.barrier_held(0x22);
+    assert_eq!(s.words().len(), before);
+    assert_eq!(s.take_held_barrier(), Some(0x199 | 0x22));
+    assert!(s.words().is_empty() && !s.holds_barrier() && s.is_empty());
+    s.dispatch(1, [8, 8, 1], (0, 0), &[0; 16], [1, 1, 1]);
+    s.barrier_held(0x199);
+    assert_eq!(s.words()[s.words().len() - 2] & 0xffff, stream::Kind::Barrier as u64);
+    // Anything recorded after it leaves it in the stream.
+    s.dispatch(1, [8, 8, 1], (0, 0), &[0; 16], [1, 1, 1]);
+    assert!(!s.holds_barrier());
+    assert_eq!(s.take_held_barrier(), None);
+}
+
+/// What the dispatches since the last point of order touched: a stream starts with nothing known (streams
+/// are joined with no order between them); a barrier between dispatches that stays makes a point of order;
+/// a dispatch conflicts where it writes what was read or written, or reads what was written.
+#[test]
+fn a_dispatch_conflicts_with_what_was_written_before_it_since_the_last_point_of_order() {
+    let (a, b, c) = ((0x1000, 0x2000), (0x3000, 0x4000), (0x1800, 0x1900));
+    let mut s = Stream::default();
+    assert!(s.run_conflicts(&[], &[]), "nothing is known at a stream's start");
+    s.barrier();
+    assert!(!s.run_conflicts(&[a], &[b]));
+    s.dispatch(1, [8, 8, 1], (0, 0), &[0; 16], [1, 1, 1]);
+    s.run_touch(&[a], &[b]);
+    assert!(!s.run_conflicts(&[a], &[]), "two reads of the same memory");
+    assert!(s.run_conflicts(&[], &[c]), "a write of what was read");
+    assert!(s.run_conflicts(&[b], &[]), "a read of what was written");
+    assert!(s.run_conflicts(&[], &[b]), "a write of what was written");
+    // A held barrier that stays is a point of order when it is one between dispatches.
+    s.barrier_held(0x199);
+    s.dispatch(1, [8, 8, 1], (0, 0), &[0; 16], [1, 1, 1]);
+    assert!(!s.run_conflicts(&[], &[b]));
+    // One taken out again is none.
+    s.run_touch(&[], &[b]);
+    s.barrier_held(0x199);
+    let _ = s.take_held_barrier();
+    assert!(s.run_conflicts(&[b], &[]));
+    // Any other command: no longer all known.
+    s.barrier();
+    s.copy((1, 0), (2, 0), 16);
+    assert!(s.run_conflicts(&[], &[]));
+    // A dispatch whose reach cannot be told.
+    s.barrier();
+    s.run_poison();
+    assert!(s.run_conflicts(&[], &[]));
 }

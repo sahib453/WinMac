@@ -1,6 +1,5 @@
-//! Screen effects left out of the title's post-processing at the switches' request, as
-//! VODKA's screen-effect rows (github.com/skuza-oss/vodka v0.7.5, `larp-gpu`'s
-//! `shader_cache`, GPL-3.0-or-later): `WINMAC_DEPTH_OF_FIELD=0`, `WINMAC_VIGNETTE=0`,
+//! Screen effects left out of the title's post-processing at the switches' request, after
+//! earlier GPL-3.0-or-later projects (see NOTICE): `WINMAC_DEPTH_OF_FIELD=0`, `WINMAC_VIGNETTE=0`,
 //! `WINMAC_DARK_EDGES=0` and `WINMAC_HEAT_HAZE=0`. Each effect is kept unless its switch is
 //! `0` (or `off`, `false`, `no`). The translator patches only the programs of exactly the
 //! shapes it looks for (`winmac_shader::emit::postfx_strips_for`): in the cache of the
@@ -9,8 +8,31 @@
 //! ([`key`]); every other program keeps its translation and its key.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use winmac_shader::emit::Strips;
+
+/// Optional overrides set from `settings.ini` before shader translation starts.
+/// Bits 0..=3: vignette, dark_edges, depth_of_field, heat_haze (1 = leave out).
+/// Bit 7: overrides were published.
+static SETTINGS_STRIPS: AtomicU8 = AtomicU8::new(0);
+
+/// Publishes saved `settings.ini` post-processing strip preferences before
+/// shader translation starts. Explicit `WINMAC_*` environment variables still
+/// take precedence over saved preferences.
+pub fn set_settings_strips(
+    vignette_off: bool,
+    dark_edges_off: bool,
+    depth_of_field_off: bool,
+    heat_haze_off: bool,
+) {
+    let bits = 0x80
+        | u8::from(vignette_off)
+        | (u8::from(dark_edges_off) << 1)
+        | (u8::from(depth_of_field_off) << 2)
+        | (u8::from(heat_haze_off) << 3);
+    SETTINGS_STRIPS.store(bits, Ordering::Release);
+}
 
 /// Whether a switch's value asks for its effect to be left out.
 fn left_out(value: Option<&str>) -> bool {
@@ -21,12 +43,17 @@ fn left_out(value: Option<&str>) -> bool {
 pub(crate) fn asked() -> Strips {
     static ASKED: OnceLock<Strips> = OnceLock::new();
     *ASKED.get_or_init(|| {
-        let off = |name: &str| left_out(std::env::var(name).ok().as_deref());
+        let saved = SETTINGS_STRIPS.load(Ordering::Acquire);
+        let has_saved = saved & 0x80 != 0;
+        let off = |name: &str, bit: u8| match std::env::var(name).ok() {
+            Some(v) if !v.trim().is_empty() => left_out(Some(&v)),
+            _ => has_saved && (saved & (1 << bit) != 0),
+        };
         let strips = Strips {
-            vignette: off("WINMAC_VIGNETTE"),
-            gradient: off("WINMAC_DARK_EDGES"),
-            dof: off("WINMAC_DEPTH_OF_FIELD"),
-            heat_haze: off("WINMAC_HEAT_HAZE"),
+            vignette: off("WINMAC_VIGNETTE", 0),
+            gradient: off("WINMAC_DARK_EDGES", 1),
+            dof: off("WINMAC_DEPTH_OF_FIELD", 2),
+            heat_haze: off("WINMAC_HEAT_HAZE", 3),
         };
         if strips.any() {
             tracing::info!(

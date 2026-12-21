@@ -35,10 +35,17 @@ pub mod relocate;
 mod replay;
 pub mod map_budget;
 pub mod masked;
+#[cfg(windows)]
+mod parachute_guard;
+#[cfg(windows)]
+pub use parachute_guard::enable_parachute_guard;
 pub mod probe_guard;
+pub mod ps5_rumble;
 pub mod resolution;
 pub mod stream_budget;
 pub mod time_step;
+pub mod upscaler;
+pub mod virtual_ui;
 pub mod wide;
 #[cfg(windows)]
 mod patch;

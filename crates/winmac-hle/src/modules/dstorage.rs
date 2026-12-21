@@ -142,18 +142,14 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
-    let cache_id = if super::dscache::any_on() {
+    let cache_id = if super::dscache::any_on() || super::dsstore::on() {
         super::dscache::FileId::from_file(&name, &file)
     } else {
         None
     };
     let file = Instance::create(
         Object::new("dstorage file", &FILE_VTABLE),
-        File {
-            file,
-            path: name,
-            cache_id,
-        },
+        File::new(file, name, cache_id),
     );
     put(out, file)
 }
@@ -298,12 +294,70 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 // Files.
 
+// A pool slot is unique for the lifetime of each worker. Keeping the
+// reopened handles in `File` lets the last request release Windows sharing
+// restrictions immediately, even when workers stay parked indefinitely
+// (see `NOTICE` for earlier GPL-3.0-or-later sources).
+thread_local! {
+    static READER_SLOT: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 1)) };
+}
+
 struct File {
     file: std::fs::File,
     /// As the title named it (diagnostics).
     path: String,
     /// Normalized file identity for `dscache` when enabled.
     cache_id: Option<super::dscache::FileId>,
+    /// Per-worker reopened handles so concurrent `seek_read` calls do not
+    /// serialize on the kernel's per-handle `FILE_OBJECT` lock.
+    slots: OnceLock<Box<[OnceLock<Option<std::fs::File>>]>>,
+    no_readers: AtomicBool,
+}
+
+impl File {
+    fn new(file: std::fs::File, path: String, cache_id: Option<super::dscache::FileId>) -> Self {
+        Self {
+            file,
+            path,
+            cache_id,
+            slots: OnceLock::new(),
+            no_readers: AtomicBool::new(false),
+        }
+    }
+
+    fn reader(&self) -> &std::fs::File {
+        let (slot, count) = READER_SLOT.get();
+        let slots = self
+            .slots
+            .get_or_init(|| (0..count).map(|_| OnceLock::new()).collect());
+        slots
+            .get(slot)
+            .and_then(|reader| reader.get_or_init(|| self.reopen()).as_ref())
+            .unwrap_or(&self.file)
+    }
+
+    fn reopen(&self) -> Option<std::fs::File> {
+        if self.no_readers.load(Ordering::Relaxed) {
+            return None;
+        }
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
+        const GENERIC_READ: u32 = 0x8000_0000;
+        // SAFETY: `self.file` is an open handle; the reopened handle is owned by us.
+        let handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, 0) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            if !self.no_readers.swap(true, Ordering::Relaxed) {
+                tracing::debug!(
+                    error = %std::io::Error::last_os_error(),
+                    "dstorage: ReOpenFile failed; using shared handle"
+                );
+            }
+            return None;
+        }
+        // SAFETY: freshly opened handle owned exclusively by this `File`.
+        Some(unsafe { std::fs::File::from_raw_handle(handle) })
+    }
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -385,10 +439,20 @@ type QueueRef = *const Instance<Queue>;
 /// Every queue's requests, run by a pool of workers.
 struct Scheduler {
     lanes: Mutex<Lanes>,
-    /// Requests to start, or staging space freed.
+    /// Primary workers wait here (woken by `wake_outside` without ever losing a
+    /// wake to an idle burst helper).
     work: Condvar,
+    /// `BELOW_NORMAL` overflow burst helpers wait here so they stay asleep on
+    /// light streaming and only wake when `burst_needed()` is true.
+    burst_work: Condvar,
     /// A request finished (for full queues and `close`).
     finished: Condvar,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Wake {
+    primaries: usize,
+    burst: bool,
 }
 
 /// Priority weights per class (low, normal, high and real-time), as the
@@ -412,8 +476,10 @@ struct Lanes {
     next_seq: u64,
     /// Total unstarted reads across all lanes (O(1) wake check).
     ready_reads: usize,
-    /// Workers currently asleep on `Scheduler::work`.
+    /// Primary workers currently asleep on `Scheduler::work`.
     idle: usize,
+    /// Burst helpers currently asleep on `Scheduler::burst_work`.
+    idle_burst: usize,
     /// Callers currently asleep on `Scheduler::finished`.
     finish_waiters: usize,
     /// Bytes of staging held by running requests, and the limit.
@@ -451,6 +517,12 @@ struct Lanes {
     /// (with [`Lanes::ordered`] these keep their place, else they go
     /// behind the later reads).
     overtaken: [u64; 3],
+    /// Primary worker count and how many primaries are currently executing.
+    primary_workers: usize,
+    busy_primaries: usize,
+    /// Backlog threshold for waking `BELOW_NORMAL` burst workers (`None` when
+    /// no burst worker started).
+    burst_threshold: Option<usize>,
 }
 
 /// mac: whether DirectStorage commands keep the sequence numbers of their
@@ -525,6 +597,8 @@ unsafe impl Send for Lane {}
 struct Job {
     lane: u64,
     seq: u64,
+    burst: bool,
+    boost: bool,
     request: Request,
     staging: u64,
 }
@@ -532,61 +606,139 @@ struct Job {
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
 
+/// Splits DirectStorage workers into normal-priority primaries and
+/// `BELOW_NORMAL` overflow burst helpers so fast-driving I/O bursts do not
+/// starve render or audio threads on 8–12 core Macs (see `NOTICE` for
+/// earlier GPL-3.0-or-later sources).
+fn dstorage_worker_split(parallelism: usize) -> (usize, usize) {
+    let base = parallelism.max(1);
+    let primary = if base <= 12 {
+        base.min(2)
+    } else {
+        base.min(4)
+    };
+    let burst = base.saturating_sub(primary).min(2);
+    (primary, burst)
+}
+
+/// Spends spawn attempts on primaries first so a failed spawn never leaves a
+/// surviving worker gated on burst demand.
+fn spawn_workers(
+    primary: usize,
+    burst: usize,
+    mut spawn: impl FnMut(usize, bool) -> bool,
+) -> Option<(usize, usize)> {
+    let mut started = 0;
+    for i in 0..primary + burst {
+        if spawn(i, started >= primary) {
+            started += 1;
+        }
+    }
+    (started != 0).then_some((started.min(primary), started.saturating_sub(primary)))
+}
+
+fn active_priority(base: i32, burst: bool, boost: bool) -> i32 {
+    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL;
+    if burst && boost {
+        base.max(THREAD_PRIORITY_NORMAL)
+    } else {
+        base
+    }
+}
+
+fn set_worker_priority(priority: i32, burst: bool) -> bool {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+    // SAFETY: the pseudo-handle refers to this worker thread.
+    if unsafe { SetThreadPriority(GetCurrentThread(), priority) } == 0 {
+        let error = std::io::Error::last_os_error();
+        tracing::warn!(priority, burst, %error, "dstorage: setting worker priority failed");
+        false
+    } else {
+        true
+    }
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
-    static SCHEDULER: OnceLock<Option<Scheduler>> = OnceLock::new();
-    static STARTED: std::sync::Once = std::sync::Once::new();
-    let scheduler = SCHEDULER
-        .get_or_init(|| {
-            Some(Scheduler {
-                lanes: Mutex::new(Lanes {
-                    lanes: HashMap::new(),
-                    next_id: 0,
-                    next_seq: 0,
-                    ready_reads: 0,
-                    idle: 0,
-                    finish_waiters: 0,
-                    staged: 0,
-                    staging: STAGING,
-                    starved: false,
-                    clock: [0; 3],
-                    now: 0,
-                    lane_now: [0; 3],
-                    batch_completions: [0; 3],
-                    batched: batch_on(),
-                    done: Default::default(),
-                    refused: 0,
-                    bcpack: Default::default(),
-                    pages: 0,
-                    since: None,
-                    ordered: order_on(),
-                    overtaken: [0; 3],
-                }),
-                work: Condvar::new(),
-                finished: Condvar::new(),
-            })
-        })
-        .as_ref()?;
-    STARTED.call_once(|| {
-        // `WINMAC_DSTORAGE_WORKERS`: more reads in flight for storage
-        // with a long wait per read (a network share), else one per core.
-        let workers = std::env::var("WINMAC_DSTORAGE_WORKERS")
+    static SCHEDULER: OnceLock<Scheduler> = OnceLock::new();
+    static STARTED: OnceLock<Option<&'static Scheduler>> = OnceLock::new();
+    *STARTED.get_or_init(|| {
+        let scheduler = SCHEDULER.get_or_init(|| Scheduler {
+            lanes: Mutex::new(Lanes {
+                lanes: HashMap::new(),
+                next_id: 0,
+                next_seq: 0,
+                ready_reads: 0,
+                idle: 0,
+                idle_burst: 0,
+                finish_waiters: 0,
+                staged: 0,
+                staging: STAGING,
+                starved: false,
+                clock: [0; 3],
+                now: 0,
+                lane_now: [0; 3],
+                batch_completions: [0; 3],
+                batched: batch_on(),
+                done: Default::default(),
+                refused: 0,
+                bcpack: Default::default(),
+                pages: 0,
+                since: None,
+                ordered: order_on(),
+                overtaken: [0; 3],
+                primary_workers: 0,
+                busy_primaries: 0,
+                burst_threshold: None,
+            }),
+            work: Condvar::new(),
+            burst_work: Condvar::new(),
+            finished: Condvar::new(),
+        });
+        // `WINMAC_DSTORAGE_WORKERS`: explicit primary worker count (disables
+        // burst split); otherwise cap primaries and add `BELOW_NORMAL` burst
+        // overflow workers so streaming never starves render or audio.
+        let explicit = std::env::var("WINMAC_DSTORAGE_WORKERS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|&n| (1..=256).contains(&n))
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-        let started = (0..workers)
-            .filter(|i| {
-                std::thread::Builder::new()
-                    .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
-                    .is_ok()
-            })
-            .count();
-        tracing::info!(workers = started, "dstorage: workers");
-    });
-    Some(scheduler)
+            .filter(|&n| (1..=256).contains(&n));
+        let (primary, burst) = match explicit {
+            Some(n) => (n, 0),
+            None => dstorage_worker_split(std::thread::available_parallelism().map_or(4, |n| n.get())),
+        };
+        let total = primary + burst;
+        let mut slot = 0;
+        let (started, burst_started) = spawn_workers(primary, burst, |i, helper| {
+            let name = if helper {
+                format!("dstorage burst {i}")
+            } else {
+                format!("dstorage {i}")
+            };
+            let reader = (slot, total);
+            let ok = std::thread::Builder::new()
+                .name(name)
+                .spawn(move || {
+                    READER_SLOT.set(reader);
+                    work(scheduler, helper);
+                })
+                .is_ok();
+            slot += usize::from(ok);
+            ok
+        })?;
+        {
+            let mut lanes = scheduler.lock();
+            lanes.primary_workers = started;
+            lanes.burst_threshold = (burst_started > 0).then_some((started * 2).max(4));
+        }
+        tracing::info!(
+            workers = started,
+            requested = primary,
+            burst = burst_started,
+            "dstorage: workers"
+        );
+        Some(scheduler)
+    })
 }
 
 impl Scheduler {
@@ -594,11 +746,34 @@ impl Scheduler {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Wakes `count` idle workers outside `scheduler.lanes` to avoid lock convoys.
-    fn wake_outside(&self, count: usize) {
-        for _ in 0..count {
+    /// Wakes idle primary workers (and burst helpers if needed) outside
+    /// `scheduler.lanes` to avoid lock convoys.
+    fn wake_outside(&self, wake: Wake) {
+        for _ in 0..wake.primaries {
             self.work.notify_one();
         }
+        if wake.burst {
+            self.burst_work.notify_all();
+        }
+    }
+
+    fn wait_work<'a>(&self, mut lanes: MutexGuard<'a, Lanes>, burst: bool) -> MutexGuard<'a, Lanes> {
+        if burst {
+            lanes.idle_burst += 1;
+            lanes = self
+                .burst_work
+                .wait(lanes)
+                .unwrap_or_else(|e| e.into_inner());
+            lanes.idle_burst -= 1;
+        } else {
+            lanes.idle += 1;
+            lanes = self
+                .work
+                .wait(lanes)
+                .unwrap_or_else(|e| e.into_inner());
+            lanes.idle -= 1;
+        }
+        lanes
     }
 
     /// Waits on `finished` while tracking active waiters so workers skip
@@ -615,25 +790,53 @@ impl Scheduler {
 }
 
 /// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+fn work(scheduler: &'static Scheduler, burst: bool) {
+    use windows_sys::Win32::System::Threading::{
+        THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+    };
+    let base = if burst {
+        THREAD_PRIORITY_BELOW_NORMAL
+    } else {
+        THREAD_PRIORITY_NORMAL
+    };
+    let mut current = base;
+    let _ = set_worker_priority(base, burst);
     let mut input = Vec::new();
     let mut lanes = scheduler.lock();
     loop {
-        let Some(job) = lanes.start() else {
-            lanes.idle += 1;
-            lanes = scheduler
-                .work
-                .wait(lanes)
-                .unwrap_or_else(|e| e.into_inner());
-            lanes.idle -= 1;
-            continue;
+        let job = match lanes.start_for(burst, &scheduler.burst_work) {
+            Some(job) => job,
+            None => {
+                if current != base {
+                    // Release `lanes` across the OS priority call and recheck
+                    // before sleeping so `Submit` cannot lose a wake.
+                    drop(lanes);
+                    let restored = set_worker_priority(base, burst);
+                    lanes = scheduler.lock();
+                    if restored {
+                        current = base;
+                        continue;
+                    }
+                    if let Some(next) = lanes.start_for(burst, &scheduler.burst_work) {
+                        next
+                    } else {
+                        lanes = scheduler.wait_work(lanes, burst);
+                        continue;
+                    }
+                } else {
+                    lanes = scheduler.wait_work(lanes, burst);
+                    continue;
+                }
+            }
         };
-        // More reads wait: wake one idle worker after releasing the mutex so
+        // More reads wait: wake another idle worker after releasing the mutex so
         // the woken worker never immediately blocks on the lock we still hold.
-        let wake_another = lanes.idle > 0 && lanes.ready_reads > 0;
+        let wake = lanes.wake_plan(usize::from(lanes.ready_reads > 0));
         drop(lanes);
-        if wake_another {
-            scheduler.work.notify_one();
+        scheduler.wake_outside(wake);
+        let priority = active_priority(base, burst, job.boost);
+        if priority != current && set_worker_priority(priority, burst) {
+            current = priority;
         }
         let started = std::time::Instant::now();
         // `WINMAC_MIPS_ON_CARD`: a mip handle is no memory to
@@ -657,11 +860,15 @@ fn work(scheduler: &'static Scheduler) {
         lanes.finish(&job, result);
         lanes.count(&job, started);
         let notify_work = std::mem::take(&mut lanes.starved);
+        let notify_burst = notify_work && lanes.idle_burst > 0 && lanes.burst_needed();
         let notify_finished = lanes.finish_waiters > 0;
         if notify_work || notify_finished {
             drop(lanes);
             if notify_work {
                 scheduler.work.notify_all();
+            }
+            if notify_burst {
+                scheduler.burst_work.notify_all();
             }
             if notify_finished {
                 scheduler.finished.notify_all();
@@ -724,7 +931,50 @@ impl Lanes {
     /// batches cannot starve) so status entries flip promptly instead of
     /// stalling behind N-way per-request interleaving across equal-priority
     /// queues. Status-free lanes fall back to byte-fair round robin (`l.clock`).
+    /// Burst workers only admit work when queued reads build up past the burst
+    /// threshold or a High/Realtime lane (`class >= 2`) is waiting while the
+    /// primary workers are occupied. Declining due to low load must not mark
+    /// staging as starved or count a refusal.
+    fn start_for(&mut self, burst: bool, work: &Condvar) -> Option<Job> {
+        if burst && !self.burst_needed() {
+            return None;
+        }
+        let job = self.start_read(burst)?;
+        if !burst {
+            self.busy_primaries += 1;
+            // A helper can wake on submit, see an idle primary, and sleep
+            // again. Taking the last primary changes that predicate too.
+            if self.busy_primaries == self.primary_workers && self.burst_needed() {
+                work.notify_all();
+            }
+        }
+        Some(job)
+    }
+
+    fn wake_plan(&self, reads: usize) -> Wake {
+        Wake {
+            primaries: reads.min(self.idle),
+            burst: self.idle_burst > 0 && self.burst_needed(),
+        }
+    }
+
+    fn burst_needed(&self) -> bool {
+        let Some(threshold) = self.burst_threshold else {
+            return false;
+        };
+        if self.ready_reads >= threshold {
+            return true;
+        }
+        self.busy_primaries >= self.primary_workers
+            && self.lanes.values().any(|l| l.class >= 2 && !l.reads.is_empty())
+    }
+
+    #[cfg(test)]
     fn start(&mut self) -> Option<Job> {
+        self.start_for(false, &Condvar::new())
+    }
+
+    fn start_read(&mut self, burst: bool) -> Option<Job> {
         let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
         let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
         let id = if self.batched {
@@ -771,9 +1021,9 @@ impl Lanes {
                 return None;
             }
             let (id, seq) = self.unstaged()?;
-            return self.begin(id, seq, 0);
+            return self.begin(id, seq, 0, burst);
         }
-        self.begin(id, seq, staging)
+        self.begin(id, seq, staging, burst)
     }
 
     /// The most deserving read that needs no staging: by class time, lane clock and sequence number, among the
@@ -790,7 +1040,8 @@ impl Lanes {
     }
 
     /// Starts read `seq` of lane `id`, holding `staging` bytes of staging.
-    fn begin(&mut self, id: u64, seq: u64, staging: u64) -> Option<Job> {
+    fn begin(&mut self, id: u64, seq: u64, staging: u64, burst: bool) -> Option<Job> {
+        let waiting = self.ready_reads;
         let class = self.lanes.get(&id)?.class;
         let completions = self.batch_completions[class];
         let lane = self.lanes.get_mut(&id)?;
@@ -823,12 +1074,17 @@ impl Lanes {
         Some(Job {
             lane: id,
             seq,
+            burst,
+            boost: burst && waiting >= 8,
             request,
             staging,
         })
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
+        if !job.burst {
+            self.busy_primaries = self.busy_primaries.saturating_sub(1);
+        }
         self.staged -= job.staging;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
@@ -1067,14 +1323,20 @@ fn unstaged_on() -> bool {
     #[cfg(not(test))]
     {
         static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("WINMAC_DSTORAGE_UNSTAGED").is_some_and(|v| v != "0"))
+        *ON.get_or_init(|| std::env::var_os("WINMAC_DSTORAGE_UNSTAGED").is_none_or(|v| v != "0"))
     }
 }
 
+/// Plain reads up to this size use the worker's retained scratch (or direct
+/// memory/contiguous-page writes) and are exempt from the 32 MiB staging cap.
+const PLAIN_STAGING_EXEMPT: usize = 512 * 1024;
+
 fn staging_bytes(request: &Request) -> u64 {
     let options = request.options;
-    let buffered = options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
-    let input = if buffered && options & MEMORY_SOURCE == 0 {
+    let compressed = options & (ZLIB | BCPACK) != 0;
+    let buffered_page = options & PAGE_DESTINATION != 0
+        && request.source_size as usize > PLAIN_STAGING_EXEMPT;
+    let input = if (compressed || buffered_page) && options & MEMORY_SOURCE == 0 {
         u64::from(request.source_size)
     } else {
         0
@@ -1330,9 +1592,9 @@ fn queue(this: QueueRef, command: Command) {
                         lane.unsubmitted.extend(unsub.drain(..));
                         let reads = lanes.submit_as(q.id, false);
                         let held = lanes.lanes.get(&q.id).map_or(0, |l| l.held.len());
-                        (reads.min(lanes.idle), held, Vec::new())
+                        (lanes.wake_plan(reads), held, Vec::new())
                     } else {
-                        (0, 0, std::mem::take(&mut *unsub))
+                        (Wake::default(), 0, std::mem::take(&mut *unsub))
                     }
                 };
                 drop(unsub);
@@ -1398,7 +1660,7 @@ fn queue(this: QueueRef, command: Command) {
                 tracing::warn!("dstorage: a full queue's reads into physical pages start before the title's Submit");
             }
             let reads = lanes.submit(q.id);
-            let to_wake = reads.min(lanes.idle);
+            let to_wake = lanes.wake_plan(reads);
             drop(lanes);
             scheduler.wake_outside(to_wake);
             lanes = scheduler.lock();
@@ -1411,7 +1673,7 @@ fn queue(this: QueueRef, command: Command) {
                 tracing::warn!("dstorage: a full queue with auto-submit disabled submitted before the title's Submit");
             }
             let reads = lanes.submit(q.id);
-            let to_wake = reads.min(lanes.idle);
+            let to_wake = lanes.wake_plan(reads);
             drop(lanes);
             scheduler.wake_outside(to_wake);
             lanes = scheduler.lock();
@@ -1429,7 +1691,7 @@ fn queue(this: QueueRef, command: Command) {
     if lane.auto_submit && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
         let capacity = lane.capacity;
         let reads = lanes.submit_as(q.id, false);
-        let to_wake = reads.min(lanes.idle);
+        let to_wake = lanes.wake_plan(reads);
         let held = lanes.lanes.get(&q.id).map_or(0, |l| l.held.len());
         drop(lanes);
         scheduler.wake_outside(to_wake);
@@ -1472,7 +1734,7 @@ extern "system" fn submit(this: QueueRef) {
     tracing::debug!(commands = pending, "dstorage: submit");
     let before = lanes.overtaken[0];
     let reads = lanes.submit(q.id);
-    let to_wake = reads.min(lanes.idle);
+    let to_wake = lanes.wake_plan(reads);
     let [submits, overtaken_reads, statuses] = lanes.overtaken;
     let ordered = lanes.ordered;
     drop(lanes);
@@ -1585,6 +1847,54 @@ fn execute(request: &Request, input: &mut Vec<u8>) -> Result<(), HRESULT> {
         None
     };
 
+    let store_target = if options & MEMORY_SOURCE == 0 {
+        super::dsstore::global().and_then(|store| {
+            let kind = if bc != 0 {
+                super::dsstore::Kind::BcPack
+            } else if options & ZLIB != 0 {
+                super::dsstore::Kind::Zlib
+            } else {
+                return None;
+            };
+            // SAFETY: file-backed request source is an `Instance<File>` we created.
+            let id = unsafe { &*request.source.cast::<Instance<File>>() }
+                .state
+                .cache_id
+                .as_ref()?;
+            let key = super::dsstore::make_key(
+                kind,
+                id,
+                request.offset,
+                [
+                    request.source_size,
+                    request.intermediate_size,
+                    request.destination_size,
+                ],
+                options & (ZLIB | BCPACK),
+            );
+            Some((store, kind, key))
+        })
+    } else {
+        None
+    };
+    if let Some((store, _, ref key)) = store_target
+        && !super::dscache::check_on()
+        && store.contains(key)
+    {
+        let mut hit_len = None;
+        into_destination(request, size, |out| {
+            if let Some(n) = store.read_into(key, out) {
+                hit_len = Some(n);
+                Ok(n)
+            } else {
+                Ok(0)
+            }
+        })?;
+        if hit_len.is_some() {
+            return Ok(());
+        }
+    }
+
     let tables = if bc != 0 {
         Some(bcpack_tables()?)
     } else {
@@ -1623,6 +1933,9 @@ fn execute(request: &Request, input: &mut Vec<u8>) -> Result<(), HRESULT> {
             } else {
                 pool.insert(key, &out[..written]);
             }
+        }
+        if let Some((store, kind, key)) = store_target {
+            store.put(key, kind, &out[..written]);
         }
         Ok(written)
     })?;
@@ -1732,9 +2045,9 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
-    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
+    let file = unsafe { &*request.source.cast::<Instance<File>>() }
         .state
-        .file;
+        .reader();
     let started = std::time::Instant::now();
     let mut done = 0;
     let result = loop {
@@ -2216,6 +2529,7 @@ mod tests {
             next_seq: 0,
             ready_reads: 0,
             idle: 0,
+            idle_burst: 0,
             finish_waiters: 0,
             staged: 0,
             staging,
@@ -2232,7 +2546,189 @@ mod tests {
             since: None,
             ordered: false,
             overtaken: [0; 3],
+            primary_workers: 2,
+            busy_primaries: 0,
+            burst_threshold: Some(4),
         }
+    }
+
+    #[test]
+    fn failed_primary_spawns_leave_a_worker_for_small_queues_or_fail_startup() {
+        assert_eq!(spawn_workers(2, 2, |_, _| false), None);
+        let mut roles = Vec::new();
+        let counts = spawn_workers(2, 2, |i, burst| {
+            if i == 3 {
+                roles.push(burst);
+                true
+            } else {
+                false
+            }
+        });
+        assert_eq!(counts, Some((1, 0)));
+        assert_eq!(roles, [false]);
+        let mut l = lanes(STAGING);
+        l.lanes.insert(1, Lane::new(0, 8));
+        read(&mut l, 1, ZLIB, 4096);
+        l.submit(1);
+        let job = l
+            .start_for(roles[0], &Condvar::new())
+            .expect("one ordinary read must run");
+        l.finish(&job, Ok(()));
+
+        roles.clear();
+        let counts = spawn_workers(2, 2, |i, burst| {
+            roles.push(burst);
+            i != 0
+        });
+        assert_eq!(counts, Some((2, 1)));
+        assert_eq!(roles, [false, false, false, true]);
+    }
+
+    #[test]
+    fn burst_workers_stay_idle_on_light_load_and_wake_on_backlog_or_urgent_lanes() {
+        assert_eq!(dstorage_worker_split(4), (2, 2));
+        assert_eq!(dstorage_worker_split(12), (2, 2));
+        assert_eq!(dstorage_worker_split(16), (4, 2));
+        assert_eq!(dstorage_worker_split(1), (1, 0));
+
+        let mut l = lanes(STAGING);
+        l.lanes.insert(1, Lane::new(0, 16)); // Normal (class 1)
+        l.lanes.insert(2, Lane::new(1, 16)); // High (class 2)
+
+        // Light normal backlog (< burst_threshold=4): burst worker stays idle
+        // without marking staging as starved or counting a refusal.
+        for _ in 0..3 {
+            read(&mut l, 1, ZLIB, 1 << 20);
+        }
+        l.submit(1);
+        assert!(l.start_for(true, &Condvar::new()).is_none());
+        assert!(!l.starved);
+        assert_eq!(l.refused, 0);
+
+        // Once backlog hits threshold (4 queued), burst worker assists.
+        read(&mut l, 1, ZLIB, 1 << 20);
+        l.submit(1);
+        let assisted = l
+            .start_for(true, &Condvar::new())
+            .expect("burst wakes on backlog");
+        assert_eq!(assisted.lane, 1);
+        l.finish(&assisted, Ok(()));
+        for _ in 0..3 {
+            let job = l.start().unwrap();
+            l.finish(&job, Ok(()));
+        }
+
+        // Two primary workers busy on normal reads + 1 High-priority read waiting:
+        // burst worker wakes immediately so urgent work is not starved behind
+        // slow normal decodes.
+        read(&mut l, 1, ZLIB, 2 << 20);
+        read(&mut l, 1, ZLIB, 2 << 20);
+        l.submit(1);
+        let p1 = l.start().unwrap();
+        let p2 = l.start().unwrap();
+        read(&mut l, 2, ZLIB, 1 << 20);
+        l.submit(2);
+        let urgent = l
+            .start_for(true, &Condvar::new())
+            .expect("burst wakes for urgent lane");
+        assert_eq!(urgent.lane, 2);
+        l.finish(&urgent, Ok(()));
+        l.finish(&p1, Ok(()));
+        l.finish(&p2, Ok(()));
+    }
+
+    #[test]
+    fn last_busy_primary_wakes_sleeping_helper_for_third_urgent_read() {
+        use std::time::{Duration, Instant};
+        const LIMIT: Duration = Duration::from_secs(5);
+        let mut l = lanes(STAGING);
+        l.lanes.insert(1, Lane::new(1, 8)); // High (class 2)
+        for _ in 0..3 {
+            read(&mut l, 1, ZLIB, 4096);
+        }
+        l.submit(1);
+        let scheduler = Scheduler {
+            lanes: Mutex::new(l),
+            work: Condvar::new(),
+            burst_work: Condvar::new(),
+            finished: Condvar::new(),
+        };
+        std::thread::scope(|scope| {
+            let (ready, waiting) = std::sync::mpsc::channel();
+            let s = &scheduler;
+            let helper = scope.spawn(move || {
+                let mut l = s.lock();
+                assert!(l.start_for(true, &s.burst_work).is_none());
+                ready.send(()).unwrap();
+                let deadline = Instant::now() + LIMIT;
+                loop {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    let (guard, timeout) = s.burst_work.wait_timeout(l, left).unwrap();
+                    l = guard;
+                    assert!(
+                        !timeout.timed_out() && Instant::now() < deadline,
+                        "helper stayed asleep"
+                    );
+                    if let Some(job) = l.start_for(true, &s.burst_work) {
+                        l.finish(&job, Ok(()));
+                        return job.seq;
+                    }
+                }
+            });
+            waiting.recv_timeout(LIMIT).unwrap();
+            let mut l = scheduler.lock();
+            let first = l.start_for(false, &scheduler.burst_work).unwrap();
+            assert!(!l.burst_needed());
+            let second = l.start_for(false, &scheduler.burst_work).unwrap();
+            drop(l);
+            assert_eq!(helper.join().unwrap(), 2);
+            let mut l = scheduler.lock();
+            assert_eq!(l.busy_primaries, 2);
+            l.finish(&first, Ok(()));
+            l.finish(&second, Ok(()));
+            assert_eq!(l.busy_primaries, 0);
+        });
+    }
+
+    #[test]
+    fn plain_page_reads_within_retain_cap_are_exempt_from_staging() {
+        let mut req = request(PAGE_DESTINATION, std::ptr::null_mut(), 0, std::ptr::null(), 0, 0);
+        req.source_size = PLAIN_STAGING_EXEMPT as u32;
+        assert_eq!(staging_bytes(&req), 0);
+        req.source_size = (PLAIN_STAGING_EXEMPT + 1) as u32;
+        assert_eq!(staging_bytes(&req), (PLAIN_STAGING_EXEMPT + 1) as u64);
+        req.options = PAGE_DESTINATION | BCPACK;
+        req.source_size = 4096;
+        assert_eq!(staging_bytes(&req), 4096);
+    }
+
+    #[test]
+    fn archive_readers_are_reused_per_worker_and_released_with_the_file() {
+        use std::os::windows::io::AsRawHandle;
+        let path = std::env::temp_dir().join(format!(
+            "winmac-dstorage-pool-{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"hello").unwrap();
+        let file = File::new(
+            std::fs::File::open(&path).unwrap(),
+            path.display().to_string(),
+            None,
+        );
+        std::thread::scope(|scope| {
+            let worker = |slot| {
+                READER_SLOT.set((slot, 2));
+                let reader = file.reader();
+                assert!(std::ptr::eq(reader, file.reader()));
+                assert_ne!(reader.as_raw_handle(), file.file.as_raw_handle());
+                reader.as_raw_handle() as usize
+            };
+            let first = scope.spawn(move || worker(0));
+            let second = scope.spawn(move || worker(1));
+            assert_ne!(first.join().unwrap(), second.join().unwrap());
+        });
+        drop(file);
+        std::fs::remove_file(path).unwrap();
     }
 
     fn read(lanes: &mut Lanes, id: u64, options: u64, size: u32) {
@@ -2402,13 +2898,13 @@ mod tests {
     #[test]
     fn zlib_then_bcpack() {
         with_test_tables();
-        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&BC4_STREAM, 6);
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(bc4_stream(), 6);
         let (_dir, file) = file_with(&packed);
         let (queue, array) = (new_queue(0), status_array(1));
         let mut out = [0u8; 16];
         let options = ZLIB | 4 << 1;
         let mut r = request(options, out.as_mut_ptr().cast(), 16, file, 0, packed.len());
-        r.intermediate_size = BC4_STREAM.len() as u32;
+        r.intermediate_size = bc4_stream().len() as u32;
         enqueue(queue, &r);
         enqueue_status(queue, array, 0);
         void(queue, 0x30);
@@ -2419,7 +2915,7 @@ mod tests {
     #[test]
     fn staging_bounds_zlib_bcpack_intermediates_from_memory() {
         with_test_tables();
-        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&BC4_STREAM, 6);
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(bc4_stream(), 6);
         let mut outputs = [[0u8; 16]; 2];
         let mut l = lanes(STAGING);
         l.lanes.insert(0, Lane::new(0, 64));
@@ -2451,47 +2947,32 @@ mod tests {
         assert_eq!(outputs[1], bc4_blocks());
     }
 
-    /// BCPack tables we made (uniform models; BC4 index pairs: low 3 bits,
-    /// next 3 bits), in a folder kept for the test process.
+    /// A BCPack table file with the console's rANS models (the only ones the
+    /// decoder takes) and random tables of the right shapes, in a folder kept
+    /// for the test process.
     fn with_test_tables() {
         static DIR: OnceLock<()> = OnceLock::new();
         DIR.get_or_init(|| {
-            let mut t = Vec::new();
-            for m in 0..128 {
-                let g = m / 16;
-                for b in 0..9 {
-                    let f: u16 = if b < g + 2 { 1 << (15 - g) } else { 0 };
-                    t.extend_from_slice(&f.to_le_bytes());
-                }
-            }
-            t.extend([0; 256 + 64 + 256]);
-            t.extend((0..64u8).map(|v| (v & 7) | (v >> 3) << 4));
-            t.resize(bcpack::TABLES_SIZE, 0);
             let dir = tempfile::tempdir().unwrap().keep();
-            std::fs::write(dir.join("tables.bin"), t).unwrap();
+            std::fs::write(dir.join("tables.bin"), fast_bcpack::encode::synthetic_tables(1)).unwrap();
             use_bcpack_tables(dir);
         });
     }
 
-    /// Two BC4 blocks from the format's test encoder: endpoints 10, -3 with
-    /// indices p -> p & 7, then the same block plus 1 everywhere.
-    const BC4_STREAM: [u8; 88] = [
-        0, 0, 0, 0, 0, 0, 0, 0, 5, 5, 5, 5, 4, 4, 4, 4, 1, 1, 1, 1, 0x10, 0x10, 0x10, 0x10, 2, 1,
-        0, 0, 0, 0, 0, 0, 0, 0, 0x14, 5, 0x20, 0x68, 0xb0, 0xf8, 3, 3, 2, 2, 0x24, 0x24, 0x24,
-        0x24, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 0x10, 0x10, 0x10, 0x10, 0, 0, 0, 0,
-        0x20, 0x68, 0xb0, 0xf8, 0x24, 0x24, 0x24, 0x24, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
+    /// Two BC4 blocks from the BCPack crate's encoder, for the test tables.
+    fn bc4_stream() -> &'static [u8] {
+        static STREAM: OnceLock<Vec<u8>> = OnceLock::new();
+        STREAM.get_or_init(|| {
+            let tables = fast_bcpack::Tables::parse(&fast_bcpack::encode::synthetic_tables(1)).unwrap();
+            fast_bcpack::encode::synthetic(fast_bcpack::format::Mode::Bc4, 7, 2, 4, &tables).0
+        })
+    }
 
-    /// What `BC4_STREAM` unpacks to.
+    /// What `bc4_stream` unpacks to, decoded directly.
     fn bc4_blocks() -> [u8; 16] {
-        let code = [0u64, 2, 3, 4, 5, 6, 7, 1];
-        let block = |e0: u64, e1: u64, add: usize| {
-            let bits = (0..16).fold(0, |a, p| a | code[(p + add) & 7] << (16 + 3 * p));
-            (e0 | e1 << 8 | bits).to_le_bytes()
-        };
+        let tables = bcpack::Tables::parse(&fast_bcpack::encode::synthetic_tables(1)).unwrap();
         let mut out = [0; 16];
-        out[..8].copy_from_slice(&block(138, 125, 0));
-        out[8..].copy_from_slice(&block(139, 126, 1));
+        bcpack::decode(4, bc4_stream(), &mut out, &tables).unwrap();
         out
     }
 
@@ -2499,13 +2980,13 @@ mod tests {
     fn bcpack_requests_unpack_into_the_destination() {
         with_test_tables();
         let mut contents = pattern(100);
-        contents.extend_from_slice(&BC4_STREAM);
+        contents.extend_from_slice(bc4_stream());
         let (_dir, file) = file_with(&contents);
         let (queue, array) = (new_queue(0), status_array(1));
         let mut out = [0u8; 16];
         enqueue(
             queue,
-            &request(4 << 1, out.as_mut_ptr().cast(), 16, file, 100, 88),
+            &request(4 << 1, out.as_mut_ptr().cast(), 16, file, 100, bc4_stream().len() as _),
         );
         enqueue_status(queue, array, 0);
         void(queue, 0x30);

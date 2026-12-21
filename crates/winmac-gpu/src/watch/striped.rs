@@ -577,7 +577,7 @@ pub(super) fn mark_changed_with_aliases(g: &mut Guards, first: usize, last: usiz
 /// `g.protected` until opened via [`open_pages_by_stripe`] outside `GUARDS`).
 fn changed_collect_guarded(g: &mut Guards, first: usize, last: usize, save: bool, guarded_out: &mut Vec<usize>) {
     mark_changed_with_aliases(g, first, last, save);
-    guarded_out.extend(g.protected.range(first..last).copied());
+    g.protected.for_each(first, last, |p| guarded_out.push(p));
 }
 
 /// Before our own write into title memory `[at, at + len)` through the
@@ -671,7 +671,7 @@ pub(super) fn title_memory_remapped_striped(at: usize, len: usize) {
     // is let finish, and none pending lands after (`crate::texback`).
     crate::texback::remapped(at, len);
     let touches = |g: &Guards| {
-        g.protected.range(first..last).next().is_some()
+        g.protected.any(first, last)
             || g.holders.range(first..last).next().is_some()
             || g.alias_of.range(first..last).next().is_some()
             || g.vetted.range(first..last).next().is_some()
@@ -716,10 +716,10 @@ pub(super) fn title_memory_remapped_striped(at: usize, len: usize) {
         // Only lock `PAGE_LOCKS[s]` for stripes that currently hold protected
         // pages in `[first, last)` or have a concurrent `protect_*` in flight.
         let mut mask = [0u64; STRIPE_MASK_WORDS];
-        for &p in g.protected.range(first..last) {
+        g.protected.for_each(first, last, |p| {
             let s = page_stripe(p);
             mask[s >> 6] |= 1u64 << (s & 63);
-        }
+        });
         let overlapped = stripe_mask_for_ranges(&[(first, last)]);
         for (wi, &w) in overlapped.iter().enumerate() {
             let mut rem = w & !mask[wi];
@@ -893,11 +893,11 @@ fn open_ranges_with_mask(
                 let mut g = guards();
                 let mut out = Vec::new();
                 for &(first, last) in ranges {
-                    for &p in g.protected.range(first..last) {
+                    g.protected.for_each(first, last, |p| {
                         if page_stripe(p) == s {
                             out.push(p);
                         }
-                    }
+                    });
                     if clear_vetted {
                         let stale_vetted: Vec<usize> = g
                             .vetted
@@ -1425,14 +1425,10 @@ impl Tracked {
                             }
                             let r0 = chunk[i];
                             let r1 = chunk[j - 1] + 1;
-                            let mut prot_it = g.protected.range(r0..r1).copied().peekable();
                             let mut alias_it = g.alias_of.range(r0..r1).peekable();
                             let mut open_it = check_open.then(|| g.open.range(r0..r1).peekable());
                             for p in r0..r1 {
-                                while prot_it.peek().is_some_and(|&q| q < p) {
-                                    prot_it.next();
-                                }
-                                let is_guarded = prot_it.peek() == Some(&p);
+                                let is_guarded = g.protected.contains(&p);
                                 while alias_it.peek().is_some_and(|&(&q, _)| q < p) {
                                     alias_it.next();
                                 }

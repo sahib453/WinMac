@@ -17,6 +17,7 @@ struct Option: Identifiable {
         case "WINMAC_PREWARM": "Automatic (default)"
         case "WINMAC_KEYMAP": "PC (default)"
         case "WINMAC_KEYS": "On (default)"
+        case "WINMAC_WINE_RUNTIME": "Rosetta 2 (default)"
         default: "Default"
         }
     }
@@ -25,7 +26,8 @@ struct Option: Identifiable {
         self.name = name
         self.hint = hint
         choices = values.components(separatedBy: "|").map {
-            let parts = $0.components(separatedBy: ":")
+            // The value ends at the first colon; a label may hold colons of its own ("16:10").
+            let parts = $0.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
             return (parts[0], parts.last!)
         }
     }
@@ -33,7 +35,7 @@ struct Option: Identifiable {
 
 let quick = [
     Option("CONSOLE", "Console profile", "series-x:Series X (not tested)", "Series X needs more memory and GPU power."),
-    Option("OUTPUT", "Output size", "1280x720:1280 × 720|1664x936:1664 × 936|1920x1080:1920 × 1080|2560x1440:2560 × 1440|3840x2160:3840 × 2160", "Series S normally outputs 1920 × 1080."),
+    Option("OUTPUT", "Output size", "1280x720:1280 × 720|1664x936:1664 × 936|1728x1080:1728 × 1080 (16:10, fills a MacBook screen)|1920x1080:1920 × 1080|2304x1440:2304 × 1440 (16:10, fills a MacBook screen)|2560x1440:2560 × 1440|3840x2160:3840 × 2160", "Series S normally outputs 1920 × 1080. The 16:10 sizes fill a MacBook screen with no black bars; sizes from 2304 × 1440 up need the Series X profile."),
     Option("RAYS", "Lighting", "0:No rays (fill)|1:Hardware rays|compute:Compute rays|hybrid:Hybrid (experimental)")
 ]
 let renderQuality = Option("UPSCALER_MODE", "Render quality",
@@ -44,7 +46,7 @@ let renderQuality = Option("UPSCALER_MODE", "Render quality",
 // Where the optional FSR 4 bridge is not installed, or FSR 4 cannot start, MetalFX temporal upscales.
 let upscaler = Option("FIDELITYFX_METALFX", "Upscaler",
     "fsr4-lite:FSR 4 Lite|fsr4-lite-pixfix:FSR 4 Lite + pixel fix|fsr4-full:FSR 4.1.1 full model|fsr4-full-exact:FSR 4.1.1 full, exact math|fsr4-full-lossy:FSR 4.1.1 full, lossy|fsr4-lite-rg:FSR 4 Lite, reduced grid|fsr4-full-rg:FSR 4.1.1 full, reduced grid|temporal:MetalFX temporal|spatial:MetalFX spatial|bilinear:Bilinear|0:Game",
-    "FSR 4 needs its optional component (System → FSR 4 upscaler → Install) and 1920 × 1080 output. Without the bridge, MetalFX temporal upscales. The full models cost more GPU time than Lite. The reduced-grid choices cost less and are lossy.")
+    "FSR 4 needs its optional component (System → FSR 4 upscaler → Install). Above 1920 × 1080 only FSR 4 Lite runs, and a component installed before 20 Dec 2026 must be installed again for it. Otherwise MetalFX temporal upscales. The full models cost more GPU time than Lite. The reduced-grid choices cost less and are lossy.")
 let display = [
     renderQuality,
     upscaler,
@@ -53,8 +55,8 @@ let display = [
     Option("METAL_ASPECT_16_9", "Aspect ratio", "0:Stretch to fill", "Fit keeps the picture in proportion with black bars where needed. Stretch fills the window or fullscreen display."),
     Option("METAL_PRESENT_FILTER", "Scaling filter", "nearest:Nearest|linear:Linear|metalfx:MetalFX"),
     Option("METAL_RETINA", "Retina resolution", "1:On|0:Off", "Try Off if the window stays black."),
-    Option("PREWARM", "Shader cache", "1:Rescan before launch|only:Prepare only|0:Off",
-           "Prepare shaders before play when needed. Metal builds pipelines during gameplay."),
+    Option("PREWARM", "Shader cache", "1:Rescan before launch|full:All pipelines before launch|only:Prepare only|0:Off",
+           "Prepare shaders, Metal IR, and standalone compute pipelines before play. All pipelines before launch prebuilds every graphics and compute pipeline from the shader pack before starting the game."),
     Option("METAL_FPS_OVERLAY", "Frame rate and pipeline progress"),
     Option("METAL_HUD_SCALE", "Counter size", "1|2|3|4|5|6"),
     Option("SETTINGS_MENU", "In-game settings (F10)")
@@ -71,7 +73,7 @@ let world = [
     Option("TRAFFIC_DENSITY", "Traffic", percentages(0)),
     Option("DRAW_SCALE", "Draw distance", percentages(20))
 ]
-// VODKA's screen-effect rows (crates/winmac-shader/src/emit/postfx.rs): each effect stays unless set to Off.
+// The screen-effect rows (crates/winmac-shader/src/emit/postfx.rs): each effect stays unless set to Off.
 // Only the programs that make an effect are translated again, on the next start after a change.
 let screenEffects = [
     Option("DEPTH_OF_FIELD", "Depth of field", "1:On|0:Off",
@@ -96,8 +98,12 @@ let inputOptions = [
     Option("STICK_DEADZONE", "Stick dead zone", "0|0.05|0.1|0.15|0.2|0.25|0.3"),
     Option("PAD_RUMBLE", "Wine controller vibration", "1:On|0:Off", "Xbox and other Wine controllers. For native feedback, choose Configure next to DualSense.")
 ]
+let wineRuntime = Option("WINE_RUNTIME", "Wine runtime",
+    "arm64-crossarch:Native ARM64 (CrossArch)|arm64-fex:Native ARM64 (FEX)",
+    "Rosetta 2 is the default. Native ARM64 removes Rosetta overhead on macOS 27+ (install under System → Native ARM64 Wine).")
 let memoryOptions = [
-    Option("SET", "Memory preset", "16gb:16 GB Mac", "Use the 16 GB preset on Macs with 16 GB of memory."),
+    wineRuntime,
+    Option("SET", "Performance & memory preset", "16gb:16 GB Mac|m4max-seriesx:M4 Max Series X RT", "Use 16 GB Mac on 16 GB Macs, or M4 Max Series X RT for Series X hardware ray tracing on Apple family 9 (measured on M4 Max 36 GB)."),
     Option("METAL_TEX_MIP_DROP", "Texture levels to skip", "0|1|2|3", "Higher values save memory and soften textures."),
     Option("METAL_BUDGET_GB", "Metal budget (GB)", (4...48).map(String.init).joined(separator: "|")),
     Option("METAL_GOVERNOR", "Release unused textures"),
@@ -105,7 +111,7 @@ let memoryOptions = [
     Option("METAL_NO_CACHE", "Bypass shader cache"),
     Option("DIAGNOSTICS", "Build with diagnostics")
 ]
-let compute = [Option("COMPUTE_PACK", "Bundled compute helpers"), Option("BVH_BRANCH", "Traversal mode", "2:Previous|3:Standard|4:Experimental")]
+let compute = [Option("COMPUTE_PACK", "Compute helpers of your shader folder"), Option("BVH_BRANCH", "Traversal mode", "2:Previous|3:Standard|4:Experimental")]
 let hybrid = [Option("RAYS_PLUS", "Load all replacements")]
 private let commonOptions = quick + display + world + screenEffects + inputOptions + memoryOptions
 let allOptions = commonOptions + compute + hybrid
@@ -380,7 +386,7 @@ struct Settings: Codable {
     }
 
     func supportsOutput(_ size: String) -> Bool {
-        values["WINMAC_CONSOLE"] == "series-x" || !["2560x1440", "3840x2160"].contains(size)
+        values["WINMAC_CONSOLE"] == "series-x" || !["2304x1440", "2560x1440", "3840x2160"].contains(size)
     }
 
     var hardwareRays: Bool { values["RAYS"] == "1" }
@@ -416,6 +422,42 @@ struct Settings: Codable {
     /// Said on M1 to M4, where FSR 4 is the default as on M5 and costs more.
     static let fsrSlowerHint = " On M1 to M4 FSR 4 costs more GPU time than on M5: choose MetalFX temporal if the frame rate matters more."
 
+    /// Native ARM64 Wine requires macOS 27 (for Apple's cross-architecture-support entitlement).
+    /// A variable so that the launcher test covers both cases on any Mac.
+    static var arm64Supported = ProcessInfo.processInfo.isOperatingSystemAtLeast(
+        .init(majorVersion: 27, minorVersion: 0, patchVersion: 0))
+
+    var wineArm64: Bool {
+        Self.arm64Supported && values[wineRuntime.id]?.hasPrefix("arm64-") == true
+    }
+
+    var arm64Translator: String? {
+        guard Self.arm64Supported else { return nil }
+        switch values[wineRuntime.id] {
+        case "arm64-crossarch": return "crossarch"
+        case "arm64-fex": return "fex"
+        default: return nil
+        }
+    }
+
+    func runtimeLabel(_ value: String, _ label: String, arm64Installed: Bool, crossArch: Bool) -> String {
+        switch value {
+        case "arm64-crossarch": return (arm64Installed && crossArch) ? label : label + " (not installed)"
+        case "arm64-fex": return arm64Installed ? label : label + " (not installed)"
+        default: return label
+        }
+    }
+
+    func runtimeHint(arm64Installed: Bool, crossArch: Bool) -> String {
+        if arm64Installed && crossArch {
+            return "Rosetta 2 is the default. Native ARM64 is installed with Apple CrossArchitecture.framework and FEX-darwin."
+        }
+        if arm64Installed {
+            return "Rosetta 2 is the default. Native ARM64 is installed with FEX-darwin. To enable CrossArchitecture, add GPTK 4.0 beta 4+ or CrossOver Preview on System → Native ARM64 Wine."
+        }
+        return "Rosetta 2 runs the game by default. To use Native ARM64 Wine on macOS 27+, install it on System → Native ARM64 Wine."
+    }
+
     /// Whether the GPU runs FSR 4 on the port's tensor kernels (Apple GPU family 10, M5). M1 to M4 run its slower
     /// simdgroup kernels: FSR 4 Lite is the default there too once installed, and the launcher says that it costs
     /// more GPU time. A variable so that the launcher test covers both cases on any Mac.
@@ -439,7 +481,7 @@ struct Settings: Codable {
         case "0": "Usually fastest overall. Even fill lighting without ray tracing."
         case "1": "Usually the fastest ray tracing on supported Macs. Uses Metal ray queries."
         case "compute": "Slower ray tracing without hardware ray queries. Try 1280 × 720 for better performance."
-        case "hybrid": "Experimental. Combines hardware and compute rays and runs both builders."
+        case "hybrid": "Experimental. Needs your own shader folder (custom variable WINMAC_SHADERS_DIR); without one it runs as Hardware rays."
         default: "Normally uses fill lighting. Choose No rays for speed or Hardware rays for fast ray tracing."
         }
     }
@@ -467,6 +509,7 @@ struct Settings: Codable {
         case "hybrid": options += hybrid
         default: break
         }
+        if !Self.arm64Supported { options.removeAll { $0.id == wineRuntime.id } }
         if !Self.frameGeneration
             || (fsrMode == nil && values[upscaler.id] ?? "temporal" != "temporal") {
             options.removeAll { $0.id.hasPrefix("WINMAC_METALFX_FG") }
@@ -480,13 +523,17 @@ struct Settings: Codable {
         var result = values.filter { key, value in
             keys.contains(key) || (PadOptions.keys.contains(key) && PadOptions.valid(key, value) && padActive(key))
         }
+        result.removeValue(forKey: wineRuntime.id)
         if !profile.isEmpty { result["WINMAC_TITLE_PROFILE"] = profile }
         if !folder.isEmpty { result["WINMAC_GAME_DIR"] = "Z:" + folder.replacingOccurrences(of: "/", with: "\\") }
         if keepLog { result["WINMAC_METAL_HITCH_MS"] = "100" }
         for (key, value) in extra where key == "WINEMSYNC" || Self.validCustomKey(key) {
             if !PadOptions.keys.contains(key) { result[key] = value }
         }
-        if padActive("WINMAC_DUALSENSE_SPEAKER"), padValue("WINMAC_DUALSENSE_SPEAKER") == "1" {
+        if let translator = arm64Translator {
+            result["WINMAC_WINE_ARM64"] = "1"
+            result["WINMAC_ARM64_TRANSLATOR"] = translator
+        } else if padActive("WINMAC_DUALSENSE_SPEAKER"), padValue("WINMAC_DUALSENSE_SPEAKER") == "1" {
             result["BRIDGE_DIR"] = "metal-speaker-trial"
         }
         // FSR 4 takes MetalFX temporal's place on the same inputs, and frame generation works from them as before.
@@ -503,6 +550,13 @@ struct Settings: Codable {
         if hardwareRays {
             result["RAYS_PLUS"] = "1"
             for key in ignoredOverrides { result.removeValue(forKey: key) }
+        }
+        // Hybrid needs a shader folder of the player's own. Without one the game would not start, so a saved
+        // Hybrid choice runs as hardware rays.
+        if values["RAYS"] == "hybrid", (result["WINMAC_SHADERS_DIR"] ?? "").isEmpty,
+           (result["WINMAC_SHADER_REPLACE_DIR"] ?? "").isEmpty {
+            result["RAYS"] = "1"
+            result.removeValue(forKey: "RAYS_PLUS")
         }
         return result
     }
@@ -598,7 +652,7 @@ struct Settings: Codable {
         }
     }
 
-    func process(root: URL, prepareRecent: Bool = false) -> Process {
+    func process(root: URL, prepareRecent: Bool = false, prewarmMode: String? = nil) -> Process {
         let p = Process()
         p.currentDirectoryURL = root
         p.executableURL = root.appendingPathComponent(arguments[0])
@@ -606,7 +660,11 @@ struct Settings: Codable {
         var base = Self.baseEnvironment
         for key in ignoredOverrides { base.removeValue(forKey: key) }
         var launch = base.merging(environment) { _, new in new }
-        if prepareRecent { launch["WINMAC_PREWARM"] = "recent" }
+        if let mode = prewarmMode {
+            launch["WINMAC_PREWARM"] = mode
+        } else if prepareRecent {
+            launch["WINMAC_PREWARM"] = "recent"
+        }
         p.environment = launch
         return p
     }
@@ -625,7 +683,11 @@ struct Settings: Codable {
 
     /// The runtime folder the FSR 4 bridge was built against: install.sh notes it beside the bridge. An install
     /// from before that used the port's folder.
-    static func fsrRuntime(root: URL) -> URL {
+    static func fsrRuntime(root: URL, arm64: Bool = false) -> URL {
+        if arm64, let note = try? String(contentsOf: root.appendingPathComponent("target/metal-arm64-fsr4/fsr4-root"), encoding: .utf8),
+           let path = note.split(separator: "\n").first, path.hasPrefix("/") {
+            return URL(fileURLWithPath: String(path))
+        }
         let noted = (try? String(contentsOf: root.appendingPathComponent("target/metal-fsr4/fsr4-root"), encoding: .utf8))?
             .split(separator: "\n").first.map(String.init) ?? ""
         return noted.hasPrefix("/") ? URL(fileURLWithPath: noted)
@@ -633,10 +695,11 @@ struct Settings: Codable {
     }
 
     /// Modes verified for the runtime folder and the current build of the optional bridge.
-    static func fsrModes(root: URL, runtime: URL? = nil) -> Set<String> {
+    static func fsrModes(root: URL, runtime: URL? = nil, arm64: Bool = false) -> Set<String> {
         let fm = FileManager.default
-        let runtime = runtime ?? fsrRuntime(root: root)
-        let bridge = root.appendingPathComponent("target/metal-fsr4")
+        let runtime = runtime ?? fsrRuntime(root: root, arm64: arm64)
+        let bridge = root.appendingPathComponent(arm64 ? "target/metal-arm64-fsr4" : "target/metal-fsr4")
+        let arch = arm64 ? "aarch64" : "x86_64"
         let validation = bridge.appendingPathComponent("validated-modes")
         func modified(_ url: URL, nonempty: Bool = false) -> Date? {
             guard let attributes = try? fm.attributesOfItem(atPath: url.path),
@@ -648,8 +711,8 @@ struct Settings: Codable {
               directory.boolValue,
               let text = try? String(contentsOf: validation, encoding: .utf8),
               let checked = modified(validation),
-              let dll = modified(bridge.appendingPathComponent("x86_64-windows/winmac_metal.dll"), nonempty: true),
-              let so = modified(bridge.appendingPathComponent("x86_64-unix/winmac_metal.so"), nonempty: true),
+              let dll = modified(bridge.appendingPathComponent("\(arch)-windows/winmac_metal.dll"), nonempty: true),
+              let so = modified(bridge.appendingPathComponent("\(arch)-unix/winmac_metal.so"), nonempty: true),
               checked >= max(dll, so) else { return [] }
         let lines = text.components(separatedBy: "\n")
         guard let noted = lines.first, noted.hasPrefix("/"), URL(fileURLWithPath: noted).path == runtime.path,
@@ -666,8 +729,9 @@ struct Settings: Codable {
         for folder in ["bridge", "frame-replay"] {
             let dir = root.appendingPathComponent("tools/metal/" + folder)
             for file in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] {
-                let input = folder == "bridge" ? file.hasSuffix(".h") || (file.hasPrefix("dualsense") && file.hasSuffix(".m"))
-                                               : file.hasSuffix("capture.h")
+                let input = folder == "bridge"
+                    ? file.hasSuffix(".h") || file == "msc-worker.c" || (file.hasPrefix("dualsense") && file.hasSuffix(".m"))
+                    : file.hasSuffix("capture.h")
                 if input, let changed = modified(dir.appendingPathComponent(file)), changed > built { return [] }
             }
         }
@@ -696,6 +760,107 @@ struct Settings: Codable {
         if let dmg { env["GPTK_DMG"] = dmg.path }
         p.environment = env
         return p
+    }
+
+    /// Shared space-free alias used by tools/macos/setup-arm64.sh and winmac.sh.
+    static let arm64Cache = URL(fileURLWithPath: NSHomeDirectory())
+        .appendingPathComponent("Library/Caches/winmac-macos-arm64")
+
+    /// Standalone universal Apple Metal Shader Converter required by native arm64 Wine.
+    static let arm64MscLib = URL(fileURLWithPath: "/usr/local/lib/libmetalirconverter.dylib")
+
+    /// Local CrossOver Preview installations whose GPTK 4.0 beta 4+ bundle includes a fat arm64 Metal Shader Converter.
+    static let crossOverPreviewApps: [URL] = [
+        URL(fileURLWithPath: "/Applications/CrossOver Preview.app"),
+        URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Applications/CrossOver Preview.app"),
+    ]
+
+    static var crossOverPreviewMscPaths: [URL] {
+        crossOverPreviewApps.map {
+            $0.appendingPathComponent("Contents/SharedSupport/CrossOver/lib/apple_gptk/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib")
+        }
+    }
+
+    static var crossOverPreviewLoaders: [URL] {
+        crossOverPreviewApps.map {
+            $0.appendingPathComponent("Contents/SharedSupport/CrossOver/lib/wine/aarch64-unix/wine.app")
+        }
+    }
+
+    /// Locates the native ARM64 Wine prefix in this checkout first, then the shared alias cache.
+    static func arm64WineDir(root: URL, cache: URL = arm64Cache) -> URL? {
+        let fm = FileManager.default
+        for dir in [root.appendingPathComponent("target/wine-arm64"),
+                    cache.appendingPathComponent("target/wine-arm64")] {
+            let bin = dir.appendingPathComponent("bin/wine").path
+            let app = dir.appendingPathComponent("lib/wine/aarch64-unix/wine.app/Contents/MacOS/wine").path
+            if fm.isExecutableFile(atPath: bin) && fm.isExecutableFile(atPath: app) { return dir }
+        }
+        return nil
+    }
+
+    /// Whether the optional Native ARM64 Wine runtime and its ARM64 Metal bridge are ready.
+    static func arm64Installed(root: URL, cache: URL = arm64Cache, msc: URL = arm64MscLib) -> Bool {
+        let fm = FileManager.default
+        let hasMsc = fm.fileExists(atPath: msc.path)
+            || (msc == arm64MscLib && crossOverPreviewMscPaths.contains { fm.fileExists(atPath: $0.path) })
+        guard arm64WineDir(root: root, cache: cache) != nil, hasMsc else { return false }
+        let dll = root.appendingPathComponent("target/metal-arm64/aarch64-windows/winmac_metal.dll")
+        let so = root.appendingPathComponent("target/metal-arm64/aarch64-unix/winmac_metal.so")
+        func modified(_ url: URL) -> Date? { (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date }
+        if let built = modified(dll),
+           let changed = modified(root.appendingPathComponent("tools/macos/metal-bridge.sh")),
+           changed > built { return false }
+        return fm.fileExists(atPath: dll.path) && fm.fileExists(atPath: so.path)
+    }
+
+    /// Whether Apple CrossArchitecture.framework is staged into the installed Native ARM64 Wine prefix.
+    static func arm64CrossArchInstalled(root: URL, cache: URL = arm64Cache) -> Bool {
+        let fm = FileManager.default
+        guard let dir = arm64WineDir(root: root, cache: cache) else { return false }
+        return fm.fileExists(atPath: dir.appendingPathComponent("lib/external/CrossArchitecture.framework").path)
+            && fm.fileExists(atPath: dir.appendingPathComponent("lib/wine/aarch64-unix/libcrossarchitecture.so").path)
+            && fm.fileExists(atPath: dir.appendingPathComponent("lib/wine/aarch64-windows/libcrossarchitecture.dll").path)
+    }
+
+    /// The optional Native ARM64 Wine install (System page): runs tools/macos/setup-arm64.sh.
+    static func arm64SetupProcess(root: URL, dmg: URL?, signedLoader: URL?, profile: URL?) -> Process {
+        let p = Process()
+        p.currentDirectoryURL = root
+        p.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        p.arguments = [root.appendingPathComponent("tools/macos/setup-arm64.sh").path]
+        var env = baseEnvironment
+        for key in ["GPTK_DMG", "WINE_SIGNED_LOADER", "WINE_PROVISIONING_PROFILE"] { env.removeValue(forKey: key) }
+        if let dmg { env["GPTK_DMG"] = dmg.path }
+        if let signedLoader { env["WINE_SIGNED_LOADER"] = signedLoader.path }
+        if let profile { env["WINE_PROVISIONING_PROFILE"] = profile.path }
+        p.environment = env
+        return p
+    }
+
+    /// Validates a pre-signed ARM64 wine.app or .zip via tools/macos/build-wine-arm64.sh --check-loader.
+    /// Returns nil when valid, or the script's stderr diagnostic on failure.
+    static func arm64LoaderProblem(root: URL, loader: URL) -> String? {
+        let script = root.appendingPathComponent("tools/macos/build-wine-arm64.sh")
+        guard FileManager.default.fileExists(atPath: script.path) else { return nil }
+        let p = Process()
+        let err = Pipe()
+        p.currentDirectoryURL = root
+        p.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        p.arguments = [script.path, "--check-loader", loader.path]
+        p.environment = baseEnvironment
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = err
+        do { try p.run() } catch { return error.localizedDescription }
+        let data = err.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard p.terminationStatus != 0 else { return nil }
+        let msg = String(decoding: data, as: UTF8.self)
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+        return msg.isEmpty ? "wine.app loader check failed (exit \(p.terminationStatus))" : msg
     }
 }
 

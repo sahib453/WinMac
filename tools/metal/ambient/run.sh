@@ -12,9 +12,7 @@ mkdir -p target/metal
     echo '#import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <math.h>'
-    sed -n '/^static const char \*AMBIENT_SOURCE =/,/^static id<MTLComputePipelineState> ambient_pipeline/{
-        /^static id<MTLComputePipelineState>/!p
-    }' tools/macos/metal-bridge.sh
+    cat tools/metal/bridge/ambient-source.h
     cat <<'OBJC'
 enum { W = 1280, H = 720, POINT_FLOATS = 160*90*12, CELLS = 64*36, SAMPLES = 21, COPIES = 4 };
 

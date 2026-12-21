@@ -11,15 +11,26 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
+pub mod firstperson;
 mod host;
 pub mod modules;
 pub mod population;
 mod registry;
 pub mod runtime;
 pub mod settings;
+mod title_fields;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
+
+/// Aborts the process immediately when a trampoline or callback loses its
+/// return frame, draining buffered log output first so the failure site is
+/// preserved instead of unwinding into a corrupted stack.
+pub fn abort_lost_return(site: &'static str) -> ! {
+    tracing::error!(site, "fatal: lost return frame; aborting process");
+    winmac_core::logging::shutdown();
+    std::process::abort()
+}
 // mac (`WINMAC_METAL_RT`): the hooks of the title's ray-tracing structure builder, for the front end.
 #[cfg(windows)]
 pub use winmac_gpu::bvh;

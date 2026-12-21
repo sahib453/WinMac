@@ -15,6 +15,7 @@ winmac-hle.workspace = true
 winmac-gpu.workspace = true
 winmac-shader = { workspace = true, features = ["host"] }
 winmac-game.workspace = true
+winmac-ultrawide.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 memchr.workspace = true

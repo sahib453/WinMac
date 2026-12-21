@@ -11,8 +11,8 @@ cp "$src/repro-native.sh" tools/macos/
 export WINMAC_FSR4_ROOT="$tmp/mock runtime"
 export WINDOWS_CC="$tmp/bin/unused-compiler"
 export HOME="$tmp/home"
-unset BASH_ENV ENV BRIDGE_DIR WINMAC_METAL_DLL WINEDLLPATH WINMAC_FSR4 WINMAC_FSR4_MODE WINMAC_FSR4_PORT WINMAC_APPLE78
-for cmd in sh bash dirname mkdir mktemp rm mv tr grep rmdir; do
+unset WINE WINMAC_WINE_ARM64 WINMAC_SET WINMAC_METAL_CC WINMAC_LLVM_MINGW BASH_ENV ENV BRIDGE_DIR WINMAC_METAL_DLL WINEDLLPATH WINMAC_FSR4 WINMAC_FSR4_MODE WINMAC_FSR4_PORT WINMAC_APPLE78
+for cmd in sh bash cat dirname mkdir mktemp rm mv tr grep rmdir; do
     ln -s "$(command -v "$cmd")" "bin/$cmd"
 done
 export PATH="$tmp/bin"
@@ -28,6 +28,7 @@ printf '%s\n' '[ "$1" = --check ] && [ "$2" = "$WINMAC_FSR4_ROOT" ]' > tools/mac
 set -eu
 [ "$WINMAC_FSR4" = 1 ]
 echo "checking $WINMAC_FSR4_MODE" >&2
+if [ "$WINMAC_BRIDGE_ARCH" = arm64 ]; then PASS_MODES=${ARM_PASS_MODES-$PASS_MODES}; fi
 case " $PASS_MODES " in *" $WINMAC_FSR4_MODE "*) exit 0 ;; *) exit 7 ;; esac
 SMOKE
 /bin/cat > tools/macos/metal-bridge.sh <<'BRIDGE'
@@ -35,9 +36,11 @@ set -eu
 [ "$WINMAC_BUILD_FSR4" = 1 ]
 echo built >> bridge.calls
 [ "${FAIL_BRIDGE:-0}" = 0 ] || exit 8
-mkdir -p "$1/x86_64-windows" "$1/x86_64-unix"
-echo mock > "$1/x86_64-windows/winmac_metal.dll"
-echo mock > "$1/x86_64-unix/winmac_metal.so"
+prefix=x86_64
+if [ "$WINMAC_BRIDGE_ARCH" = arm64 ]; then prefix=aarch64; fi
+mkdir -p "$1/$prefix-windows" "$1/$prefix-unix"
+echo mock > "$1/$prefix-windows/winmac_metal.dll"
+echo mock > "$1/$prefix-unix/winmac_metal.so"
 BRIDGE
 /bin/cat > tools/macos/play-main-mac.sh <<'PLAY'
 case "$WINMAC_FSR4" in
@@ -55,7 +58,7 @@ launch() { WINMAC_FSR4=1 WINMAC_FSR4_MODE="$1" bash tools/macos/repro-native.sh 
 fail() { printf '%s\n' "$*" >&2; /bin/cat install.log >&2; exit 1; }
 check_logs() {
     for mode in $all; do
-        grep -qx "checking $mode" "target/fsr4-smoke-$mode.log" || fail "missing log for $mode"
+        grep -qx "checking $mode" "target/fsr4-smoke-x86_64-$mode.log" || fail "missing log for $mode"
     done
 }
 if install ""; then fail "all smoke checks failed but the installer returned 0"; fi
@@ -132,3 +135,27 @@ test -L target/metal-fsr4 || fail "revalidation replaced the linked bridge direc
 [ "$(launch "")" = "$tmp/target/metal-fsr4" ] || fail "validated linked bridge was ignored"
 [ "$(launch full-rg)" = "$tmp/target/metal" ] || fail "linked bridge kept a stale mode"
 echo "PASS linked bridge revalidation"
+
+# Each architecture must use the results of its own probe.
+export WINMAC_METAL_CC="$WINDOWS_CC" WINMAC_MSC_LIB=mock ARM_PASS_MODES=full
+mkdir -p target/metal-arm64/{aarch64-windows,aarch64-unix}
+echo mock > target/metal-arm64/aarch64-windows/winmac_metal.dll
+echo mock > target/metal-arm64/aarch64-unix/winmac_metal.so
+install lite || fail "dual-architecture install failed"
+[ "$(launch lite)" = "$tmp/target/metal-fsr4" ] || fail "lost x86_64 validation"
+[ "$(WINMAC_WINE_ARM64=1 WINMAC_FSR4_ROOT= launch full)" = "$tmp/target/metal-arm64-fsr4" ] || fail "ARM64 full unavailable"
+[ "$(WINMAC_WINE_ARM64=1 launch lite)" = "$tmp/target/metal-arm64" ] || fail "ARM64 reused x86_64 validation"
+echo "PASS independent architecture checks"
+
+export WINDOWS_CC="$tmp/missing" ARM_PASS_MODES=""
+if install "$all"; then fail "all ARM64 checks failed but installation succeeded"; fi
+if grep -q '^fsr4: ready' install.log; then fail "failed ARM64 install reported ready"; fi
+[ "$(WINMAC_WINE_ARM64=1 launch full)" = "$tmp/target/metal-arm64" ] || fail "stale ARM64 validation"
+[ "$(launch lite)" = "$tmp/target/metal-fsr4" ] || fail "ARM64-only retry invalidated x86_64"
+echo "PASS ARM64-only failure and fallback"
+
+export WINDOWS_CC="$tmp/bin/unused-compiler" ARM_PASS_MODES=lite
+if install ""; then fail "all x86_64 checks failed but installation succeeded"; fi
+[ "$(launch lite)" = "$tmp/target/metal" ] || fail "failed x86_64 validation remained active"
+[ "$(WINMAC_WINE_ARM64=1 launch lite)" = "$tmp/target/metal-arm64-fsr4" ] || fail "x86_64 failure blocked ARM64 checks"
+echo "PASS ARM64 validation after x86_64 failure"

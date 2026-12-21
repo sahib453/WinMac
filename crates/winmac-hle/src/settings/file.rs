@@ -137,6 +137,7 @@ pub(super) fn values(setting: &Setting) -> String {
 pub(super) fn when(when: When) -> String {
     match when {
         When::Now => "Takes effect at once.".into(),
+        When::NextLaunch => "Takes effect on the next start.".into(),
     }
 }
 
