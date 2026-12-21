@@ -1616,6 +1616,7 @@ static BOOL present_mtl4_body_impl(
             (void)disp_i_retain;
             fg3_written(writes, fb.error != nil);
             mtl4_slow_note("present of a made frame", interp_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
+            if (display_sync_off) fg_note_interp_done();
             if (disp_i_unres) { for (id<MTLAllocation> al in disp_i_unres) unresident(al); }
             if (fb.error) {
                 if (error_word) atomic_fetch_add(error_word, 1);
@@ -1627,7 +1628,8 @@ static BOOL present_mtl4_body_impl(
             static BOOL was_spaced;
             if (disp_reset_fg) spacing_state = (SpacingGate){0};
             spacing_slow = spacing_gate(&spacing_state, fg_ema_dt, spacing_gpu());
-            show_real = spacing_show(drawable_interp, drawable, fg_ema_dt, spacing_gpu());
+            // (spacing_show and on_step_show ask for a moment of the display: not without its sync)
+            if (!display_sync_off) show_real = spacing_show(drawable_interp, drawable, fg_ema_dt, spacing_gpu());
             const BOOL spaced = spacing_slow && !show_real, anew = disp_reset_fg || !was_spaced;
             was_spaced = spaced;
             if (spaced) {
@@ -1643,7 +1645,7 @@ static BOOL present_mtl4_body_impl(
             if (made) [to waitForDrawable:made];
             [to commit:&cb_i4 count:1 options:iopts];
             if (made) [to signalDrawable:made];
-            const double when = made && in_turn ? on_step_show(made, frame_id) : 0;
+            const double when = made && in_turn && !display_sync_off ? on_step_show(made, frame_id) : 0;
             if (when > 0) [made presentAtTime:when];
             else [made present];
         };
@@ -1783,9 +1785,13 @@ static BOOL present_mtl4_body_impl(
     NSMutableArray<id<MTLAllocation>> *real_defer_unres = defer_unresident_take();
     MTL4CommitOptions *ropts = [MTL4CommitOptions new];
     __block u64 real_commit_ns = now_ns();
+    // Without display sync the paced real frame is shown by a timer once its blit is done (see fg_present_paced).
+    id<CAMetalDrawable> paced_shown = (fg_paced_real && display_sync_off) ? drawable : nil;
+    const double paced_after = fg_pace_dt;
     fg3_writes(writes);
     [ropts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
         (void)real_retain;
+        if (paced_shown) fg_present_paced(paced_shown, paced_after);
         defer_unresident_drain(real_defer_unres);
         fg3_written(writes, fb.error != nil);
         mtl4_slow_note("present", real_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
@@ -1812,7 +1818,8 @@ static BOOL present_mtl4_body_impl(
         [to commit:&cb_r4 count:1 options:ropts];
         if (drawable) [to signalDrawable:drawable];
         [to signalEvent:mtl4_disp_ev value:disp_done];
-        if (show_real) show_real();
+        if (paced_shown) { /* shown by the feedback handler's timer */ }
+        else if (show_real) show_real();
         else if (fg_paced_real) [drawable presentAfterMinimumDuration:fg_pace_dt];
         else [drawable present];
     };
