@@ -14,8 +14,20 @@ To avoid in-game pipeline stutters altogether, use Graphics → Prepare all pipe
 final class Session: ObservableObject {
     private let defaults: UserDefaults
     let profile: LaunchProfile
+    private var importing = false
     @Published var settings: Settings {
-        didSet { defaults.set(try? JSONEncoder().encode(settings), forKey: profile.key) }
+        didSet {
+            if !importing { defaults.set(try? JSONEncoder().encode(settings), forKey: profile.key) }
+        }
+    }
+
+    func apply(_ preview: ConfigFile.Preview) throws {
+        guard !running else { return }
+        let confirmed = try preview.confirmed(settings, fsrInstalled: fsrInstalled, reducedGrid: fsrReducedGrid)
+        try confirmed.save(to: defaults, key: profile.key)
+        importing = true
+        defer { importing = false }
+        settings = confirmed.settings
     }
     @Published var running = false
     @Published var settingUp = false

@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 // The Configs page: launch settings shared by the community, sorted for this Mac, and the player's own saved
 // configs. The model and the server client are in CommunityModel.swift.
@@ -289,6 +290,7 @@ struct CommunityPresets: View {
 
     private var mine: some View {
         VStack(alignment: .leading, spacing: 16) {
+            ConfigFiles(s: s)
             Panel {
                 Text("Save the current launch options").font(.headline)
                 HStack {
@@ -380,6 +382,127 @@ struct CommunityPresets: View {
             .foregroundStyle(color)
             .background(color.opacity(0.15), in: Capsule())
             .overlay(Capsule().stroke(color.opacity(0.4)))
+    }
+}
+
+// File imports never go through the community switch parser or restore a whole saved config.
+private struct ConfigFiles: View {
+    @ObservedObject var s: Session
+    @State private var pending: ConfigFile.Preview?
+    @State private var error: String?
+    @State private var exported = false
+
+    var body: some View {
+        Panel {
+            Text(configText("Graphics configuration", "图形配置")).font(.headline)
+            Text(configText("Share the current graphics options as JSON. Paths, controls, Wine and custom switches stay on this Mac.",
+                            "通过 JSON 分享当前图形选项。路径、控制设置、Wine 和自定义开关仅保留在本机。"))
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button { exportFile() } label: {
+                    Label(configText("Export Configuration…", "导出配置…"), systemImage: "square.and.arrow.up")
+                }
+                Button { importFile() } label: {
+                    Label(configText("Import Configuration…", "导入配置…"), systemImage: "square.and.arrow.down")
+                }.disabled(s.running)
+                if exported {
+                    Label(configText("Exported", "已导出"), systemImage: "checkmark").foregroundStyle(mint)
+                }
+            }
+        }
+        .sheet(item: $pending) { preview in
+            VStack(alignment: .leading, spacing: 16) {
+                Text(configText("Preview Changes", "预览更改")).font(.title2.bold())
+                Text(configText("Only these graphics options will change. Cancel to keep your current settings.",
+                                "仅更改以下图形选项。取消将保留当前设置。"))
+                    .foregroundStyle(.secondary)
+                if preview.changes.isEmpty {
+                    Text(configText("No changes to apply.", "没有需要应用的更改。"))
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 12) {
+                            ForEach(preview.changes) { option in
+                                Divider()
+                                Text(configText(option.name, Self.names[option.id] ?? option.name)).bold()
+                                HStack {
+                                    Text(label(option, s.settings)).foregroundStyle(.secondary)
+                                    Image(systemName: "arrow.right").foregroundStyle(.secondary)
+                                    Text(label(option, preview.settings)).foregroundStyle(mint)
+                                }.fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }.frame(height: min(350, CGFloat(preview.changes.count) * 72))
+                }
+                HStack {
+                    Spacer()
+                    Button(configText("Cancel", "取消"), role: .cancel) { pending = nil }
+                        .keyboardShortcut(.cancelAction)
+                    Button(configText("Apply Changes", "应用更改")) {
+                        pending = nil
+                        do { try s.apply(preview) } catch { self.error = error.localizedDescription }
+                    }.buttonStyle(Primary()).disabled(s.running || preview.changes.isEmpty)
+                }
+            }.padding(24).frame(width: 500).background(slate)
+        }
+        .alert(configText("Configuration error", "配置错误"), isPresented: Binding(
+            get: { error != nil }, set: { if !$0 { error = nil } })) {
+            Button(configText("OK", "好")) { error = nil }
+        } message: { Text(error ?? "") }
+    }
+
+    private func exportFile() {
+        exported = false
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = "WinMac.json"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try ConfigFile.export(s.settings, to: url)
+            exported = true
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func importFile() {
+        exported = false
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            pending = try ConfigFile.read(url).preview(s.settings, fsrInstalled: s.fsrInstalled, reducedGrid: s.fsrReducedGrid)
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private static let names = [
+        "WINMAC_CONSOLE": "主机型号", "WINMAC_OUTPUT": "输出分辨率", "RAYS": "光照",
+        "WINMAC_UPSCALER_MODE": "渲染质量", "WINMAC_FIDELITYFX_METALFX": "超分辨率",
+        "WINMAC_METALFX_FG": "帧生成", "WINMAC_METALFX_FG_CLEAN": "运动修正", "WINMAC_METAL_ASPECT_16_9": "宽高比",
+        "WINMAC_METAL_PRESENT_FILTER": "缩放滤镜", "WINMAC_METAL_RETINA": "视网膜分辨率",
+        "WINMAC_METAL_INIT_PROBE_RAYS": "反射噪点修复", "WINMAC_WAIT_FOR_CULL": "场景闪烁修复",
+        "WINMAC_CROWD_DENSITY": "人群密度", "WINMAC_TRAFFIC_DENSITY": "车流密度", "WINMAC_DRAW_SCALE": "绘制距离",
+        "WINMAC_DEPTH_OF_FIELD": "景深", "WINMAC_DARK_EDGES": "屏幕暗边", "WINMAC_VIGNETTE": "暗角",
+        "WINMAC_HEAT_HAZE": "热浪", "WINMAC_METAL_TEX_MIP_DROP": "跳过的纹理层级"
+    ]
+
+    private func label(_ option: Option, _ settings: Settings) -> String {
+        guard let value = settings.values[option.id] else {
+            let name = option.id == upscaler.id ? settings.upscalerDefault(fsrInstalled: s.fsrInstalled) : option.defaultLabel
+            let defaults = ["Series S (default)": "Series S（默认）", "Fit 16:9 (default)": "适应 16:9（默认）",
+                            "Balanced (58%)": "均衡（58%）", "FSR 4 Lite (default)": "FSR 4 Lite（默认）",
+                            "MetalFX temporal (default)": "MetalFX 时域（默认）", "Game default": "游戏默认", "Automatic": "自动"]
+            return configText(name, defaults[name] ?? "默认")
+        }
+        let name = option.choices.first { $0.0 == value }?.1 ?? value
+        if option.id == "WINMAC_OUTPUT" {
+            return configText(name, name.replacingOccurrences(of: "(16:10, fills a MacBook screen)", with: "（16:10，铺满 MacBook 屏幕）"))
+        }
+        return configText(name, ["FSR 4 Lite + pixel fix": "FSR 4 Lite + 像素修正", "FSR 4.1.1 full model": "FSR 4.1.1 完整模型",
+                                 "FSR 4.1.1 full, exact math": "FSR 4.1.1 完整模型（精确）", "FSR 4.1.1 full, lossy": "FSR 4.1.1 完整模型（有损）",
+                                 "FSR 4 Lite, reduced grid": "FSR 4 Lite（缩小网格）", "FSR 4.1.1 full, reduced grid": "FSR 4.1.1 完整模型（缩小网格）",
+                                 "MetalFX temporal": "MetalFX 时域", "MetalFX spatial": "MetalFX 空域",
+                                 "On": "开启", "Off": "关闭", "Quality": "质量", "No rays (fill)": "无光追（补光）",
+                                 "Hardware rays": "硬件光追", "Compute rays": "计算光追", "Hybrid (experimental)": "混合（实验性）",
+                                 "Series X (not tested)": "Series X（未经测试）", "Stretch to fill": "拉伸填满",
+                                 "Nearest": "最近邻", "Linear": "线性", "Bilinear": "双线性", "Game": "游戏原生"][name] ?? name)
     }
 }
 
