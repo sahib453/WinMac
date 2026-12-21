@@ -2,10 +2,10 @@
 # Run only a copy of the wrapper with stub launchers.
 set -eu
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
 repo="$tmp/mock checkout"
 bin="$repo/tools/macos"
 logs="$repo/bench-logs"
+trap 'chmod u+w "$logs" 2>/dev/null || true; rm -rf "$tmp"' EXIT
 mkdir -p "$bin"
 cp "$(dirname "$0")/../play-logged.sh" "$bin/"
 cat > "$bin/repro-native.sh" <<'STUB'
@@ -49,6 +49,14 @@ wait "$second" || b=$?
 case "$a,$b" in 0,1|1,0) ;; *) fail "race returned $a,$b" ;; esac
 [ "$(cat "$calls")" = called ] || fail "launcher count"
 cmp "$logs/race.log" <(printf 'repro-native.sh|%s|100\nstderr\n' "$WINMAC_GAME_EXE")
+
+# A privileged account may still be able to write a read-only directory.
+chmod a-w "$logs"
+if [ ! -w "$logs" ]; then
+    reject denied 'cannot create log file'
+    [ ! -e "$logs/denied.log" ] || fail "created denied.log"
+fi
+chmod u+w "$logs"
 
 # Missing parent forces open failure even when running as root.
 reject missing/run 'cannot create log file'
