@@ -29,8 +29,8 @@ if [ -e "$log" ] || [ -L "$log" ] || ! exec 3>"$log"; then
 fi
 set +C
 echo "log: $log"
-# RAYS=1 enables the bundled tracing shaders. RAYS=compute uses the title's
-# ray traversal and eight compute helpers. RAYS=0 selects stand-in lighting.
+# RAYS=1 traces by the title's ray programs, translated as Metal ray queries. RAYS=compute uses the title's
+# ray traversal as translated compute. RAYS=0 selects stand-in lighting.
 launcher="$REPO/tools/macos/repro-native.sh"
 [ "${RAYS:-}" = 1 ] && launcher="$REPO/tools/macos/play-rays.sh"
 exec "$launcher" "$exe" >&3 2>&1 3>&-

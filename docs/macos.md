@@ -72,31 +72,33 @@ Pads come from XInput (host slots 0 to 3). While no pad is connected, the keyboa
 
 ### PC layout (`WINMAC_KEYMAP=pc`, set by the launcher)
 
-After LARP's "Classic PC" profile, for the title's **Default** controller scheme. Click the window to capture the mouse; F6 or Option+Esc gives the cursor back.
+After the "Classic PC" profile of earlier GPL-3.0-or-later projects (see [NOTICE](../NOTICE)), for the title's **Default** controller scheme. Click the window to capture the mouse; F6 or Option+Esc gives the cursor back.
 
 | Input | On foot |
 |---|---|
 | W A S D, G (held) | Move, walk |
 | Mouse | Camera (direct on supported builds) |
-| Left / right button, or Z for aim | Shoot / aim (RT / LT) |
+| Left / right button | Shoot / aim (RT / LT) |
 | 1 to 8 (top row or keypad) | Weapon wheel slot |
-| Tab (held) + mouse | Weapon wheel; middle click or Q turns its page |
+| Tab (held) + mouse | Weapon wheel; Q or Mouse5 turns its page |
 | Scroll wheel | Cycle weapons (d-pad left / right); while aiming, zoom the camera (up in, down out; letting go of aim ends it) |
 | Shift / Space / Ctrl | Sprint (L3) / jump (A) / crouch (B) |
-| F or E | Interact, enter or leave a vehicle (Y) |
-| Q or middle click | Cover (RB) |
+| F | Enter or leave a vehicle (Y) |
+| E | Interact (d-pad right) |
+| Q or Mouse5 | Cover (RB) |
 | B | Melee (X) |
-| R or Mouse5, Mouse4 (held) + mouse | Right / left stick drag, for puzzles |
+| R, Mouse4 (held) + mouse | Right / left stick drag, for puzzles |
+| O (held) | Half pressure on the triggers, for minigames that ask for a light trigger |
 | Alt (held) + mouse | Mouse as the right stick, for minigames |
-| N / X or Caps Lock | Look behind (R3) / focus (L3+R3) |
-| V, M, Esc or P | Hotwire, view, menu |
-| Arrows or T / U / O / Y | D-pad (up / down / left / right), including while driving |
+| C or middle click / X or Caps Lock | Look behind (R3) / focus (L3+R3) |
+| V (held), M, Esc or P | Hotwire: the sticks pushed together; move the mouse while holding V to turn the right stick, as R does (break-ins). View, menu |
+| Arrows | D-pad (up / down / left / right), including while driving |
 | Backspace | B in play, including phone and menu prompts |
 | `[` / `]` | Mouse look slower / faster (the F10 Controls page's speed; aim speed, zoom and more are there too) |
 
 With no weapon out, the left button also presses X to fight (F10's "Left click fights").
 
-**At the wheel** (car, boat, bike): W / S gas / brake, A / D steer, Space handbrake, Shift / Ctrl lean, left button shoot (RB), G horn, Z or Q radio, H headlights. F5 switches back to the on-foot keys.
+**At the wheel** (car, boat, bike): W / S gas / brake, A / D steer, Space handbrake, Shift / Ctrl lean, left button shoot (RB), N horn, Z or Q radio, H headlights. F5 switches back to the on-foot keys.
 
 Use **WASD** to drive while the arrows navigate the phone. Up opens the phone and Backspace goes back. The optional `drive_gas`, `drive_brake`, `drive_left` and `drive_right` bindings add extra driving keys and default to `none`.
 
@@ -104,9 +106,9 @@ Use **WASD** to drive while the arrows navigate the phone. Up opens the phone an
 
 **Map:** drag with the left button to pan, scroll to zoom, left click to select and right click to place a waypoint.
 
-In **WinMac.app → Controls → View and edit…**, filter by action or button. Enter comma-separated keys such as `F, E`, use `NONE` to unbind, or click the reset arrow for one row. The PC layout uses these bindings. Save and restart the game. F10’s Keys page lists the defaults.
+In **WinMac.app → Controls → View and edit…**, filter by action or button. Enter comma-separated keys such as `F, E`, use `NONE` to unbind, or click the reset arrow for one row. The PC layout uses these bindings. Save and restart the game. In the game, F10’s Keys page changes them too: pick an action, press Enter, then the new key or mouse button (Esc cancels, Backspace restores the default, Delete unbinds). A change works as soon as the menu closes; the on-screen button prompts show it from the next start. Keys set this way show as "yours", and later default changes leave them alone.
 
-The editor uses `target/wineprefix-play/drive_c/users/crossover/AppData/Local/winmac/data/controls.ini` by default. Set `WINMAC_CONTROLS_FILE` to override the file. The editor labels actions for the Default scheme. In the file, `sprint` sends A (jump), `jump` sends X (melee), `crouch` sends L3 (sprint) and `reload` sends B (crouch).
+The editor uses `controls.ini` in the saves folder (`~/Library/Application Support/WinMac/Saves` unless moved under **System → Saves**), which Rosetta 2 and Native ARM64 Wine share. Set `WINMAC_CONTROLS_FILE` to override the file. The editor labels actions for the Default scheme. In the file, `sprint` sends A (jump), `jump` sends X (melee), `crouch` sends L3 (sprint) and `reload` sends B (crouch).
 
 The bindings and options (`sensitivity`, `ads_sensitivity`, `invert_y`, `wheel_invert`, `keyboard_driving`, `vehicle_auto_center`, `walk_scale`, `soft_trigger_scale`, `lmb_melee`, `wheel_radial_panels`, `stick_drag_range`, `flight_mouse`, `scroll_zoom`), are in `controls.ini` in WinMac's data folder, written on the first start. `WINMAC_WHEEL_SLOTS` reorders the number keys' slots (angles clockwise from the top). Driving, flying, the direct camera and the map require a supported game build.
 
@@ -192,7 +194,7 @@ The first DualSense reported by Apple GameController takes slot zero. While it i
 slots are suppressed to avoid duplicate buttons from Wine. Disconnect it to return to Wine. Keyboard
 input and the one-pad setting still work. `WINMAC_HOST_PADS=0` wins. Leave the separate XInput rumble
 switch off. The touchpad click and Create both send View. Options sends Menu. The last 5% of trigger
-travel counts as a full press, following [LarpCity](https://github.com/larpcity/larp/blob/main/crates/larp-hle/src/modules/gameinput/playstation.rs).
+travel counts as a full press.
 For optional swipes and a fixed light color see [tuning](tuning.md).
 
 With native feedback active, the [DualSense tab in F10](tuning.md#dualsense-page) sets grip strength,
@@ -261,15 +263,14 @@ Rebuild the Metal bridge, then opt in for one launch with
 WINMAC_DUALSENSE=1 WINMAC_DUALSENSE_NOTCH=1 WINMAC_DUALSENSE_TRACE=1 tools/macos/repro-native.sh "$GAME"
 ```
 
-This experiment requires native pad input and feedback. At load time WinMac checks the original
-Series 1.0.2.1 hash and the expected call before wrapping one vehicle routine in the mapped image.
+This experiment requires native pad input and feedback. At load time WinMac checks
+the expected call before wrapping one vehicle routine in the mapped image.
 The original routine still runs. WinMac reads the current vehicle state on the same thread and leaves
 the files on disk, throttle input and speed control unchanged. Other builds skip the observer.
 Look for `vehicle R2 observer installed` at startup. With tracing enabled, `vehicle R2 on` and
 `vehicle R2 off` report changes sent to GameController.
 
-The vehicle checks follow [LarpCity](https://github.com/larpcity/larp/blob/9e562c07233a6c14c3f06236d5ee84b26b6dc8f2/crates/larp-loader/src/vehicle_notch.rs)
-and [Vodka](https://github.com/skuza-oss/vodka/blob/b41937665944205050d39aca516887a53b2796c9/crates/larp-loader/src/vehicle_notch.rs).
+The vehicle checks follow earlier GPL-3.0-or-later projects (see [NOTICE](../NOTICE)).
 On macOS the bridge requests 20% strength in one of Apple's ten trigger zones (index 7, about
 70% of travel). The force you feel can vary. Resistance takes priority over R2 vibration while
 active. The bridge clears it on release, loss of focus, disconnect, shutdown or after 250 ms
@@ -323,8 +324,8 @@ own request in the same update, even if there is no next controller frame. If a 
 remaining delay applies when you accelerate again. Loss of focus, a disconnected
 pad or a mismatched vehicle returns control to the normal driving routine.
 
-The [Windows implementation](https://github.com/Chris346logo/dualsense-ps5-parity/blob/b6f261739eca16390b3cd9b363324d51f6c1f2c7/source-files/crates/larp-hle/src/modules/gameinput/dualsense/limiter.rs)
-provides the driving routine's layout. WinMac checks the original build hash,
+An earlier Windows implementation (see [NOTICE](../NOTICE))
+provides the driving routine's layout. WinMac checks
 both calls and the intervening instructions before changing the mapped image.
 With tracing enabled, look for `adaptive speed limiter installed` at startup.
 During play, `DualSense speed limiter` reports transitions between `Normal`,
@@ -340,7 +341,7 @@ The brake option also checks the original controller handler before observing ef
 in the mapped game. A successful load prints `title effects installed` and `brakes=true`.
 
 While the vehicle observer is active, the exact ten-zone
-[heavy-brake preset](https://github.com/larpcity/larp/blob/096c1b7e79d50c9a46555b6433cdfea43e3a35c3/crates/larp-hle/src/modules/gameinput/playstation.rs#L89-L98)
+heavy-brake preset
 on the left trigger requests the same 20% stop at about 70% travel. The title decides when to
 send it. WinMac does not infer speed, direction or braking from trigger input. An L2 release,
 unrecognized L2 effect, change of vehicle, loss of focus, disconnect or 250 ms without a vehicle
@@ -394,7 +395,7 @@ the first sample at or beyond 70% in a pull. Check the load report separately.
 
 #### Experimental controller observers
 
-Each requires a native DualSense on Series 1.0.2.1. The switches below are optional.
+Each requires a native DualSense on the supported Series build. The switches below are optional.
 Use a matching build of the Metal bridge. The launcher can install the observers before
 the title starts, then the [DualSense page](tuning.md#dualsense-page) controls them live.
 The build check and the expected controller, mixer and camera entries protect other builds.
@@ -415,7 +416,7 @@ vibration. The bridge normalizes strengths, positions and frequency to Apple's
 The physical force and frequency need comparison on a controller. Each side releases
 independently. Non-vehicle effects expire after two seconds without a new request.
 A vehicle stop takes precedence over vibration on its side. The brake observer also
-recognizes the additional [recorded L2 profile](https://github.com/Chris346logo/dualsense-ps5-parity/blob/b6f261739eca16390b3cd9b363324d51f6c1f2c7/source-files/crates/larp-hle/src/modules/gameinput/dualsense/mod.rs#L661-L667).
+recognizes an additional recorded L2 profile.
 Its presence during braking and absence during reverse on this build need a driving test.
 A trigger stop changes the feel only. It does not control road speed.
 
@@ -427,7 +428,7 @@ issue driving commands. Compare one and two fingers while opening and closing th
 then repeat in F10 and check that the menu selection stays still.
 
 **USB haptics.** `WINMAC_DUALSENSE_AUDIO=1` enables the
-[PadHaptics](https://github.com/larpcity/larp/blob/d2713d0ab1993109f5d1fb21a0a79d143f4d66c5/crates/larp-hle/src/modules/gameinput/haptics.rs#L1-L28)
+PadHaptics
 observer and defaults to USB playback. The observer is off by default.
 For a measurement without playback, select **Trace only** or set
 `WINMAC_DUALSENSE_AUDIO_MODE=1`. This mode logs activity, peak and RMS, with timestamps
@@ -456,8 +457,7 @@ to read the USB endpoint, gamepad and available output controls. With just one
 DualSense wired and Bluetooth disconnected, `--compare` sends short left and
 right cues. The comparison makes two nonexclusive HID output requests
 with the emulated rumble flags clear, as described in
-[SDL's PS5 driver](https://github.com/libsdl-org/SDL/blob/main/src/joystick/hidapi/SDL_hidapi_ps5.c)
-and [Vodka's mode change](https://github.com/skuza-oss/vodka/pull/1002).
+[SDL's PS5 driver](https://github.com/libsdl-org/SDL/blob/main/src/joystick/hidapi/SDL_hidapi_ps5.c).
 The test leaves the system output, volume, microphone, triggers and lights alone.
 
 | Cue | What to compare |
@@ -533,7 +533,7 @@ The helper is an optional build. No system service or driver is installed.
 
 #### Wired controller speaker trial
 
-This is opt-in on Series 1.0.2.1. Setup and the launcher updater build the separate
+This is opt-in on the supported Series build. Setup and the launcher updater build the separate
 speaker bridge alongside the standard bridge. For a manual developer build, run
 
 ```sh
@@ -554,7 +554,7 @@ set **USB haptics** to USB and **USB strength** above zero. In F10 switch
 **Controller speaker** on and start with **Speaker volume** 3. A saved F10
 choice wins over its launcher default. The speaker shares the [USB output level](#temporary-usb-volume) with the grips.
 
-The Series 1.0.2.1 trial can mirror voices that the title directs to its
+The supported Series build's trial can mirror voices that the title directs to its
 controller output (selector 6). It adds a mono send after the normal output
 is built. Ordinary dialogue, music and effects are never selected by name or
 taken from the main mix. A call, navigation prompt or minigame cue is only
@@ -627,7 +627,7 @@ stick and trigger positions.
 
 #### PlayStation button pictures
 
-`WINMAC_PROMPTS=playstation` redraws the button icons in memory for Series 1.0.2.1 only.
+`WINMAC_PROMPTS=playstation` redraws the button icons in memory for the supported Series build only.
 It works separately from controller routing, including with a controller read by Wine.
 `WINMAC_PROMPTS=auto` uses native PlayStation symbols, keyboard and mouse key caps or
 the original Xbox symbols according to deliberate input before the one-pad merge.
@@ -639,7 +639,7 @@ and HUD in play. No controller, icon movie or game file is distributed with the 
 
 The icon renderer, format readers and loader helpers are from
 [prex-xo's WinMac port](https://github.com/sahib453/WinMac/pull/21) of
-[LarpCity](https://github.com/larpcity/larp) (GPL-3.0-or-later, commit `a16f0bf` of the WinMac port).
+earlier GPL-3.0-or-later projects (see [NOTICE](../NOTICE)) (commit `a16f0bf` of the WinMac port).
 Automatic prompts follow the active input and use the PC key bindings.
 
 #### Wine controllers
@@ -984,8 +984,9 @@ Each switch is read from the environment when the title starts. "Default" is the
 | --- | --- |
 | `WINMAC_SET=<name>` | `tools/macos/winmac.sh` sets the switches listed in `tools/macos/sets/<name>.txt` (one `NAME=value` a line) before it starts the title, and prints the values that apply. A variable already set in the environment wins over the set. `16gb` holds the switches 16 GB Macs need for the world (fault tracking, the hang watchdog off, shader containers on disk, and earlier texture eviction: `WINMAC_METAL_GOVERNOR=1` on native Metal, `WINMAC_RAM_LOW`, `WINMAC_RAM_FREE` and `WINMAC_EVICT_HEAP_UAV` on the D3DMetal host). |
 | `WINMAC_NO_HANG_WATCHDOG=1` | Turns off the title's hang watchdog. Once a second it crashes the title on purpose when a thread's heartbeat is too old or the main thread has not finished a frame for 30 checks, and a world load from slow storage outlasts that. Only in the build it was written for, and only where the original bytes match. |
-| `WINMAC_RANGE_FIX=0` | Leaves out the range allocator fix (on by default, the build it was written for only, where the original bytes match). The title's slot ensure reads a slot's sizes outside the allocator's lock, so two workers can both overwrite a live node: the free lists take a cycle (a hang) or a link becomes -1 (a crash far outside the array). The fix runs the slot ensure under the allocator's own recursive lock and never takes -1 for a free node. Ported from larp-macos (GPL-3.0-or-later). |
-| `WINMAC_RAIN_RANGE_FIX=0` | Leaves out the rain height range fix (on by default, same conditions). In rain the height-map build read the rain volume's top and bottom after the next tick may have written the next frame's, so ground fog jumped for a frame whenever the range changed; the pair is now copied when the rain phase prepares and the build reads the copy. Ported from larp-macos (GPL-3.0-or-later). |
+| `WINMAC_RANGE_FIX=0` | Leaves out the range allocator fix (on by default, the build it was written for only, where the original bytes match). The title's slot ensure reads a slot's sizes outside the allocator's lock, so two workers can both overwrite a live node: the free lists take a cycle (a hang) or a link becomes -1 (a crash far outside the array). The fix runs the slot ensure under the allocator's own recursive lock and never takes -1 for a free node. Ported from earlier GPL-3.0-or-later projects (see [NOTICE](../NOTICE)). |
+| `WINMAC_HANDLE_FIX=1` | Opt-in fix (off by default, the supported build only, where the original bytes match) for the instance handle-table freeze. Replaces the title emptier's non-atomic guard-word read and store-zero with atomic claim/release + reader exclusion, and skips missing handles after a brief retry instead of probing forever. Adapted from earlier GPL-3.0-or-later projects (see [NOTICE](../NOTICE)). |
+| `WINMAC_RAIN_RANGE_FIX=0` | Leaves out the rain height range fix (on by default, same conditions). In rain the height-map build read the rain volume's top and bottom after the next tick may have written the next frame's, so ground fog jumped for a frame whenever the range changed; the pair is now copied when the rain phase prepares and the build reads the copy. Ported from earlier GPL-3.0-or-later projects (see [NOTICE](../NOTICE)). |
 | `WINMAC_DSTORAGE_WORKERS=<n>` | Reads with `n` workers (1 to 256) instead of one per core, for storage with a long wait per read such as a network share. |
 | `WINMAC_READ_STATS=1` | Logs the requests and bytes read from each file, every 30 seconds, for the 30 most read. It shows which files a slow share serves most, so you can copy those to fast local storage. |
 | `WINMAC_EVICT_HEAP_UAV=1` | D3DMetal host only (nothing reads it with `WINMAC_GPU=metal`). Lets textures viewed for unordered access in shader-visible heaps be given up until a shader writes through a heap, then made again. About 1.5 GB on an 8 GB Mac. |
