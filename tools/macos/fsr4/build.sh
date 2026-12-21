@@ -1,18 +1,30 @@
 #!/bin/sh
 # Compile the local, pinned FSR4 runtime. No installation, fetching or model generation.
+#   sh build.sh --check <folder>   only says (by its exit code) whether the folder holds a supported source
 set -eu
-if [ "$#" -ne 2 ] || [ ! -d "$1/src" ] || [ ! -d "$1/build" ]; then
+check=0
+if [ "$#" -eq 2 ] && [ "$1" = --check ]; then
+    check=1
+    shift
+    set -- "$1" ""
+    [ -d "$1/src" ] || exit 1
+elif [ "$#" -ne 2 ] || [ ! -d "$1/src" ] || [ ! -d "$1/build" ]; then
     echo 'Usage: sh build.sh /absolute/path/to/fsr4-native-macos /path/to/adapter.o' >&2
+    echo '       sh build.sh --check /absolute/path/to/fsr4-native-macos' >&2
     exit 2
 fi
 root=$(cd "$1" && pwd -P)
 out=$2
-dest=$(dirname "$out")
-tmp=$(mktemp -d "$dest/.winmac-fsr4.XXXXXXXX")
-trap 'rm -rf "$tmp"' EXIT
+tmp=--check
+if [ "$check" = 0 ]; then
+    dest=$(dirname "$out")
+    tmp=$(mktemp -d "$dest/.winmac-fsr4.XXXXXXXX")
+    trap 'rm -rf "$tmp"' EXIT
+fi
 
-# Supported sources are fsr4-native-macos at v3.2 (e9d12070) or the
-# pikandchute crossover-v4.8 tag. Both run the 4.1.2 INT8 Lite model.
+# Supported sources are fsr4-native-macos at v3.2 (e9d12070) or v4.7, or the
+# pikandchute crossover-v4.8 tag. All run the 4.1.2 INT8 Lite model. v4.7 and
+# the tag also carry the reduced-grid path (WINMAC_FSR4_MODE=lite-rg, full-rg).
 # Copy only verified sources. Insert the upstream encoder into WinMac's
 # existing fence chain and disallow running graph preparation subprocesses.
 python3 - "$root" "$tmp" <<'PY'
@@ -20,12 +32,15 @@ import hashlib
 from pathlib import Path
 import sys
 
-root, out = map(Path, sys.argv[1:])
+root = Path(sys.argv[1])
+check = sys.argv[2] == "--check"
+out = Path(sys.argv[2])
 v5 = (root / "src/fsr41x/fsr411_runtime.h").is_file()
 if v5:
     manifest = """3b5973b4ebf442d5273a77b5e7473bb71093e3cd6f5e2c4f0a5e76862b045bda  src/fsr41x/fsr411_runtime.h
 99c7001a829f382be42b68ccdba2a895888615d5689677061c6c1945407148e5  src/fsr41x/fsr412_session.inc
 1ff6877a2a82cae4d00970f3675359bf2ec5d7d5ee26c4bce19aa003bca60fcc  src/fsr41x/shaders/fsr411_mpp.metal
+fc5cfe7ead42348be7ad9950c6c3b3f43799667b650d0d7dd201358a1ec73286  src/fsr41x/shaders/fsr411_simd.metal
 afda6b32cd4f3f02ce7d84084e31a46b7a121c4d8191c1c979e1bc08beb3b436  src/fsr41x/shaders/fsr411_helpers.metal
 9238fa68bf13cc08034f25cca166aa388e6fe7085f6b298c25092093b2417b4d  src/fsr41x/fsr411_mpp_policy.h
 b9babc06275a638736485acb43f8f799de08b993be6efa502338c321c4cb0cf6  src/fsr41x/fsr411_model.h
@@ -44,11 +59,29 @@ b9babc06275a638736485acb43f8f799de08b993be6efa502338c321c4cb0cf6  src/fsr41x/fsr
     # The unmodified upstream runtime remains a supported build input.
     base = "3b5973b4ebf442d5273a77b5e7473bb71093e3cd6f5e2c4f0a5e76862b045bda"
     specialized = "8e5d151cfb715cb3419633731b3ddb33584f9ce8bbed45eaf6474e30d1f3861b"
-    if hashlib.sha256((root / "src/fsr41x/fsr411_runtime.h").read_bytes()).hexdigest() == specialized:
+    runtime = hashlib.sha256((root / "src/fsr41x/fsr411_runtime.h").read_bytes()).hexdigest()
+    if runtime == specialized:
         manifest = manifest.replace(base, specialized)
-    (out / "winmac_version.h").write_text("#define WINMAC_FSR4_GRAPH_V5 1\n")
+    # The port's own v4.7 release, which install.sh downloads: the same layout before the tag's wide POST.
+    v47 = runtime == "6a593ab8e3da11ab02736bb1e97c6a10cf300de3b21cf89f50f48b84d00d4918"
+    if v47:
+        manifest = """6a593ab8e3da11ab02736bb1e97c6a10cf300de3b21cf89f50f48b84d00d4918  src/fsr41x/fsr411_runtime.h
+787f2b975acea31e621baae4511260fb0ba49a96d68c982a4eea1798c98ad83a  src/fsr41x/fsr412_session.inc
+256948b7ed3c70b169bf1450cd8a0fa81c18a1c338a5e3a4cbd381bc54c18c3f  src/fsr41x/shaders/fsr411_mpp.metal
+fc5cfe7ead42348be7ad9950c6c3b3f43799667b650d0d7dd201358a1ec73286  src/fsr41x/shaders/fsr411_simd.metal
+afda6b32cd4f3f02ce7d84084e31a46b7a121c4d8191c1c979e1bc08beb3b436  src/fsr41x/shaders/fsr411_helpers.metal
+3fb3e926bcc20011dcdc89241b67e6fd26b52ca60a4cb2dc5b148cd24d3b7dba  src/fsr41x/fsr411_mpp_policy.h
+53241ebc19cd92a46695dbdc63fa130965748bc52d8e8ba51f673de6aa665060  src/fsr41x/fsr411_model.h
+2e345c14d57bca459416381d08088960e6bad5139967e0384631ba8e25cfb77f  src/fsr41x/fsr412_neural_tile.h
+f51116885af716a39f46216e8c5512b16613736a36c25098f2c760f3db26fc0b  src/fsr41x/fsr41x_reduced_grid.h
+867f733a9f60cf565bdda7e6edeb05c7d569bb80069b583994a5e766c0882f33  src/fsr41x/fsr411_simd_weights.h
+771f8806e4cbfc2edeb2df0123f8448ce22692b19a159ccf9c7f89ff0adf93c7  src/fsr41x/fsr411_scratch_layout.h
+486daef1dc04f9ec801279b742f20f2a20ece17c98025b588a78d6fc6097466e  src/common/fsr4_input.h
+83865571ce5630f98485b5541528617fb64f2398cf4ad4e251f62ad3de689a85  src/common/fsr4_log.h
+7f403c1291415d15b443003ddb89514c9db2ed2d18346d668325f0339c5af19b  src/fsr41x/shaders/fsr41x_reduced_grid.metal
+"""
 else:
-    (out / "winmac_version.h").write_text("#define WINMAC_FSR4_GRAPH_V5 0\n")
+    v47 = False
     manifest = """9cff06a400f614b1218073b56f4d3a7a5d692f045f64dfa51997de672978b6e3  src/fsr411_runtime.h
 486daef1dc04f9ec801279b742f20f2a20ece17c98025b588a78d6fc6097466e  src/fsr4_input.h
 83865571ce5630f98485b5541528617fb64f2398cf4ad4e251f62ad3de689a85  src/fsr4_log.h
@@ -64,18 +97,30 @@ e7ba769a932ca41ea2f1d883a74a21a88ab83473d33c74affd7f9db77e80f1e1  src/fsr412_mpp
 afda6b32cd4f3f02ce7d84084e31a46b7a121c4d8191c1c979e1bc08beb3b436  src/fsr411_helpers.metal
 44f32758642473dd4e805f5d5ed63096b019de42545a95b47696320f04fd9bcc  src/fsr412_mpp.metal
 71d11f0b8cd73b417500b40368a0e127cf50121be7a9045e4a945070c93c51c1  src/fsr411_mpp.metal
+8b61da9f478d53cd65b6c236007c91167d11fcdacb9b887e31d0e37ca2a3ac18  src/fsr411_simd.metal
 """
 for line in manifest.splitlines():
     sha, name = line.split()
-    data = (root / name).read_bytes()
+    try:
+        data = (root / name).read_bytes()
+    except OSError:
+        data = b""
     if hashlib.sha256(data).hexdigest() != sha:
-        sys.exit(f"WinMac FSR4 needs a verified runtime source for {name}")
-    if name.endswith((".h", ".inc")):
+        # Another version of the port, for one: its own app keeps its files in the folder install.sh used before.
+        sys.exit(f"WinMac FSR4 needs a verified runtime source for {name}: {root} is not a release of the port this adapter"
+                 " supports (sh tools/macos/fsr4/install.sh sets up WinMac's own copy)")
+    if not check and name.endswith((".h", ".inc")):
         (out / Path(name).name).write_bytes(data)
+if check:
+    sys.exit(0)
+# GRAPH_V5: the fsr41x layout, with the reduced-grid options. WIDE: the tag's wide POST fields in the view.
+(out / "winmac_version.h").write_text(f"#define WINMAC_FSR4_GRAPH_V5 {int(v5)}\n"
+                                      f"#define WINMAC_FSR4_WIDE {int(v5 and not v47)}\n")
 
 path = out / "fsr411_runtime.h"
 source = path.read_text()
-targets = ("if (!ensure_targets(view, *session, p, frame, options, prepareColor, rgGeom, rgPre, rgZeroTargets,"
+targets = ("if (!ensure_targets(view, *session, p, frame, options, rgGeom, rgZeroTargets, metal4Buffer, error))" if v47
+           else "if (!ensure_targets(view, *session, p, frame, options, prepareColor, rgGeom, rgPre, rgZeroTargets,"
            if v5 else "if (!ensure_targets(view, *session, p, frame, options, error))")
 color_size = "p.rw,p.rh,metal4)" if v5 else "p.rw,p.rh)"
 # One invalid HDR sample can poison both the exposure reduction and history.
@@ -125,11 +170,13 @@ if "NSTask" in source or "executableURL" in source:
     sys.exit("Unexpected external task runner in native FSR runtime")
 path.write_text(source)
 PY
+[ "$check" = 0 ] || exit 0
 
 cat > "$tmp/winmac_fsr4.h" <<'HEADER'
 #pragma once
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
+#import <objc/message.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -153,6 +200,10 @@ typedef struct WinMacFSR4Frame {
 // Neither entry commits the buffer. Call invalidate on a skipped frame.
 int winmac_fsr4_encode_frame(id<MTLCommandBuffer> cb, const WinMacFSR4Frame *frame);
 int winmac_fsr4_encode(id<MTLCommandBuffer> cb, id<MTLFXTemporalScaler> scaler, uint64_t flags);
+// The same frame on a Metal 4 command buffer that has no encoder open, in line with the caller's own work on its
+// queue (`key` is that queue: a change of queue starts the stream again). The frame's fence must be nil: the port
+// orders itself against the queue with barriers. The caller keeps the textures alive until the buffer completes.
+int winmac_fsr4_encode_mtl4(id cb4, id key, id<MTLDevice> device, const WinMacFSR4Frame *frame);
 void winmac_fsr4_invalidate(void);
 
 #ifdef __cplusplus
@@ -160,7 +211,13 @@ void winmac_fsr4_invalidate(void);
 #endif
 HEADER
 
-/usr/bin/clang++ -arch x86_64 -std=c++17 -fobjc-arc -mmacosx-version-min=26.0 \
+arch="${WINMAC_BRIDGE_ARCH:-x86_64}"
+case "$arch" in
+    arm64|aarch64) arch=arm64 ;;
+    x86_64) ;;
+    *) echo "unsupported WINMAC_BRIDGE_ARCH: $arch" >&2; exit 2 ;;
+esac
+/usr/bin/clang++ -arch "$arch" -std=c++17 -fobjc-arc -mmacosx-version-min=26.0 \
     -O2 -fvisibility=hidden -I"$tmp" -c -x objective-c++ - -o "$tmp/adapter.o" <<'SOURCE'
 #include "winmac_fsr4.h"
 #include "winmac_version.h"
@@ -171,34 +228,48 @@ HEADER
 
 namespace {
 struct State {
-    id<MTLCommandQueue> queue;
+    __strong id queue;
     const void *owner = nullptr;
     fsr411::Runtime runtime;
     fsr411::View view;
     fsr411::Options options;
+    // Simdgroup kernels that cannot be set up on this GPU would be compiled again for every frame: until a first
+    // frame is encoded, three failures in a row leave one try in 300 frames.
+    unsigned failures = 0, waited = 0;
+    bool encoded = false;
 
-    State(id<MTLCommandQueue> q, const std::string &root, const std::string &mode)
-        : queue(q), runtime(q.device, root, root + "/build") {
+    State(id q, id<MTLDevice> device, const std::string &root, const std::string &mode)
+        : queue(q), runtime(device, root, root + "/build") {
         options.allowCompile = false;
 #if WINMAC_FSR4_GRAPH_V5
-        options.reducedGrid.enabled = false;
+        // The port's reduced grid: the same model and weights on a coarser grid every frame, with its own final
+        // pass (cheaper, and lossy). Never a skipped frame: frame generation takes every picture.
+        options.reducedGrid.enabled = mode == "lite-rg" || mode == "full-rg";
 #endif
         // WINMAC_FSR4_MODE: which of the port's models upscales. Each needs its own prepared graphs.
-        options.modelLite = mode == "lite" || mode == "lite-pixfix";
+        options.modelLite = mode == "lite" || mode == "lite-pixfix" || mode == "lite-rg";
         options.pixelFix = mode == "lite-pixfix";
-        options.profile = mode == "full" ? fsr411::Profile::ExactFast
+        options.profile = mode == "full" || mode == "full-rg" ? fsr411::Profile::ExactFast
             : mode == "full-exact" ? fsr411::Profile::Exact
             : mode == "full-lossy" ? fsr411::Profile::Lossy : fsr411::Profile::Int8Lite;
-        options.backend = fsr411::Backend::Native;
+        // Apple GPU family 10 (M5) has INT8 tensor instructions. M1 to M4 run the same model through the port's
+        // simdgroup kernels. Never Auto: it can fall through to the scalar kernels, far too slow for play.
+        options.backend = [device supportsFamily:static_cast<MTLGPUFamily>(1010)]
+            ? fsr411::Backend::Native : fsr411::Backend::Simd;
     }
 };
 
 // lite: FSR 4.1.2 INT8 Lite. lite-pixfix: the same with the port's pixelization fix. full: the FSR 4.1.1 model
 // with fast pre and post math. full-exact: the same with exact math. full-lossy: the 4.1.1 model run on fewer frames.
+// lite-rg and full-rg: the Lite and the full model on the port's reduced grid, which its v4.7 release brought.
 const char *requested_mode() {
     const char *mode = getenv("WINMAC_FSR4_MODE");
     if (!mode || !*mode) return "lite";
-    for (const char *known : {"lite", "lite-pixfix", "full", "full-exact", "full-lossy"})
+    for (const char *known : {"lite", "lite-pixfix", "full", "full-exact", "full-lossy",
+#if WINMAC_FSR4_GRAPH_V5
+                              "lite-rg", "full-rg",
+#endif
+                              })
         if (!strcmp(mode, known)) return known;
     return nullptr;
 }
@@ -227,10 +298,15 @@ bool readable(id<MTLTexture> t) {
     return t && !t.framebufferOnly && (!t.usage || (t.usage & MTLTextureUsageShaderRead));
 }
 
-int encode(id<MTLCommandBuffer> cb, const WinMacFSR4Frame &f) {
+// `m4`: `anycb` is a Metal 4 command buffer of the queue `key`; otherwise a Metal 3 one, whose queue is the key.
+int encode(id anycb, id key, id<MTLDevice> device, bool m4, const WinMacFSR4Frame &f) {
     if (gpuFailed.load()) return skip("GPU command failed");
-    if (!f.owner || !cb || cb.status != MTLCommandBufferStatusNotEnqueued ||
-        !cb.retainedReferences || (f.fence && f.fence.device != cb.device))
+    id<MTLCommandBuffer> cb = m4 ? nil : (id<MTLCommandBuffer>)anycb;
+    if (!f.owner || !anycb || !key || !device)
+        return skip("invalid stream, fence or command buffer");
+    if (m4 ? f.fence != nil
+           : (cb.status != MTLCommandBufferStatusNotEnqueued || !cb.retainedReferences ||
+              (f.fence && f.fence.device != cb.device)))
         return skip("invalid stream, fence or command buffer");
     if (!readable(f.color) || !readable(f.depth) || !readable(f.motion) ||
         (f.exposure && !readable(f.exposure)) || f.output == f.color ||
@@ -269,12 +345,13 @@ int encode(id<MTLCommandBuffer> cb, const WinMacFSR4Frame &f) {
         f.outWidth != f.output.width || f.outHeight != f.output.height ||
         !f.mvScaleX || !f.mvScaleY)
         return skip("invalid resolution or motion scale");
-    if (!active || active->queue != cb.commandQueue) {
+    if (!active || active->queue != key) {
         const char *root = getenv("WINMAC_FSR4_ROOT");
         if (!root || *root != '/') return skip("set WINMAC_FSR4_ROOT to the native runtime folder");
         const char *model = requested_mode();
-        if (!model) return skip("unknown WINMAC_FSR4_MODE");
-        active = std::make_unique<State>(cb.commandQueue, root, model);
+        if (!model) return skip("unknown WINMAC_FSR4_MODE (lite-rg and full-rg need the port's v4.7 release:"
+                                " sh tools/macos/fsr4/install.sh)");
+        active = std::make_unique<State>(key, device, root, model);
     }
 
     auto &s = *active;
@@ -282,6 +359,8 @@ int encode(id<MTLCommandBuffer> cb, const WinMacFSR4Frame &f) {
         s.view.invalidate();
         s.owner = f.owner;
     }
+    if (s.options.backend == fsr411::Backend::Simd && !s.encoded && s.failures >= 3 && ++s.waited % 300)
+        return skip("setup failed, trying again now and then");
     fsr411::Frame frame;
     frame.color = f.color;
     frame.depth = f.depth;
@@ -314,19 +393,27 @@ int encode(id<MTLCommandBuffer> cb, const WinMacFSR4Frame &f) {
     i.inputContentProperties = i.rw != f.color.width || i.rh != f.color.height;
 
     std::string error;
-    if (!s.runtime.encode(cb, s.view, frame, s.options, error)) return skip(error.c_str());
+    if (!s.runtime.encode(anycb, s.view, frame, s.options, error)) {
+        ++s.failures;
+        return skip(error.c_str());
+    }
+    s.encoded = true;
     static std::string last;
     if (last != s.view.variantKey) {
         last = s.view.variantKey;
-#if WINMAC_FSR4_GRAPH_V5
+#if WINMAC_FSR4_WIDE
         fprintf(stderr, "winmac_fsr4: encoded %s (%s) inline=%d wide=%d tensor=%d tuned=%u features=%x rg=%d\n",
                 last.c_str(), s.view.backendLabel.c_str(), (int)s.view.inlineTileColor, (int)s.view.widePost,
                 (int)s.view.preTensorProjection, s.view.mppFastPasses, s.view.mppFeatures, s.view.rgActive);
+#elif WINMAC_FSR4_GRAPH_V5
+        fprintf(stderr, "winmac_fsr4: encoded %s (%s) tuned=%u features=%x rg=%d\n",
+                last.c_str(), s.view.backendLabel.c_str(), s.view.mppFastPasses, s.view.mppFeatures, s.view.rgActive);
 #else
         fprintf(stderr, "winmac_fsr4: encoded %s (%s)\n", last.c_str(), s.view.backendLabel.c_str());
 #endif
     }
-    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+    // A Metal 4 buffer reports through its commit's feedback, which is the caller's.
+    if (!m4) [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
         if (done.status == MTLCommandBufferStatusError && !gpuFailed.exchange(true))
             fprintf(stderr, "winmac_fsr4: disabling after GPU error %s\n", done.error.localizedDescription.UTF8String);
     }];
@@ -339,7 +426,7 @@ void winmac_fsr4_invalidate(void) {
     if (active) active->view.invalidate();
 }
 
-int winmac_fsr4_encode_frame(id<MTLCommandBuffer> cb, const WinMacFSR4Frame *f) {
+static int encode_guarded(id cb, id key, id<MTLDevice> device, bool m4, const WinMacFSR4Frame *f) {
     std::lock_guard<std::mutex> lock(gate);
     const char *mode = getenv("WINMAC_FSR4");
     if (!mode || !strcmp(mode, "0") || !*mode) {
@@ -350,13 +437,21 @@ int winmac_fsr4_encode_frame(id<MTLCommandBuffer> cb, const WinMacFSR4Frame *f) 
     if (strcmp(mode, "1") && strcmp(mode, "412")) return skip("unknown WINMAC_FSR4 mode");
     @try {
         try {
-            return encode(cb, *f);
+            return encode(cb, key, device, m4, *f);
         } catch (const std::exception &e) {
             return skip(e.what());
         }
     } @catch (NSException *exception) {
         return skip(exception.reason.UTF8String);
     }
+}
+
+int winmac_fsr4_encode_frame(id<MTLCommandBuffer> cb, const WinMacFSR4Frame *f) {
+    return encode_guarded(cb, cb.commandQueue, cb.device, false, f);
+}
+
+int winmac_fsr4_encode_mtl4(id cb4, id key, id<MTLDevice> device, const WinMacFSR4Frame *f) {
+    return encode_guarded(cb4, key, device, true, f);
 }
 
 int winmac_fsr4_encode(id<MTLCommandBuffer> cb, id<MTLFXTemporalScaler> scaler, uint64_t flags) {
@@ -387,7 +482,14 @@ int winmac_fsr4_encode(id<MTLCommandBuffer> cb, id<MTLFXTemporalScaler> scaler, 
     f.mvScaleY = scaler.motionVectorScaleY;
     f.preExposure = scaler.preExposure;
     f.reset = scaler.reset;
-    f.depthReversed = scaler.depthReversed;
+    // macOS 27.2 names the private scaler's getter depthReversed while the header still says
+    // isDepthReversed: ask before reading, and fall back to the bridge's own flag bit (8).
+    if ([scaler respondsToSelector:@selector(isDepthReversed)])
+        f.depthReversed = scaler.depthReversed;
+    else if ([scaler respondsToSelector:@selector(depthReversed)])
+        f.depthReversed = ((BOOL (*)(id, SEL))objc_msgSend)(scaler, @selector(depthReversed));
+    else
+        f.depthReversed = !!(flags & 8);
     f.outputResMV = !!(flags & 2);
     f.jitteredMV = !!(flags & 4);
     f.autoExposure = f.exposure == nil;

@@ -186,10 +186,28 @@ pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 pub(crate) const AIR_PROGRAM: &[u8] = b"CS_AccumulateLocalLightInscatteringVolume";
 pub(crate) const AIR: (u8, u32) = (1, 32);
 
+/// The program that finishes writing the half-res R11G11B10_FLOAT reflection
+/// buffers (alpha/glass and water) before their temporal resolves, by the start
+/// of its name, and where it writes the buffer (root parameter 1, offset 24
+/// dwords).
+pub(crate) const REFLECT_FILL_PROGRAM: &[u8] = b"CS_RayBudgeting_Fill";
+pub(crate) const REFLECT_FILL: (u8, u32) = (1, 24);
+
+/// The programs that write the half-res R11G11B10_FLOAT water and alpha/glass
+/// sky fallback reflections before `CS_RayBudgeting_Fill`, at UAV `(1, 48)`.
+/// Tracking which texture belongs to water lets `HOLD_F` cap indoor alpha/glass
+/// without crushing outdoor water sky reflections.
+pub(crate) const WATER_FALLBACK_PROGRAM: &[u8] = b"CS_DeferredFallbacksWater_SkyProbe";
+pub(crate) const ALPHA_FALLBACK_PROGRAM: &[u8] = b"CS_DeferredFallbacksAlpha_SkyProbe";
+pub(crate) const REFLECT_FALLBACK: (u8, u32) = (1, 48);
+
 /// What a program is to the estimate, beside `crate::ambient_set`'s bits
 /// (`RESOLVES` and its siblings).
 pub(crate) const KEEPS: u8 = 8;
 pub(crate) const LIGHTS_AIR: u8 = 16;
+pub(crate) const HOLDS_FLOAT_REFLECTIONS: u8 = 32;
+pub(crate) const MARKS_WATER_REFLECTIONS: u8 = 64;
+pub(crate) const MARKS_ALPHA_REFLECTIONS: u8 = 128;
 
 /// `WINMAC_AMBIENT_AIR=<multiple>`: the most the air scatters, as a
 /// multiple of the light around; unset or 0: what the title has.
@@ -214,6 +232,15 @@ pub(crate) fn role_of(container: &[u8]) -> u8 {
     if has(AIR_PROGRAM) {
         role |= LIGHTS_AIR;
     }
+    if has(REFLECT_FILL_PROGRAM) {
+        role |= HOLDS_FLOAT_REFLECTIONS;
+    }
+    if has(WATER_FALLBACK_PROGRAM) {
+        role |= MARKS_WATER_REFLECTIONS;
+    }
+    if has(ALPHA_FALLBACK_PROGRAM) {
+        role |= MARKS_ALPHA_REFLECTIONS;
+    }
     role
 }
 
@@ -222,6 +249,9 @@ pub(crate) fn role_name(role: u8) -> &'static str {
     match role {
         KEEPS => "keeps the light visible surfaces send out",
         LIGHTS_AIR => "adds the lamps' light to what the air scatters",
+        HOLDS_FLOAT_REFLECTIONS => "finishes half-res reflections",
+        MARKS_WATER_REFLECTIONS => "writes half-res water sky reflections",
+        MARKS_ALPHA_REFLECTIONS => "writes half-res alpha sky reflections",
         _ => "several",
     }
 }
@@ -231,13 +261,16 @@ pub(crate) fn role_name(role: u8) -> &'static str {
 pub(crate) const CX: u32 = 64;
 pub(crate) const CY: u32 = 36;
 pub(crate) const CELLS: u32 = CX * CY;
+pub(crate) const CCX: u32 = 16;
+pub(crate) const CCY: u32 = 9;
+pub(crate) const CCELLS: u32 = CCX * CCY;
 pub(crate) const PX: u32 = 160;
 pub(crate) const PY: u32 = 90;
 
 /// Bytes of the cells' buffer (their light, the slow mean, their places,
-/// the floor's light)
+/// the floor's light, and the pooled 16x9 coarse cells' light and places)
 /// and of the points' (three `float4` a point).
-pub(crate) const CELL_BYTES: u64 = (2 * CELLS as u64 + 2) * 16;
+pub(crate) const CELL_BYTES: u64 = (2 * CELLS as u64 + 2 + 2 * CCELLS as u64) * 16;
 /// Where the floor's light is among the cells' `float4`s (after the cells'
 /// light, the slow mean and the cells' places).
 pub(crate) const FLOOR_AT: u32 = 2 * CELLS + 1;
@@ -329,6 +362,9 @@ pub(crate) const SOURCE: &str = r#"
 #define PX 160
 #define PY 90
 #define FLOOR_AT (2 * CELLS + 1)
+#define CCELLS 144
+#define COARSE_L (FLOOR_AT + 1)
+#define COARSE_P (COARSE_L + CCELLS)
 cbuffer Set : register(b0) {
     float level; float strength; float radius; float near_z;
     float tan_y; float follow; float most; uint width;
@@ -380,19 +416,39 @@ uint pack(float3 c) {
 Texture2D<float4> radiance : register(t0);
 [numthreads(8, 4, 1)]
 void main(uint3 at : SV_DispatchThreadID) {
+    if (width == 0 || height == 0) return;
+    uint x0 = min(at.x * width / CX, width - 1u);
+    uint x1 = min(max(x0 + 1u, (at.x + 1u) * width / CX), width);
+    uint y0 = min(at.y * height / CY, height - 1u);
+    uint y1 = min(max(y0 + 1u, (at.y + 1u) * height / CY), height);
+    uint sx_step = max(1u, (x1 - x0 + 23u) / 24u);
+    uint sy_step = max(1u, (y1 - y0 + 23u) / 24u);
     float3 sum = 0.0;
-    for (uint y = 0; y < 5; y++)
-        for (uint x = 0; x < 5; x++) {
-            uint2 p = (uint2)(((float2)at.xy + (float2(x, y) + 0.5) / 5.0) * float2(width, height) / float2(CX, CY));
-            float3 c = radiance.Load(int3(p, 0)).rgb;
+    uint count = 0u;
+    for (uint y = y0; y < y1; y += sy_step)
+        for (uint x = x0; x < x1; x += sx_step) {
+            float3 c = radiance.Load(int3((int)x, (int)y, 0)).rgb;
             // Neither negative, infinite nor a NaN (a comparison with one
             // is false).
             bool sane = c.r >= 0.0 && c.g >= 0.0 && c.b >= 0.0 && c.r < 65100.0 && c.g < 65100.0 && c.b < 65100.0;
             if (!sane) c = float3(0.0, 0.0, 0.0);
-            // Lamps and glints count, but not for everything.
-            sum += c / max(1.0, luma(c) / 20.0);
+            // Lamps and glints count, but not for everything; bound saturated
+            // channels too so narrow red/blue emitters do not overshoot luma.
+            float peak = max(luma(c), 0.5 * max(c.r, max(c.g, c.b)));
+            sum += c / max(1.0, peak / 4.0);
+            count += 1u;
         }
-    cells_out.Store4((at.y * CX + at.x) * 16, asuint(float4(sum / 25.0, 1.0)));
+    uint ci = at.y * CX + at.x;
+    float3 now = sum / max((float)count, 1.0);
+    float4 prev = cells[ci];
+    bool pok = prev.a > 0.0 && prev.r >= 0.0 && prev.g >= 0.0 && prev.b >= 0.0
+        && prev.r < 65100.0 && prev.g < 65100.0 && prev.b < 65100.0;
+    if (pok && follow < 1.0) {
+        float la = max(luma(now), 1e-5), lb = max(luma(prev.rgb), 1e-5);
+        if (!(jump > 0.0 && max(la / lb, lb / la) > jump))
+            now = lerp(prev.rgb, now, clamp(follow * 3.0, 0.15, 0.35));
+    }
+    cells_out.Store4(ci * 16, asuint(float4(now, 1.0)));
 }
 #endif
 
@@ -443,11 +499,93 @@ void main(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef PLACE
+Texture2DArray<float4> rad : register(t1);
+float depth_z(int2 p, int2 dmax) {
+    int2 c = clamp(p, int2(0, 0), dmax);
+    return min(near_z / max(depth.Load(int3(c, 0)), 1e-7), 1000.0);
+}
+float rad_luma(int2 rp) {
+    float3 rc = rad.Load(int4(rp.x, rp.y, 0, 0)).rgb;
+    bool ok = rc.r >= 0.0 && rc.g >= 0.0 && rc.b >= 0.0 && rc.r < 65100.0 && rc.g < 65100.0 && rc.b < 65100.0;
+    float lc = ok ? luma(rc) : 0.0;
+    return lc / max(1.0, lc / 20.0);
+}
+groupshared float3 tg_l[32];
+groupshared float3 tg_p[32];
 [numthreads(8, 4, 1)]
-void main(uint3 at : SV_DispatchThreadID) {
+void main(uint3 at : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
     float2 size = float2(width, height);
-    float3 p = seen((int2)(((float2)at.xy + 0.5) * size / float2(CX, CY)), size);
-    cells_out.Store4((CELLS + 1 + at.y * CX + at.x) * 16, asuint(float4(p, p.z * p.z)));
+    float3 p;
+    if (sky_width == 0 || sky_height == 0) {
+        p = seen((int2)(((float2)at.xy + 0.5) * size / float2(CX, CY)), size);
+    } else {
+        float2 rsize = float2(sky_width, sky_height);
+        int2 dmax = int2((int)width - 1, (int)height - 1);
+        uint rx0 = min(at.x * sky_width / CX, sky_width - 1u);
+        uint rx1 = min(max(rx0 + 1u, (at.x + 1u) * sky_width / CX), sky_width);
+        uint ry0 = min(at.y * sky_height / CY, sky_height - 1u);
+        uint ry1 = min(max(ry0 + 1u, (at.y + 1u) * sky_height / CY), sky_height);
+        uint sx_step = max(1u, (rx1 - rx0 + 15u) / 16u);
+        uint sy_step = max(1u, (ry1 - ry0 + 15u) / 16u);
+        float2 ndc_s = 0.0;
+        float logz_s = 0.0, w_s = 0.0;
+        for (uint ry = ry0; ry < ry1; ry += sy_step)
+            for (uint rx = rx0; rx < rx1; rx += sx_step) {
+                int2 rp = int2((int)rx, (int)ry);
+                int2 dp0 = clamp((int2)((float2)rp * size / rsize), int2(0, 0), dmax);
+                int2 dp = clamp((int2)(((float2)rp + 0.5) * size / rsize), int2(0, 0), dmax);
+                float lc = rad_luma(rp);
+                float z00 = depth_z(dp0, dmax), z10 = depth_z(dp0 + int2(1, 0), dmax);
+                float z01 = depth_z(dp0 + int2(0, 1), dmax), z11 = depth_z(dp0 + int2(1, 1), dmax);
+                float a0 = max(z00, z10), b0 = min(z00, z10);
+                float a1 = max(z01, z11), b1 = min(z01, z11);
+                float z = sqrt(max(min(a0, a1) * max(b0, b1), 1e-8));
+                float lw = lc + 1e-4;
+                ndc_s += lw * (((float2)dp + 0.5) / size * 2.0 - 1.0);
+                logz_s += lw * log(max(z, 1e-4));
+                w_s += lw;
+            }
+        float2 ndc = ndc_s / w_s;
+        float z = exp(logz_s / w_s);
+        p = float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
+    }
+    uint pi = CELLS + 1 + at.y * CX + at.x;
+    float4 prev = cells[pi];
+    bool pok = prev.a > 0.0 && prev.z > 1e-4 && prev.z <= 1000.0
+        && prev.x > -1e6 && prev.x < 1e6 && prev.y > -1e6 && prev.y < 1e6;
+    if (pok && follow < 1.0 && cells[CELLS].a > 0.002) {
+        float z_new = exp(lerp(log(prev.z), log(max(p.z, 1e-4)), 0.25));
+        float2 ray = lerp(prev.xy / prev.z, p.xy / max(p.z, 1e-4), 0.25);
+        p = float3(ray * z_new, z_new);
+    }
+    cells_out.Store4(pi * 16, asuint(float4(p, p.z * p.z)));
+    uint li = gtid.y * 8u + gtid.x;
+    tg_l[li] = cells[at.y * CX + at.x].rgb;
+    tg_p[li] = p;
+    GroupMemoryBarrierWithGroupSync();
+    if ((gtid.x == 0u || gtid.x == 4u) && gtid.y == 0u) {
+        float3 l_sum = 0.0;
+        float2 ray_sum = 0.0;
+        float w_sum = 0.0, w_max = 0.0, logz_sum = 0.0;
+        for (uint dy = 0u; dy < 4u; dy++)
+            for (uint dx = 0u; dx < 4u; dx++) {
+                uint k = dy * 8u + gtid.x + dx;
+                float3 cl = tg_l[k], cp = tg_p[k];
+                float lw = luma(cl) + 1e-3;
+                l_sum += lw * cl;
+                ray_sum += lw * (cp.xy / max(cp.z, 1e-4));
+                logz_sum += lw * log(max(cp.z, 1e-4));
+                w_sum += lw;
+                w_max = max(w_max, lw);
+            }
+        float inv_w = 1.0 / max(w_sum, 1e-6);
+        float bz = exp(logz_sum * inv_w);
+        float3 bp = float3((ray_sum * inv_w) * bz, bz);
+        float eff = clamp(w_sum / max(w_max, 1e-6), 1.0, 16.0);
+        uint bi = (at.y >> 2u) * 16u + (at.x >> 2u);
+        cells_out.Store4((COARSE_L + bi) * 16, asuint(float4(l_sum * inv_w, 1.0)));
+        cells_out.Store4((COARSE_P + bi) * 16, asuint(float4(bp, eff * bz * bz)));
+    }
 }
 #endif
 
@@ -525,13 +663,15 @@ void main(uint3 at : SV_DispatchThreadID) {
         int2 g0 = (int2)floor(g);
         float2 f = g - (float2)g0;
         float4 sr = 0.0, sg = 0.0, sb = 0.0;
-        float sum = 0.0;
+        float sum = 0.0, best_err = 1e9;
         for (int k = 0; k < 4; k++) {
             int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX - 1, PY - 1));
             float z = seen((int2)(((float2)q + 0.5) * size / float2(PX, PY)), size).z;
             float bx = (k & 1) != 0 ? f.x : 1.0 - f.x;
             float by = (k >> 1) != 0 ? f.y : 1.0 - f.y;
-            float w = (bx * by + 1e-3) / (0.02 + abs(z - c.z) / c.z);
+            float err = abs(z - c.z) / max(c.z, 1e-4);
+            best_err = min(best_err, abs(z - c.z) / max(min(z, c.z), 1e-4));
+            float w = (bx * by + 1e-3) / (0.02 + err);
             uint at0 = (uint)(q.y * PX + q.x) * 3;
             sr += w * points[at0];
             sg += w * points[at0 + 1];
@@ -541,6 +681,28 @@ void main(uint3 at : SV_DispatchThreadID) {
         float3 all = float3(sr.w, sg.w, sb.w) / sum;
         float3 lit = all + turn * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
         lit = clamp(lit, least_part * all, most_part * all);
+        if (best_err > 0.15) {
+            float r2 = 0.25 + 0.0025 * c.z * c.z, whole = 0.0, toward_n = 0.0;
+            float3 light_sum = 0.0, dir_lit = 0.0;
+            for (uint ci = 0u; ci < CCELLS; ci++) {
+                float4 cp = cells[COARSE_P + ci];
+                float3 L = cells[COARSE_L + ci].rgb;
+                float3 dv = cp.xyz - c;
+                float dd = dot(dv, dv);
+                float cw = cp.w / (dd + r2);
+                float dn = dot(dv, n) / sqrt(dd + 0.25 * r2);
+                whole += cw;
+                toward_n += cw * dn;
+                light_sum += cw * L;
+                dir_lit += (cw * dn) * L;
+            }
+            whole = max(whole, 1e-6);
+            float3 fb_all = light_sum / whole;
+            float3 fb_dot = dir_lit / whole - fb_all * (toward_n / whole);
+            float3 fb_lit = clamp(fb_all + turn * fb_dot, least_part * fb_all, most_part * fb_all);
+            float blend = saturate((best_err - 0.15) / 0.15);
+            lit = lerp(lit, fb_lit, blend * blend * (3.0 - 2.0 * blend));
+        }
         found = lerp(lit, around.rgb, mean_part) * level * open;
     }
     // No less than the floor, shaded as the estimate is.
@@ -584,26 +746,158 @@ void main(uint3 at : SV_DispatchThreadID) {
 
 #ifdef HOLD
 RWTexture2D<uint> light : register(u0);
-// Reflections: no brighter than a part of the light around the point seen
-// there (the slow mean's part of it as for the light itself), and, with
-// reflect_least, no darker than another part of it.
+float3 sample_points_bilinear(float2 uv) {
+    float2 g = uv * float2(PX, PY) - 0.5;
+    int2 g0 = (int2)floor(g);
+    float2 f = g - (float2)g0;
+    float3 acc = 0.0;
+    for (int k = 0; k < 4; k++) {
+        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX - 1, PY - 1));
+        float bx = (k & 1) != 0 ? f.x : 1.0 - f.x;
+        float by = (k >> 1) != 0 ? f.y : 1.0 - f.y;
+        uint at0 = (uint)(q.y * PX + q.x) * 3;
+        acc += (bx * by) * float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+    }
+    return acc;
+}
+// Reflections (reflect_least >= 0) and cloth/sheen GI (reflect_least < 0):
+// capped and desaturated against exploded un-traced ScreenProbes spikes.
 [numthreads(8, 8, 1)]
 void main(uint3 at : SV_DispatchThreadID) {
     if (at.x >= width || at.y >= height) return;
-    uint2 q = min((uint2)(((float2)at.xy + 0.5) / float2(width, height) * float2(PX, PY)), uint2(PX - 1, PY - 1));
-    uint at0 = (q.y * PX + q.x) * 3;
-    float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
-    float cap = max(luma(lerp(seen_there, cells[CELLS].rgb, mean_part)) * level, luma(cells[FLOOR_AT].rgb)) * held;
-    float3 there = unpack(light[at.xy]);
-    float has = luma(there);
-    if (has > cap) {
-        light[at.xy] = pack(there * (cap / has));
-    } else if (reflect_least > 0.0) {
-        float3 around = lerp(seen_there, cells[CELLS].rgb, mean_part) * level;
-        if (luma(around) < luma(cells[FLOOR_AT].rgb)) around = cells[FLOOR_AT].rgb;
-        float3 least = around * reflect_least;
-        if (has < luma(least)) light[at.xy] = pack(least);
+    uint raw = light[at.xy];
+    if (reflect_least < 0.0 && raw == 0u) return;
+    float2 size = float2(width, height);
+    float2 uv = ((float2)at.xy + 0.5) / size;
+    float3 seen_there;
+    if (flat != 0) {
+        seen_there = sample_points_bilinear(uv);
+    } else {
+        float3 c = seen((int2)at.xy, size);
+        float2 g = uv * float2(PX, PY) - 0.5;
+        int2 g0 = (int2)floor(g);
+        float2 f = g - (float2)g0;
+        float3 acc = 0.0;
+        float sum = 0.0, best_err = 1e9;
+        for (int k = 0; k < 4; k++) {
+            int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX - 1, PY - 1));
+            float z = seen((int2)(((float2)q + 0.5) * size / float2(PX, PY)), size).z;
+            float bx = (k & 1) != 0 ? f.x : 1.0 - f.x;
+            float by = (k >> 1) != 0 ? f.y : 1.0 - f.y;
+            float err = abs(z - c.z) / max(c.z, 1e-4);
+            best_err = min(best_err, abs(z - c.z) / max(min(z, c.z), 1e-4));
+            float w = (bx * by + 1e-3) / (0.02 + err);
+            uint at0 = (uint)(q.y * PX + q.x) * 3;
+            acc += w * float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+            sum += w;
+        }
+        seen_there = acc / sum;
+        if (best_err > 0.15) {
+            float r2 = 0.25 + 0.0025 * c.z * c.z;
+            float whole = 0.0;
+            float3 ls = 0.0;
+            for (uint ci = 0u; ci < CCELLS; ci++) {
+                float4 cp = cells[COARSE_P + ci];
+                float3 dv = cp.xyz - c;
+                float cw = cp.w / (dot(dv, dv) + r2);
+                whole += cw;
+                ls += cw * cells[COARSE_L + ci].rgb;
+            }
+            float blend = saturate((best_err - 0.15) / 0.15);
+            seen_there = lerp(seen_there, ls / max(whole, 1e-6), blend * blend * (3.0 - 2.0 * blend));
+        }
     }
+    float3 around = lerp(seen_there, cells[CELLS].rgb, mean_part) * level;
+    if (luma(around) < luma(cells[FLOOR_AT].rgb)) around = cells[FLOOR_AT].rgb;
+    float around_luma = max(luma(around), 1e-6);
+    float cap = around_luma * held;
+    float3 there = unpack(raw);
+    float has = luma(there);
+    float max_c = max(there.r, max(there.g, there.b));
+    float min_c = min(there.r, min(there.g, there.b));
+    if (reflect_least < 0.0) {
+        if (has > cap) {
+            light[at.xy] = pack(around * held);
+        } else if (has > 1e-4 && (max_c > has * 2.2 || min_c < 0.05 * max_c)) {
+            light[at.xy] = pack(around * (has / around_luma));
+        }
+        return;
+    }
+    if (has > cap) {
+        float3 scaled = there * (cap / has);
+        float over = saturate((has / max(cap, 1e-6) - 32.0) / 64.0);
+        float neon = saturate((max_c / max(has, 1e-6) - 2.4) / 0.8);
+        float pure_cg = (min_c < 0.02 * max_c && has > cap * 4.0) ? 1.0 : 0.0;
+        float desat = max(over, max(neon, pure_cg));
+        light[at.xy] = pack(lerp(scaled, around * held, desat));
+    } else if (reflect_least > 0.0 && has < around_luma * reflect_least) {
+        light[at.xy] = pack(around * reflect_least);
+    } else if (has > 1e-4 && (max_c > has * 2.4 || (min_c < 0.02 * max_c && has > cap * 0.4))) {
+        float neon = saturate((max_c / max(has, 1e-6) - 2.4) / 0.8);
+        float desat = (min_c < 0.02 * max_c && has > cap * 0.4) ? max(neon, 0.85) : neon;
+        light[at.xy] = pack(lerp(there, around * (has / around_luma), desat));
+    }
+}
+#endif
+
+#ifdef HOLD_F
+RWTexture2D<float3> light : register(u0);
+// Half-res float reflections (alpha/glass and water): smooth bilinear /
+// depth-bilateral cap of missed-ray sky radiance while leaving zero texels alone.
+[numthreads(8, 8, 1)]
+void main(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width || at.y >= height) return;
+    float2 uv = ((float2)at.xy + 0.5) / float2(width, height);
+    float2 g = uv * float2(PX, PY) - 0.5;
+    int2 g0 = (int2)floor(g);
+    float2 f = g - (float2)g0;
+    float3 seen_there = 0.0;
+    if (flat != 0 || sky_width == 0 || sky_height == 0) {
+        for (int k = 0; k < 4; k++) {
+            int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX - 1, PY - 1));
+            float bx = (k & 1) != 0 ? f.x : 1.0 - f.x;
+            float by = (k >> 1) != 0 ? f.y : 1.0 - f.y;
+            uint at0 = (uint)(q.y * PX + q.x) * 3;
+            seen_there += (bx * by) * float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+        }
+    } else {
+        float2 dsize = float2(sky_width, sky_height);
+        float3 c = seen((int2)(uv * dsize), dsize);
+        float3 acc = 0.0;
+        float sum = 0.0, best_err = 1e9;
+        for (int k = 0; k < 4; k++) {
+            int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX - 1, PY - 1));
+            float z = seen((int2)(((float2)q + 0.5) * dsize / float2(PX, PY)), dsize).z;
+            float bx = (k & 1) != 0 ? f.x : 1.0 - f.x;
+            float by = (k >> 1) != 0 ? f.y : 1.0 - f.y;
+            float err = abs(z - c.z) / max(c.z, 1e-4);
+            best_err = min(best_err, abs(z - c.z) / max(min(z, c.z), 1e-4));
+            float w = (bx * by + 1e-3) / (0.02 + err);
+            uint at0 = (uint)(q.y * PX + q.x) * 3;
+            acc += w * float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+            sum += w;
+        }
+        seen_there = acc / sum;
+        if (best_err > 0.15) {
+            float r2 = 0.25 + 0.0025 * c.z * c.z;
+            float whole = 0.0;
+            float3 ls = 0.0;
+            for (uint ci = 0u; ci < CCELLS; ci++) {
+                float4 cp = cells[COARSE_P + ci];
+                float3 dv = cp.xyz - c;
+                float cw = cp.w / (dot(dv, dv) + r2);
+                whole += cw;
+                ls += cw * cells[COARSE_L + ci].rgb;
+            }
+            float blend = saturate((best_err - 0.15) / 0.15);
+            seen_there = lerp(seen_there, ls / max(whole, 1e-6), blend * blend * (3.0 - 2.0 * blend));
+        }
+    }
+    float cap = max(luma(lerp(seen_there, cells[CELLS].rgb, mean_part)) * level, luma(cells[FLOOR_AT].rgb)) * held;
+    float3 there = light[at.xy];
+    float has = luma(there);
+    if (!(has >= 0.0 && has < 65100.0)) light[at.xy] = float3(0.0, 0.0, 0.0);
+    else if (has > cap) light[at.xy] = there * (cap / has);
 }
 #endif
 "#;
@@ -616,14 +910,14 @@ pub(crate) const GATHER: &str = "GATHER";
 pub(crate) const RAISE: &str = "RAISE";
 pub(crate) const AIR_PASS: &str = "AIR";
 pub(crate) const HOLD: &str = "HOLD";
+pub(crate) const HOLD_F: &str = "HOLD_F";
 
 /// The source of pass `pass`: [`SOURCE`] after the `#define`s that choose
 /// its `main` and the helpers it uses.
 pub(crate) fn part(pass: &str) -> String {
     let helpers = match pass {
-        PLACE | GATHER => "#define SEES\n",
-        RAISE => "#define SEES\n#define PACKS\n",
-        HOLD => "#define PACKS\n",
+        PLACE | GATHER | HOLD_F => "#define SEES\n",
+        RAISE | HOLD => "#define SEES\n#define PACKS\n",
         _ => "",
     };
     format!("#define {pass}\n{helpers}{SOURCE}")
@@ -890,6 +1184,76 @@ pub(crate) mod reference {
                 .collect()
         }
 
+        /// The radiance-weighted `PLACE` pass using `radiance` (`rad_size`)
+        /// with a 2x2 depth-quad geometric median per half-res radiance texel.
+        pub(crate) fn place_with_radiance(&self, radiance: &dyn Fn(u32, u32) -> V3, rad_size: [u32; 2]) -> Vec<V4> {
+            if rad_size[0] == 0 || rad_size[1] == 0 {
+                return self.place();
+            }
+            let size = [self.size[0] as f32, self.size[1] as f32];
+            let rsize = [rad_size[0] as f32, rad_size[1] as f32];
+            let dmax = [self.size[0] as i32 - 1, self.size[1] as i32 - 1];
+            let rmax = [rad_size[0] as i32 - 1, rad_size[1] as i32 - 1];
+            let depth_z = |p: [i32; 2]| -> f32 {
+                let cx = p[0].clamp(0, dmax[0]) as u32;
+                let cy = p[1].clamp(0, dmax[1]) as u32;
+                (self.near / (self.depth)(cx, cy).max(1e-7)).min(1000.0)
+            };
+            let rad_luma = |rp: [i32; 2]| -> f32 {
+                let rx = rp[0].clamp(0, rmax[0]) as u32;
+                let ry = rp[1].clamp(0, rmax[1]) as u32;
+                let rc = radiance(rx, ry);
+                let ok = rc.iter().all(|&v| (0.0..65100.0).contains(&v));
+                let lc = if ok { luma(rc) } else { 0.0 };
+                lc / (lc / 20.0).max(1.0)
+            };
+            (0..CELLS)
+                .map(|i| {
+                    let (ax, ay) = (i % CX, i / CX);
+                    let rx0 = (ax * rad_size[0] / CX).min(rad_size[0] - 1);
+                    let rx1 = ((ax + 1) * rad_size[0] / CX).max(rx0 + 1).min(rad_size[0]);
+                    let ry0 = (ay * rad_size[1] / CY).min(rad_size[1] - 1);
+                    let ry1 = ((ay + 1) * rad_size[1] / CY).max(ry0 + 1).min(rad_size[1]);
+                    let sx_step = ((rx1 - rx0 + 15) / 16).max(1);
+                    let sy_step = ((ry1 - ry0 + 15) / 16).max(1);
+                    let (mut ndc_sx, mut ndc_sy, mut logz_s, mut w_s) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                    let mut ry = ry0;
+                    while ry < ry1 {
+                        let mut rx = rx0;
+                        while rx < rx1 {
+                            let rp = [rx as i32, ry as i32];
+                            let dp0 = [
+                                ((rp[0] as f32 * size[0] / rsize[0]) as i32).clamp(0, dmax[0]),
+                                ((rp[1] as f32 * size[1] / rsize[1]) as i32).clamp(0, dmax[1]),
+                            ];
+                            let dp = [
+                                (((rp[0] as f32 + 0.5) * size[0] / rsize[0]) as i32).clamp(0, dmax[0]),
+                                (((rp[1] as f32 + 0.5) * size[1] / rsize[1]) as i32).clamp(0, dmax[1]),
+                            ];
+                            let lc = rad_luma(rp);
+                            let z00 = depth_z(dp0);
+                            let z10 = depth_z([dp0[0] + 1, dp0[1]]);
+                            let z01 = depth_z([dp0[0], dp0[1] + 1]);
+                            let z11 = depth_z([dp0[0] + 1, dp0[1] + 1]);
+                            let (a0, b0) = (z00.max(z10), z00.min(z10));
+                            let (a1, b1) = (z01.max(z11), z01.min(z11));
+                            let z = (a0.min(a1) * b0.max(b1)).max(1e-8).sqrt();
+                            let lw = lc + 1e-4;
+                            ndc_sx += lw * ((dp[0] as f32 + 0.5) / size[0] * 2.0 - 1.0);
+                            ndc_sy += lw * ((dp[1] as f32 + 0.5) / size[1] * 2.0 - 1.0);
+                            logz_s += lw * z.max(1e-4).ln();
+                            w_s += lw;
+                            rx += sx_step;
+                        }
+                        ry += sy_step;
+                    }
+                    let (ndcx, ndcy) = (ndc_sx / w_s, ndc_sy / w_s);
+                    let z = (logz_s / w_s).exp();
+                    [ndcx * self.tan_y * size[0] / size[1] * z, -ndcy * self.tan_y * z, z, z * z]
+                })
+                .collect()
+        }
+
         /// The `GATHER` pass: at each point, per colour a direction and a
         /// mean of the cells' `light`, weighted by the share of the point's
         /// surroundings each cell covers.
@@ -1044,26 +1408,43 @@ pub(crate) mod reference {
         (52.9829189 * inner.fract()).fract()
     }
 
-    /// The `KEEP` pass: the light of each cell, the mean of 25 texels of
-    /// `radiance` (`size` texels), bright ones held down.
+    /// The `KEEP` pass: the light of each cell, integrating across the full
+    /// cell (capped to 24 steps per axis), bright texels held down at luma 4.
     pub(crate) fn keep(radiance: &dyn Fn(u32, u32) -> V3, size: [u32; 2]) -> Vec<V3> {
+        if size[0] == 0 || size[1] == 0 {
+            return vec![[0.0; 3]; CELLS as usize];
+        }
         (0..CELLS)
             .map(|i| {
+                let (ax, ay) = (i % CX, i / CX);
+                let x0 = (ax * size[0] / CX).min(size[0] - 1);
+                let x1 = ((ax + 1) * size[0] / CX).max(x0 + 1).min(size[0]);
+                let y0 = (ay * size[1] / CY).min(size[1] - 1);
+                let y1 = ((ay + 1) * size[1] / CY).max(y0 + 1).min(size[1]);
+                let sx_step = ((x1 - x0 + 23) / 24).max(1);
+                let sy_step = ((y1 - y0 + 23) / 24).max(1);
                 let mut sum = [0.0f32; 3];
-                for s in 0..25u32 {
-                    let at = |cell: u32, sample: u32, size: u32, cells: u32| {
-                        ((cell as f32 + (sample as f32 + 0.5) / 5.0) * size as f32 / cells as f32) as u32
-                    };
-                    let mut c = radiance(at(i % CX, s % 5, size[0], CX), at(i / CX, s / 5, size[1], CY));
-                    if !c.iter().all(|&v| (0.0..65100.0).contains(&v)) {
-                        c = [0.0; 3];
+                let mut count = 0u32;
+                let mut y = y0;
+                while y < y1 {
+                    let mut x = x0;
+                    while x < x1 {
+                        let mut c = radiance(x, y);
+                        if !c.iter().all(|&v| (0.0..65100.0).contains(&v)) {
+                            c = [0.0; 3];
+                        }
+                        let peak = luma(c).max(0.5 * c[0].max(c[1]).max(c[2]));
+                        let held = (peak / 4.0).max(1.0);
+                        for k in 0..3 {
+                            sum[k] += c[k] / held;
+                        }
+                        count += 1;
+                        x += sx_step;
                     }
-                    let held = (luma(c) / 20.0).max(1.0);
-                    for k in 0..3 {
-                        sum[k] += c[k] / held;
-                    }
+                    y += sy_step;
                 }
-                sum.map(|v| v / 25.0)
+                let denom = (count as f32).max(1.0);
+                sum.map(|v| v / denom)
             })
             .collect()
     }
@@ -1119,18 +1500,42 @@ pub(crate) mod reference {
     /// the cap and darker than that part of the light around is that part
     /// of it, in its colour.
     pub(crate) fn hold_over(there: V3, set: &super::Pass, around: V3, seen_there: V3, least: V3) -> V3 {
-        let light = [0, 1, 2].map(|k| (seen_there[k] + (around[k] - seen_there[k]) * set.mix[0]) * set.level);
-        let cap = luma(light).max(luma(least)) * set.held;
-        let has = luma(there);
-        if has > cap {
-            return there.map(|v| v * (cap / has));
+        if set.reflect_least < 0.0 && there == [0.0; 3] {
+            return [0.0; 3];
         }
-        if set.reflect_least > 0.0 {
-            let around = if luma(light) < luma(least) { least } else { light };
-            let floor = around.map(|v| v * set.reflect_least);
-            if has < luma(floor) {
-                return floor;
+        let light = [0, 1, 2].map(|k| (seen_there[k] + (around[k] - seen_there[k]) * set.mix[0]) * set.level);
+        let local = if luma(light) < luma(least) { least } else { light };
+        let around_luma = luma(local).max(1e-6);
+        let cap = around_luma * set.held;
+        let has = luma(there);
+        let max_c = there[0].max(there[1]).max(there[2]);
+        let min_c = there[0].min(there[1]).min(there[2]);
+        if set.reflect_least < 0.0 {
+            if has > cap {
+                return local.map(|v| v * set.held);
             }
+            if has > 1e-4 && (max_c > has * 2.2 || min_c < 0.05 * max_c) {
+                return local.map(|v| v * (has / around_luma));
+            }
+            return there;
+        }
+        if has > cap {
+            let scaled = there.map(|v| v * (cap / has));
+            let over = ((has / cap.max(1e-6) - 32.0) / 64.0).clamp(0.0, 1.0);
+            let neon = ((max_c / has.max(1e-6) - 2.4) / 0.8).clamp(0.0, 1.0);
+            let pure_cg = if min_c < 0.02 * max_c && has > cap * 4.0 { 1.0 } else { 0.0 };
+            let desat = over.max(neon.max(pure_cg));
+            let neutral = local.map(|v| v * set.held);
+            return [0, 1, 2].map(|k| scaled[k] + (neutral[k] - scaled[k]) * desat);
+        }
+        if set.reflect_least > 0.0 && has < around_luma * set.reflect_least {
+            return local.map(|v| v * set.reflect_least);
+        }
+        if has > 1e-4 && (max_c > has * 2.4 || (min_c < 0.02 * max_c && has > cap * 0.4)) {
+            let neon = ((max_c / has.max(1e-6) - 2.4) / 0.8).clamp(0.0, 1.0);
+            let desat = if min_c < 0.02 * max_c && has > cap * 0.4 { neon.max(0.85) } else { neon };
+            let neutral = local.map(|v| v * (has / around_luma));
+            return [0, 1, 2].map(|k| there[k] + (neutral[k] - there[k]) * desat);
         }
         there
     }
@@ -1410,11 +1815,22 @@ mod tests {
         assert_eq!(role_of(b"..tiled_lighting:CS_CacheScreenSpaceRadiance_eed2fc35_Wrapped.."), KEEPS);
         assert_eq!(role_of(b"CS_CacheScreenSpaceRadianc"), 0);
         assert_eq!(role_of(b"scattering_transmittance_system:CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), LIGHTS_AIR);
+        assert_eq!(role_of(b"CS_RayBudgeting_Fill_53b5f1b9"), HOLDS_FLOAT_REFLECTIONS);
+        assert_eq!(role_of(b"CS_DeferredFallbacksWater_SkyProbe_05c8acba"), MARKS_WATER_REFLECTIONS);
+        assert_eq!(role_of(b"CS_DeferredFallbacksAlpha_SkyProbe_99ec4412"), MARKS_ALPHA_REFLECTIONS);
         assert_eq!(role_of(b"CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped"), 0);
         assert_eq!(role_of(b""), 0);
         use crate::ambient_set as constant;
-        assert_eq!(constant::role_of(RADIANCE_PROGRAM) | constant::role_of(AIR_PROGRAM), 0);
-        assert_eq!((KEEPS | LIGHTS_AIR) & (constant::RESOLVES | constant::ENDS_REFLECTIONS | constant::DRAWS_SKY), 0);
+        assert_eq!(
+            constant::role_of(RADIANCE_PROGRAM)
+                | constant::role_of(AIR_PROGRAM)
+                | constant::role_of(REFLECT_FILL_PROGRAM)
+                | constant::role_of(WATER_FALLBACK_PROGRAM)
+                | constant::role_of(ALPHA_FALLBACK_PROGRAM),
+            0
+        );
+        let est = KEEPS | LIGHTS_AIR | HOLDS_FLOAT_REFLECTIONS | MARKS_WATER_REFLECTIONS | MARKS_ALPHA_REFLECTIONS;
+        assert_eq!(est & (constant::RESOLVES | constant::ENDS_REFLECTIONS | constant::DRAWS_SKY), 0);
         assert_eq!(KEEPS & LIGHTS_AIR, 0);
         assert_eq!(role_of(constant::PROGRAM) | role_of(constant::REFLECTED) | role_of(constant::SKY), 0);
     }
@@ -1501,8 +1917,8 @@ mod tests {
             }
         }
         assert!(SOURCE.is_ascii());
-        assert_eq!(SOURCE.matches("void main(").count(), 7);
-        for pass in [KEEP, MEAN, PLACE, GATHER, RAISE, AIR_PASS, HOLD] {
+        assert_eq!(SOURCE.matches("void main(").count(), 8);
+        for pass in [KEEP, MEAN, PLACE, GATHER, RAISE, AIR_PASS, HOLD, HOLD_F] {
             let source = part(pass);
             assert!(source.starts_with(&format!("#define {pass}\n")), "{pass}");
             assert!(SOURCE.contains(&format!("#ifdef {pass}\n")), "{pass}");
@@ -1511,8 +1927,13 @@ mod tests {
             assert_eq!(body.contains("seen("), source.contains("#define SEES\n"), "{pass}");
             assert_eq!(body.contains("pack("), source.contains("#define PACKS\n"), "{pass}");
         }
-        assert_eq!((CELLS, CELL_BYTES, POINT_BYTES, FLOOR_AT), (2304, 73_760, 691_200, 4609));
+        assert_eq!((CELLS, CELL_BYTES, POINT_BYTES, FLOOR_AT), (2304, 78_368, 691_200, 4609));
+        assert_eq!((CX % CCX, CY % CCY, CCELLS), (0, 0, 144));
         assert!(SOURCE.contains("#define FLOOR_AT (2 * CELLS + 1)\n"));
+        assert!(SOURCE.contains("#define CCELLS 144\n"));
+        assert!(SOURCE.contains("#define COARSE_L (FLOOR_AT + 1)\n"));
+        assert!(SOURCE.contains("#define COARSE_P (COARSE_L + CCELLS)\n"));
+        assert!(!SOURCE.contains("cy += 3"));
         assert!(SOURCE.contains("#define CELLS 2304\n") && SOURCE.contains("#define PX 160\n"));
     }
 
@@ -1559,7 +1980,7 @@ mod tests {
     }
 
     /// A cell's light is the mean of its texels; a very bright texel counts
-    /// for no more than about 20, and a NaN, an infinity or a negative one
+    /// for no more than about 4, and a NaN, an infinity or a negative one
     /// for nothing.
     #[test]
     fn cells_hold_the_mean_of_their_texels() {
@@ -1571,9 +1992,9 @@ mod tests {
         let halves = keep(&|x, _| if x < 640 { [1.0; 3] } else { [0.0; 3] }, size);
         assert!(near(halves[0][0], 1.0, 1e-5) && halves[(CX - 1) as usize][0] == 0.0);
         assert!(near(halves[(CX / 2 - 1) as usize][0], 1.0, 1e-5) && halves[(CX / 2) as usize][0] == 0.0);
-        // The sun's disc in one texel of a cell's 25.
+        // The sun's disc in one texel of cell 0's 20x20 area (400 texels).
         let glint = keep(&|x, y| if (x, y) == (2, 2) { [60_000.0; 3] } else { [0.0; 3] }, size);
-        assert!(near(glint[0][0], 20.0 / 25.0, 1e-3), "{}", glint[0][0]);
+        assert!(near(glint[0][0], 4.0 / 400.0, 1e-3), "{}", glint[0][0]);
         for bad in [f32::NAN, f32::INFINITY, -1.0] {
             let cells = keep(&|_, _| [bad, 1.0, 1.0], size);
             assert!(cells.iter().all(|c| *c == [0.0; 3]), "{bad}");
@@ -1582,6 +2003,66 @@ mod tests {
         for size in [[1280, 720], [64, 36], [1, 1], [1921, 1081]] {
             keep(&|x, y| { assert!(x < size[0] && y < size[1], "{x} {y}"); [0.0; 3] }, size);
         }
+    }
+
+    /// Full-cell integration catches a 1-texel emitter at any offset inside
+    /// cell 0 without sparse-grid misses across sub-pixel jitter.
+    #[test]
+    fn keep_integrates_whole_cell_without_subcell_misses() {
+        let size = [1280, 720];
+        for pos in [(0, 0), (1, 1), (7, 13), (19, 19)] {
+            let cells = keep(&|x, y| if (x, y) == pos { [100.0; 3] } else { [0.0; 3] }, size);
+            assert!(near(cells[0][0], 4.0 / 400.0, 1e-3), "pos={pos:?} got={}", cells[0][0]);
+        }
+    }
+
+    /// A small bright foreground emitter in front of a distant dark background
+    /// keeps cell 0 near the foreground depth instead of jumping to the
+    /// background surface behind it.
+    #[test]
+    fn place_with_radiance_keeps_foreground_emitter_at_foreground_depth() {
+        let size = [640u32, 360];
+        let rad_size = [320u32, 180];
+        // Cell 0 covers depth [0..10, 0..10] and radiance [0..5, 0..5].
+        // Place a small 2x2 foreground emitter at 4 m over a 40 m background.
+        let depth = |x: u32, y: u32| {
+            if (2..=5).contains(&x) && (2..=5).contains(&y) { 0.1 / 4.0 } else { 0.1 / 40.0 }
+        };
+        let rad = |x: u32, y: u32| {
+            if (1..=2).contains(&x) && (1..=2).contains(&y) { [12.0, 10.0, 2.0] } else { [0.0; 3] }
+        };
+        let scene = Scene { depth: &depth, size, near: 0.1, tan_y: 0.45 };
+        let places = scene.place_with_radiance(&rad, rad_size);
+        assert!(places[0][2] < 10.0, "expected foreground depth, got {}", places[0][2]);
+    }
+
+    #[test]
+    fn keep_bounds_saturated_red_and_blue_emitters() {
+        let size = [1280, 720];
+        let red = keep(&|x, y| if (x, y) == (2, 2) { [100.0, 0.0, 0.0] } else { [0.0; 3] }, size);
+        assert!(near(red[0][0], 8.0 / 400.0, 1e-3), "red={:?}", red[0]);
+        assert_eq!([red[0][1], red[0][2]], [0.0, 0.0]);
+        let blue = keep(&|x, y| if (x, y) == (2, 2) { [0.0, 0.0, 100.0] } else { [0.0; 3] }, size);
+        assert!(near(blue[0][2], 8.0 / 400.0, 1e-3), "blue={:?}", blue[0]);
+        assert_eq!([blue[0][0], blue[0][1]], [0.0, 0.0]);
+    }
+
+    #[test]
+    fn place_with_radiance_keeps_emitter_on_dark_foreground_edge_at_foreground_depth() {
+        let size = [640u32, 360];
+        let rad_size = [320u32, 180];
+        // Bright red foreground emitter at 4 m sitting on the silhouette edge
+        // of a dark foreground body (right/bottom at 4 m) against an 80 m dark
+        // background (left/top).
+        let depth = |x: u32, y: u32| {
+            if x >= 4 && y >= 4 { 0.1 / 4.0 } else { 0.1 / 80.0 }
+        };
+        let rad = |x: u32, y: u32| {
+            if (2..=3).contains(&x) && (2..=3).contains(&y) { [20.0, 0.0, 0.0] } else { [0.0; 3] }
+        };
+        let scene = Scene { depth: &depth, size, near: 0.1, tan_y: 0.45 };
+        let places = scene.place_with_radiance(&rad, rad_size);
+        assert!(places[0][2] < 6.0, "foreground edge emitter pushed to background: {}", places[0][2]);
     }
 
     /// The slow mean starts at the first keeping's mean and then goes a
@@ -1806,5 +2287,32 @@ mod tests {
         }
         assert_eq!(pack([0.0; 3]) & 0x07ff_ffff, 0);
         assert_eq!(unpack(pack([1.0; 3])), [1.0; 3]);
+    }
+
+    #[test]
+    fn exploded_neon_reflection_is_desaturated() {
+        use super::reference::hold_over;
+        let (around, seen, least) = ([0.8f32, 0.7, 0.6], [1.0f32, 0.9, 0.8], [0.1f32; 3]);
+        let mag = hold_over([65000.0, 50.0, 65000.0], &SET, around, seen, least);
+        assert!(mag[1] > 0.3 && mag[0] / mag[1] < 1.3, "magenta survived: {mag:?}");
+        let cyn = hold_over([50.0, 65000.0, 65000.0], &SET, around, seen, least);
+        assert!(cyn[0] > 0.3 && cyn[2] / cyn[0] < 1.3, "cyan survived: {cyn:?}");
+        let gold = hold_over([6.0, 4.0, 2.0], &SET, around, seen, least);
+        assert!(near(gold[0] / gold[2], 3.0, 1e-4), "golden hue altered: {gold:?}");
+        let sky = hold_over([0.7, 1.1, 2.0], &SET, around, seen, least);
+        assert!(near(sky[2] / sky[0], 2.0 / 0.7, 1e-4), "sky hue altered: {sky:?}");
+    }
+
+    #[test]
+    fn cloth_hold_preserves_zero_and_sanitizes_neon_spikes() {
+        use super::reference::hold_over;
+        let cloth_set = Pass { held: 0.15, reflect_least: -1.0, ..SET };
+        let (around, seen, least) = ([0.8f32, 0.7, 0.6], [1.0f32, 0.9, 0.8], [0.1f32; 3]);
+        assert_eq!(hold_over([0.0; 3], &cloth_set, around, seen, least), [0.0; 3]);
+        assert_eq!(hold_over([0.04, 0.045, 0.06], &cloth_set, around, seen, least), [0.04, 0.045, 0.06]);
+        let spike = hold_over([59867.0, 50.0, 59867.0], &cloth_set, around, seen, least);
+        assert!(near(spike[0], 0.96 * 0.15, 1e-4) && spike[1] > 0.1, "spike not sanitized: {spike:?}");
+        let fringe = hold_over([0.001, 0.08, 0.08], &cloth_set, around, seen, least);
+        assert!(fringe[0] > 0.05 && near(luma(fringe), luma([0.001, 0.08, 0.08]), 1e-4), "fringe not sanitized: {fringe:?}");
     }
 }

@@ -444,8 +444,9 @@ const BLOCK_256_3D: [[u32; 3]; 5] = [[8, 4, 8], [4, 4, 8], [4, 4, 4], [4, 2, 4],
 const BLOCK_1K_3D: [[u32; 3]; 5] = [[16, 8, 8], [8, 8, 8], [8, 8, 4], [8, 4, 4], [4, 4, 4]];
 
 impl Layout {
-    pub fn new(desc: &Desc) -> Result<Layout, Error> {
-        let d = *desc;
+    /// Validate a plane description and return `block_log2` without
+    /// allocating mip tables.
+    fn validate_desc(d: &Desc) -> Result<u32, Error> {
         let block_log2 = d.swizzle.block_log2().ok_or(Error::Invalid)?;
         let valid = (1..=MAX_EXTENT).contains(&d.width)
             && (1..=MAX_EXTENT).contains(&d.height)
@@ -464,6 +465,12 @@ impl Layout {
         if !valid {
             return Err(Error::Invalid);
         }
+        Ok(block_log2)
+    }
+
+    pub fn new(desc: &Desc) -> Result<Layout, Error> {
+        let d = *desc;
+        let block_log2 = Self::validate_desc(&d)?;
         if block_log2 == 0 {
             Ok(Layout::linear(d))
         } else {
@@ -1427,7 +1434,7 @@ pub fn walk_changed(at: usize, kept: &mut [u8], fresh: &[u8], runs: &mut Vec<(us
     }
 }
 
-/// Scans one differing block of `kept` and `fresh` 8 bytes at a time,
+/// Scans one differing block of `kept` and `fresh`,
 /// updating `kept` in place and appending `(at + offset, len)` runs.
 /// Runs that touch the previous run pushed during the same `changed_runs`
 /// call (`runs.len() > base_runs`) are merged across internal block boundaries.
@@ -1438,6 +1445,42 @@ fn scan_changed_block(
     runs: &mut Vec<(usize, usize)>,
     base_runs: usize,
 ) {
+    #[cfg(target_arch = "x86_64")]
+    let (at, kept, fresh) = {
+        use std::arch::x86_64::*;
+        // One bit per byte, low address first. Copy each dirty chunk once
+        // even when matching bytes split it into many separate runs.
+        let (dst, kept_tail) = kept.as_chunks_mut::<64>();
+        let (src, fresh_tail) = fresh.as_chunks::<64>();
+        for (index, (a, b)) in dst.iter_mut().zip(src).enumerate() {
+            let start = at + index * 64;
+            // SAFETY: x86-64 includes SSE2. Each unaligned 16-byte load
+            // stays within the current 64-byte chunk.
+            let equal = unsafe {
+                let mask = |j| {
+                    let x = _mm_loadu_si128(a.as_ptr().add(j).cast());
+                    let y = _mm_loadu_si128(b.as_ptr().add(j).cast());
+                    _mm_movemask_epi8(_mm_cmpeq_epi8(x, y)) as u64
+                };
+                mask(0) | (mask(16) << 16) | (mask(32) << 32) | (mask(48) << 48)
+            };
+            let mut changed = !equal;
+            if changed == u64::MAX {
+                a.copy_from_slice(b);
+                push_change(runs, base_runs, start, 64);
+            } else if changed != 0 {
+                a.copy_from_slice(b);
+                while changed != 0 {
+                    let first = changed.trailing_zeros();
+                    let len = (changed >> first).trailing_ones();
+                    push_change(runs, base_runs, start + first as usize, len as usize);
+                    // Adding the low bit clears the entire lowest run of ones.
+                    changed &= changed.wrapping_add(changed & changed.wrapping_neg());
+                }
+            }
+        }
+        (at + src.len() * 64, kept_tail, fresh_tail)
+    };
     const LO: u64 = 0x0101_0101_0101_0101;
     const HI: u64 = 0x8080_8080_8080_8080;
     let n = fresh.len();
@@ -1480,16 +1523,18 @@ fn scan_changed_block(
             i += 1;
         }
         kept[first..i].copy_from_slice(&fresh[first..i]);
-        let run_start = at + first;
-        let run_len = i - first;
-        if runs.len() > base_runs
-            && let Some(last) = runs.last_mut()
-            && last.0 + last.1 == run_start
-        {
-            last.1 += run_len;
-        } else {
-            runs.push((run_start, run_len));
-        }
+        push_change(runs, base_runs, at + first, i - first);
+    }
+}
+
+fn push_change(runs: &mut Vec<(usize, usize)>, base_runs: usize, start: usize, len: usize) {
+    if runs.len() > base_runs
+        && let Some(last) = runs.last_mut()
+        && last.0 + last.1 == start
+    {
+        last.1 += len;
+    } else {
+        runs.push((start, len));
     }
 }
 
@@ -1531,7 +1576,7 @@ pub fn changed_runs(at: usize, kept: &mut [u8], fresh: &[u8], runs: &mut Vec<(us
     // Compare in 64 KiB outer chunks (matching console page size) so unchanged
     // MiB reads take a handful of slice compares with zero double-scanning when
     // a chunk differs, then narrow differing pages to 4 KiB blocks and scan
-    // word by word, coalescing runs across block boundaries.
+    // each dirty block, coalescing runs across block boundaries.
     const OUTER: usize = 65536;
     const INNER: usize = 4096;
     let base_runs = runs.len();
@@ -2057,6 +2102,45 @@ pub struct Texture {
 }
 
 impl Texture {
+    /// Validate `desc` with the exact same rules as [`Texture::new`] and
+    /// return its resolved swizzle mode without allocating any plane or
+    /// mip vectors.
+    pub fn validate(desc: &TextureDesc) -> Result<Swizzle, Error> {
+        let f = format(desc.format).ok_or(Error::Invalid)?;
+        let depth3d = if desc.dimension == Dimension::Tex3d {
+            desc.depth_or_array
+        } else {
+            1
+        };
+        let mips = match desc.mips {
+            0 => {
+                32 - desc
+                    .width
+                    .max(desc.height)
+                    .max(depth3d)
+                    .max(1)
+                    .leading_zeros()
+            }
+            n => n,
+        };
+        let plane = |bytes| Desc {
+            dimension: desc.dimension,
+            width: desc.width,
+            height: desc.height,
+            depth: desc.depth_or_array,
+            mips,
+            element_bytes: bytes,
+            block: f.block,
+            samples: desc.samples.max(1),
+            swizzle: desc.swizzle,
+        };
+        Layout::validate_desc(&plane(f.bytes))?;
+        if f.stencil {
+            Layout::validate_desc(&plane(1))?;
+        }
+        Ok(desc.swizzle)
+    }
+
     pub fn new(desc: &TextureDesc) -> Result<Texture, Error> {
         let f = format(desc.format).ok_or(Error::Invalid)?;
         let depth3d = if desc.dimension == Dimension::Tex3d {
@@ -2278,6 +2362,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn changed_runs_matches_byte_walk_for_unaligned_masks_and_tail() {
+        let mut kept = vec![0x5a; 2 * 65536 + 37];
+        let mut fresh = vec![0; kept.len() + 2];
+        fill_pattern(&mut fresh, 42);
+        let fresh = &mut fresh[3..];
+        // Exercise arbitrary masks, then a single run spanning a page and the tail.
+        for byte in &mut fresh[..65530] {
+            if *byte & 1 == 0 {
+                *byte = 0x5a;
+            }
+        }
+        fresh[65530..].fill(1);
+        let mut expected = kept.clone();
+        let mut runs = vec![(0, 17)];
+        let mut reference = runs.clone();
+        walk_changed(17, &mut expected[1..], fresh, &mut reference);
+        changed_runs(17, &mut kept[1..], fresh, &mut runs);
+        assert_eq!(runs, reference);
+        assert_eq!(kept, expected);
+    }
+
     /// Compare throughput of `changed_runs` vs `walk_changed` on 1 MiB chunks:
     /// `cargo test --release -p winmac-formats changed_runs_throughput -- --ignored --nocapture`.
     #[test]
@@ -2290,6 +2396,8 @@ mod tests {
         let base = vec![0x5au8; CHUNK];
         let cases: &[(&str, &[(usize, usize)])] = &[
             ("equal 1 MiB", &[]),
+            ("all bytes changed", &[(0, CHUNK)]),
+            ("random replacement", &[(0, CHUNK)]),
             ("one 64 KiB page at middle", &[(512 << 10, 576 << 10)]),
             (
                 "two 64 KiB pages at ends",
@@ -2304,6 +2412,9 @@ mod tests {
             let mut fresh = base.clone();
             for &(from, to) in edits {
                 fresh[from..to].fill(0xa5);
+            }
+            if name == "random replacement" {
+                fill_pattern(&mut fresh, 0x1234_5678);
             }
             let mut kept = base.clone();
             let mut runs = Vec::new();
@@ -3735,5 +3846,117 @@ mod tests {
             checked > 100,
             "only {checked} random descriptions were valid"
         );
+    }
+
+    #[test]
+    fn validate_matches_texture_new_across_valid_and_invalid_descs() {
+        let cases = [
+            // Valid 2D, 3D, 1D, stencil, MSAA, linear, and explicit swizzles.
+            TextureDesc {
+                dimension: Dimension::Tex2d,
+                width: 256,
+                height: 256,
+                depth_or_array: 1,
+                mips: 0,
+                format: 28,
+                samples: 1,
+                swizzle: Swizzle::SW_4KB_S,
+            },
+            TextureDesc {
+                dimension: Dimension::Tex2d,
+                width: 128,
+                height: 128,
+                depth_or_array: 1,
+                mips: 1,
+                format: 45, // D24_UNORM_S8_UINT (two planes: depth + stencil)
+                samples: 4,
+                swizzle: Swizzle::SW_64KB_Z_X,
+            },
+            TextureDesc {
+                dimension: Dimension::Tex3d,
+                width: 64,
+                height: 64,
+                depth_or_array: 32,
+                mips: 0,
+                format: 98, // BC7
+                samples: 1,
+                swizzle: Swizzle::SW_64KB_S,
+            },
+            TextureDesc {
+                dimension: Dimension::Tex1d,
+                width: 512,
+                height: 1,
+                depth_or_array: 4,
+                mips: 0,
+                format: 28,
+                samples: 1,
+                swizzle: Swizzle::LINEAR,
+            },
+            // Invalid cases: unknown format, bad swizzle, 1D height > 1, 3D bad swizzle, MSAA linear, 0 width.
+            TextureDesc {
+                dimension: Dimension::Tex2d,
+                width: 64,
+                height: 64,
+                depth_or_array: 1,
+                mips: 1,
+                format: 999,
+                samples: 1,
+                swizzle: Swizzle::SW_4KB_S,
+            },
+            TextureDesc {
+                dimension: Dimension::Tex2d,
+                width: 64,
+                height: 64,
+                depth_or_array: 1,
+                mips: 1,
+                format: 28,
+                samples: 1,
+                swizzle: Swizzle(3),
+            },
+            TextureDesc {
+                dimension: Dimension::Tex1d,
+                width: 64,
+                height: 2,
+                depth_or_array: 1,
+                mips: 1,
+                format: 28,
+                samples: 1,
+                swizzle: Swizzle::LINEAR,
+            },
+            TextureDesc {
+                dimension: Dimension::Tex3d,
+                width: 64,
+                height: 64,
+                depth_or_array: 8,
+                mips: 1,
+                format: 28,
+                samples: 1,
+                swizzle: Swizzle::SW_256B_S,
+            },
+            TextureDesc {
+                dimension: Dimension::Tex2d,
+                width: 64,
+                height: 64,
+                depth_or_array: 1,
+                mips: 1,
+                format: 28,
+                samples: 4,
+                swizzle: Swizzle::LINEAR,
+            },
+            TextureDesc {
+                dimension: Dimension::Tex2d,
+                width: 0,
+                height: 64,
+                depth_or_array: 1,
+                mips: 1,
+                format: 28,
+                samples: 1,
+                swizzle: Swizzle::SW_4KB_S,
+            },
+        ];
+        for td in cases {
+            let expected = Texture::new(&td).map(|t| t.planes[0].layout.desc.swizzle);
+            assert_eq!(Texture::validate(&td), expected, "mismatch for {td:?}");
+        }
     }
 }

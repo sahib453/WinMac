@@ -20,6 +20,7 @@ pub(crate) struct Ty(u32);
 enum TypeDef {
     Void,
     Int(u32),
+    Half,
     Float,
     /// Pointee and address space.
     Ptr(Ty, u32),
@@ -115,6 +116,8 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    FpTrunc = 7,
+    FpExt = 8,
     Bitcast = 11,
 }
 
@@ -238,6 +241,13 @@ pub(crate) struct Module {
     /// then taken instead. [`Module::extract`] chooses. Mac
     /// (`lower::pages`).
     pub tails: Map<V, [Option<(V, V)>; 4]>,
+    /// Optional LLVM 3.7 `FastMathMap` flags emitted on floating-point `Op::Bin`
+    /// records (`0` = strict IEEE-754; `0x19` = `UnsafeAlgebra | NoSignedZeros | AllowReciprocal`).
+    pub fast_math_flags: u64,
+    /// Handles of the host's own tables (the page table of title memory, the view-stride table): the host
+    /// writes them between frames and no shader stores into what is loaded through these handles, so a load
+    /// through one reads the same wherever it stands ([`opt::TABLES`]).
+    pub host_tables: Vec<V>,
 }
 
 impl Module {
@@ -256,6 +266,9 @@ impl Module {
     }
     pub fn int(&mut self, bits: u32) -> Ty {
         self.ty(TypeDef::Int(bits))
+    }
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
     }
     pub fn float(&mut self) -> Ty {
         self.ty(TypeDef::Float)
@@ -557,13 +570,17 @@ impl Module {
     /// the module: "Flags must match usage").
     pub fn uses(&self) -> Uses {
         let plan = self.plan();
-        let wide = |t: Ty| self.types[t.0 as usize] == TypeDef::Int(64);
+        let note = |u: &mut Uses, t: Ty| match self.types[t.0 as usize] {
+            TypeDef::Int(64) => u.int64 = true,
+            TypeDef::Half | TypeDef::Int(16) => u.native16 = true,
+            _ => {}
+        };
         let mut u = Uses::default();
         for b in plan.layout.iter().map(|&b| &self.blocks[b]) {
             for &i in b.phis.iter().chain(&b.body).filter(|&&i| plan.live[i as usize]) {
                 let inst = &self.insts[i as usize];
-                u.int64 |= wide(inst.ty);
-                for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
+                note(&mut u, inst.ty);
+                for_each_operand(&inst.op, |v| note(&mut u, self.type_of(v)));
                 let Op::Call(f, args) = &inst.op else { continue };
                 let name = self.funcs[*f as usize].name.as_str();
                 if name.starts_with("dx.op.createHandleFromHeap") {
@@ -1444,7 +1461,12 @@ impl Module {
         plan
     }
 
+    #[cfg(test)]
     pub fn write(&self) -> Vec<u8> {
+        self.write_with_uses(self.uses())
+    }
+
+    pub fn write_with_uses(&self, uses: Uses) -> Vec<u8> {
         let plan = self.plan();
         let (live, layout) = (&plan.live, &plan.layout);
         let void_ty = self.type_ids.get(&TypeDef::Void).copied().map(Ty);
@@ -1488,6 +1510,7 @@ impl Module {
             match t {
                 TypeDef::Void => w.record(2, &[]),
                 TypeDef::Float => w.record(3, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
                 TypeDef::Array(n, e) => w.record(11, &[u64::from(*n), u64::from(e.0)]),
@@ -1512,12 +1535,13 @@ impl Module {
         w.exit();
 
         w.record(2, &chars("dxil-ms-dx"));
-        w.record(
-            3,
-            &chars(
-                "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
-            ),
-        );
+        // DXC -enable-16bit-types changes the ABI of all three small types.
+        let layout_string = if uses.native16 {
+            "e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64"
+        } else {
+            "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
+        };
+        w.record(3, &chars(layout_string));
         let first_const = u64::from(g_n) + u64::from(n);
         for g in self.globals.iter().zip(&kept_globals).filter(|(_, k)| **k != u32::MAX).map(|(g, _)| g) {
             // [type, address space << 2 | explicit type | constant, init id
@@ -1733,7 +1757,14 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::Bin(op, a, b) => {
+                        let is_fp = matches!(self.types[inst.ty.0 as usize], TypeDef::Float | TypeDef::Half);
+                        if is_fp && self.fast_math_flags != 0 {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, self.fast_math_flags]);
+                        } else {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64]);
+                        }
+                    }
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
@@ -1819,6 +1850,8 @@ pub struct Uses {
     pub wave: bool,
     /// 64-bit integers.
     pub int64: bool,
+    /// Live native half or i16, after pruning.
+    pub native16: bool,
 }
 
 /// Kept globals/functions and 0-based live instruction offsets computed in one pass.

@@ -1,4 +1,4 @@
-//! Ported from LARP (github.com/larpcity/larp, GPL-3.0-or-later).
+//! Ported from earlier GPL-3.0-or-later projects (see NOTICE).
 //!
 //! Hands the redrawn icon movie to the title.
 //!
@@ -132,6 +132,7 @@ fn choice_code(style: Option<Style>) -> u8 {
         Some(Style::KeyCaps) => 1,
         Some(Style::PlayStation) => 2,
         Some(Style::Nintendo) => 3,
+        Some(Style::MenuKeys) => 4,
     }
 }
 
@@ -142,7 +143,7 @@ fn log_choice(style: Option<Style>) {
     }
     match style {
         None => tracing::info!("prompts: the title loads the icon movie with its Xbox pictures"),
-        Some(Style::KeyCaps) => tracing::info!("prompts: the title loads the icon movie with key caps"),
+        Some(Style::KeyCaps | Style::MenuKeys) => tracing::info!("prompts: the title loads the icon movie with key caps"),
         Some(Style::PlayStation) => {
             tracing::info!("prompts: the title loads the icon movie with PlayStation symbols");
         }
@@ -230,6 +231,8 @@ pub enum Refused {
     NotATitlePointer,
     #[error("the hook is already placed")]
     AlreadyPlaced,
+    #[error("the image is not the build the offsets are for")]
+    OtherBuild,
     #[error(transparent)]
     Slot(#[from] SlotError),
 }
@@ -251,6 +254,14 @@ pub unsafe fn install(
     pick: Pick,
 ) -> Result<(), Refused> {
     let assign_string = image.code_address(offsets.string_assign.0)?;
+    // The lookup's first bytes say whether the offsets are this image's, before anything is written.
+    let entry = offsets.class_lookup_entry;
+    let lookup_at = image.code_address(offsets.class_lookup.0)?;
+    image.code_address(offsets.class_lookup.0 + entry.len() as u32 - 1)?;
+    // SAFETY: both ends of the range lie in the image's code sections.
+    if unsafe { std::slice::from_raw_parts(lookup_at as *const u8, entry.len()) } != entry {
+        return Err(Refused::OtherBuild);
+    }
     let slot = offsets.movie_address_builder.0;
     // SAFETY: no title thread runs, per the caller.
     let build_address = unsafe { image.read_pointer(slot) }?;
@@ -458,7 +469,7 @@ fn redrawn(
             });
             drop(kept);
             match style {
-                Style::KeyCaps => tracing::info!(
+                Style::KeyCaps | Style::MenuKeys => tracing::info!(
                     bytes = redrawn.len(),
                     "prompts: key caps drawn into the icon movie"
                 ),
@@ -698,6 +709,7 @@ fn look_index(style: Option<Style>) -> usize {
         Some(Style::KeyCaps) => 1,
         Some(Style::PlayStation) => 2,
         Some(Style::Nintendo) => 3,
+        Some(Style::MenuKeys) => 4,
     }
 }
 
@@ -982,6 +994,7 @@ mod tests {
             Some(Style::KeyCaps) => 1,
             Some(Style::PlayStation) => 2,
             Some(Style::Nintendo) => 3,
+            Some(Style::MenuKeys) => 4,
         };
         WANTED.store(code, Ordering::Relaxed);
     }
@@ -999,11 +1012,12 @@ mod tests {
         assert!(
             CHOICE
                 .set(Choice {
-                    styles: vec![Style::KeyCaps, Style::PlayStation, Style::Nintendo],
+                    styles: vec![Style::KeyCaps, Style::PlayStation, Style::Nintendo, Style::MenuKeys],
                     pick: Box::new(|| match WANTED.load(Ordering::Relaxed) {
                         1 => Some(Style::KeyCaps),
                         2 => Some(Style::PlayStation),
                         3 => Some(Style::Nintendo),
+                        4 => Some(Style::MenuKeys),
                         _ => None,
                     }),
                 })
@@ -1113,6 +1127,7 @@ mod tests {
             (None, 0),
             (Some(Style::PlayStation), 2),
             (Some(Style::Nintendo), 3),
+            (Some(Style::MenuKeys), 4),
             (Some(Style::KeyCaps), 1),
         ] {
             want(style);

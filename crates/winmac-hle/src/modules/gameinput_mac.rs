@@ -982,6 +982,12 @@ impl Mac {
         }
     }
 
+    /// Discard queued edges, trigger peaks and the short post-read hold
+    /// without changing which devices are connected or their dead zones.
+    pub(super) fn clear_latches(&mut self) {
+        self.latches.fill(Latch::default());
+    }
+
     /// Device `index`'s gamepad state as its next reading shows it.
     pub(super) fn latch(
         &mut self,

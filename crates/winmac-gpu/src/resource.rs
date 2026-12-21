@@ -132,10 +132,9 @@ pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
     })
 }
 
-/// A texture's layout in console memory, as the console's layout library
-/// gives it (`winmac-hle`'s `xg` serves the same): the description's
-/// layout field is `0x100 | swizzle mode`, 1 linear, 0 the library's pick.
-pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
+/// Build the console [`texture::TextureDesc`] for `desc`, resolving default
+/// swizzle modes before layout validation.
+fn texture_desc_for(desc: &ResourceDesc) -> Option<texture::TextureDesc> {
     use texture::{Dimension, Swizzle, TextureDesc};
     const TEXTURE_1D: u32 = 2;
     const TEXTURE_2D: u32 = 3;
@@ -156,7 +155,7 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         l if l & !0xff == 0x100 => Swizzle(l & 0xff),
         _ => return None,
     };
-    texture::Texture::new(&TextureDesc {
+    Some(TextureDesc {
         dimension,
         width: u32::try_from(desc.width).ok()?,
         height: desc.height,
@@ -166,7 +165,22 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         samples: desc.sample_count.max(1),
         swizzle,
     })
-    .ok()
+}
+
+/// A texture's layout in console memory, as the console's layout library
+/// gives it (`winmac-hle`'s `xg` serves the same): the description's
+/// layout field is `0x100 | swizzle mode`, 1 linear, 0 the library's pick.
+pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
+    texture::Texture::new(&texture_desc_for(desc)?).ok()
+}
+
+/// Resolve the console swizzle mode for `desc` without allocating plane or
+/// mip tables; falls back to `desc.layout` when the description has no
+/// valid console texture layout, matching `texture_layout(desc)`.
+pub(crate) fn texture_swizzle(desc: &ResourceDesc) -> u32 {
+    texture_desc_for(desc)
+        .and_then(|td| texture::Texture::validate(&td).ok())
+        .map_or(desc.layout, |s| s.0)
 }
 
 /// Bytes and alignment a resource takes: buffers their width (64 KiB
@@ -1405,7 +1419,7 @@ pub(crate) fn memory_key(address: u64, desc: &ResourceDesc) -> Option<MemoryKey>
         depth_or_array: desc.depth_or_array_size,
         mips: mip_count(desc),
         samples: desc.sample_count.max(1),
-        swizzle: texture_layout(desc).map_or(desc.layout, |t| t.planes[0].layout.desc.swizzle.0),
+        swizzle: texture_swizzle(desc),
         element: element(desc.format)?,
         depth: desc.flags & DEPTH != 0,
     })
@@ -1818,6 +1832,44 @@ pub(crate) fn brief(this: This) -> (u32, u64, u32, u32, u32) {
 /// A texture's format as the title gave it.
 pub(crate) fn title_format(this: This) -> Option<u32> {
     (!this.is_null()).then(|| resource(this).desc.format)
+}
+
+/// mac (`crate::list::metal`, barriers by reach): title memory `[start, end)` that holds a resource of `desc`
+/// at `address`, never less than it holds: a buffer's bytes, and for a texture a bound from its size with the
+/// widest texel (16 bytes), its samples and a full mip chain, with no layout made. `None`: no such bound.
+pub(crate) fn desc_byte_range(address: u64, desc: &ResourceDesc) -> Option<(u64, u64)> {
+    if address == 0 {
+        return None;
+    }
+    let bytes = if desc.dimension == BUFFER {
+        desc.width
+    } else {
+        let texels = desc
+            .width
+            .max(1)
+            .checked_mul(u64::from(desc.height.max(1)))?
+            .checked_mul(u64::from(desc.depth_or_array_size.max(1)))?
+            .checked_mul(u64::from(desc.sample_count.max(1)))?;
+        // A full mip chain is under 4/3 of the top level; a page for the layout's alignment of each plane.
+        texels.checked_mul(16)?.checked_mul(2)?.checked_add(1 << 16)?
+    };
+    Some((address, address.checked_add(bytes.max(1))?))
+}
+
+/// [`desc_byte_range`] of resource `this` of ours.
+pub(crate) fn byte_range(this: This) -> Option<(u64, u64)> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    desc_byte_range(r.data() as u64, &r.desc)
+}
+
+/// [`desc_byte_range`] for a description as words (the layout of placed views' resource descriptions).
+pub(crate) fn words_byte_range(address: u64, words: &[u32; 14]) -> Option<(u64, u64)> {
+    // SAFETY: 56 bytes in the description's layout, as `texture_desc` writes them.
+    let desc = unsafe { words.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    desc_byte_range(address, &desc)
 }
 
 /// A buffer's host memory and size; `None` for textures.
@@ -2638,7 +2690,7 @@ pub(crate) fn alias_source(placed: This) -> Option<This> {
     let map = TEXTURES_AT.read().unwrap_or_else(|e| e.into_inner());
     let bytes = |d: &ResourceDesc| {
         let (size, block) = element(d.format)?;
-        let swizzle = texture_layout(d).map_or(d.layout, |t| t.planes[0].layout.desc.swizzle.0);
+        let swizzle = texture_swizzle(d);
         let rows = u64::from(d.height).div_ceil(block);
         Some((d.dimension, d.width.div_ceil(block) * size, rows, d.depth_or_array_size, d.sample_count, swizzle))
     };
@@ -3908,6 +3960,23 @@ mod tests {
                 .0,
             10
         );
+        // Zero-alloc swizzle resolution matches `texture_layout` for valid
+        // and invalid descriptions alike.
+        for d in [
+            rgba,
+            linear,
+            display,
+            texture(16, 16, 66, 1),
+            ResourceDesc {
+                layout: 0x103,
+                ..texture(64, 64, 28, 1)
+            },
+        ] {
+            assert_eq!(
+                texture_swizzle(&d),
+                texture_layout(&d).map_or(d.layout, |t| t.planes[0].layout.desc.swizzle.0),
+            );
+        }
 
         let mut info = AllocationInfo {
             size: 0,

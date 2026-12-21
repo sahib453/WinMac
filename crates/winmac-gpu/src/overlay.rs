@@ -250,11 +250,23 @@ fn size(panel: &Panel, look: &Look) -> (u32, u32) {
     (width, height)
 }
 
+/// Optional `WINMAC_PANEL_SCALE=<1..=4>` override for overlay panel scaling.
+fn panel_scale_override() -> Option<u32> {
+    static OVERRIDE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        std::env::var("WINMAC_PANEL_SCALE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&s| (1..=4).contains(&s))
+    })
+}
+
 /// The largest whole scale at which the menu's panel fits the output, from
-/// one for each 1080 rows of it; 0 if it does not fit at 1.
+/// `WINMAC_PANEL_SCALE` (when set) or one for each 1080 rows of it; 0 if it
+/// does not fit at 1.
 fn scale(panel: &Panel, width: u32, height: u32) -> u32 {
     let (w, h) = size(panel, &Look::menu(1));
-    let mut s = (height / 1080).max(1);
+    let mut s = panel_scale_override().unwrap_or_else(|| (height / 1080).max(1));
     while s > 0 && (w * s > width || h * s > height) {
         s -= 1;
     }

@@ -18,7 +18,8 @@
 //! - the textures no heap slot shows go, the longest unused first, until
 //!   what was let go covers the excess (`super::texture::evict_unused`,
 //!   which otherwise waits for 256 MiB of them or 3 GiB of textures), and
-//!   the pass runs every [`EVICT_EVERY`] frames instead of every 15. Their
+//!   the pass runs every [`EVICT_EVERY`] frames. After an empty scan it waits
+//!   for the regular 15-frame pass unless texture growth requests one. Their
 //!   room in the texture heaps is what the next textures take, so the heaps
 //!   do not grow for them;
 //! - the render targets `WINMAC_METAL_TARGET_EVICT` already lets go are
@@ -50,7 +51,14 @@
 //! `WINMAC_METAL_RESET_ROOM_MB=<MiB>` is the room a reset needs.
 //!
 //! One line a minute says the budget, the target, the use and what was let
-//! go ([`line`]).
+//! go ([`line`]). It also says how much of the use is outside the residency
+//! set: title memory wrapped and not used by GPU work yet
+//! (`WINMAC_METAL_LAZY_RESIDENCY`), and what the set leaves out. That part
+//! is said and still counted: on a 16 GB M5 it was 3.1 of 11.2 GiB, so the
+//! use stood past the target for the whole session with no texture unused,
+//! which reads as a governor that does nothing unless the line says where
+//! the use is. It is not taken off the use, as it cannot be assumed to be
+//! free (see [`NO_COLD_TEXTURES`]).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -150,6 +158,18 @@ static SYSTEM: AtomicU64 = AtomicU64::new(0);
 static USED: AtomicU64 = AtomicU64::new(0);
 /// The bytes of the textures made since the last look ([`growing`]).
 static GROWN: AtomicU64 = AtomicU64::new(0);
+// A residency set excludes some allocations. Never treat the gap as free
+// memory. Instead, avoid extra scans after an empty candidate list.
+static NO_COLD_TEXTURES: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn scanned(empty: bool) {
+    NO_COLD_TEXTURES.store(empty, Relaxed);
+}
+
+fn needs_pass(frame: u64, over: bool, asked: bool, empty: bool) -> bool {
+    frame.is_multiple_of(EVICT_EVERY) && (asked || (over && (!empty || frame.is_multiple_of(15))))
+}
+
 /// A texture made since the last look took the use past the target.
 static ASKED_PASS: AtomicBool = AtomicBool::new(false);
 
@@ -241,7 +261,8 @@ pub(crate) fn look(frame: u64) -> bool {
     let f = Figures::new(memory.working_set, memory.allocated, asked());
     said.peak = said.peak.max(f.used);
     add(LOOKS, 1);
-    let over = f.over(0) > 0;
+    let over_bytes = f.over(0);
+    let over = over_bytes > 0;
     if over {
         add(LOOKS_OVER, 1);
     }
@@ -253,7 +274,11 @@ pub(crate) fn look(frame: u64) -> bool {
         *said = Said { at: Some(Instant::now()), pruned: memory.pruned, peak: f.used };
     }
     drop(said);
-    let pass = (over || ASKED_PASS.load(Relaxed)) && frame.is_multiple_of(EVICT_EVERY);
+    if over {
+        crate::mips::trim_for_pressure(f.target(), over_bytes);
+    }
+    crate::pager::adjust_budget_for_headroom(frame, f.used, f.target());
+    let pass = needs_pass(frame, over, ASKED_PASS.load(Relaxed), NO_COLD_TEXTURES.load(Relaxed));
     if pass {
         ASKED_PASS.store(false, Relaxed);
         add(PASSES, 1);
@@ -271,7 +296,7 @@ fn gib(bytes: u64) -> f64 {
 fn line(f: Figures, peak: u64, pruned: u64, counts: &[u64; COUNTS], pools: &super::bridge::MemoryArgs) -> String {
     let mib = |b: u64| b >> 20;
     format!(
-        "metal memory governor: target {:.2} of a budget of {:.2} GiB{}, the use {:.2} GiB, {} it by {} MiB, the highest \
+        "metal memory governor: target {:.2} of a budget of {:.2} GiB{}, the use {:.2} GiB, {} it by {} MiB{}, the highest \
          since the last line {:.2}; since the last line: {} of {} looks over the target, {} eviction passes for it, {} \
          unused textures let go for it ({} MiB), {} render targets released in those passes ({} MiB), {} MiB of empty \
          heaps given back, {} changes that reset refused; heaps now: textures {} MiB ({} used), render targets {} MiB \
@@ -282,6 +307,14 @@ fn line(f: Figures, peak: u64, pruned: u64, counts: &[u64; COUNTS], pools: &supe
         gib(f.used),
         if f.used > f.target() { "over" } else { "under" },
         mib(f.used.abs_diff(f.target())),
+        // Nothing to say before the set holds anything.
+        match pools.resident {
+            0 => String::new(),
+            resident => format!(
+                " ({:.2} GiB of the use is outside the residency set: counted, and nothing a pass can let go)",
+                gib(f.used.saturating_sub(resident))
+            ),
+        },
         gib(peak),
         counts[LOOKS_OVER],
         counts[LOOKS],
@@ -336,6 +369,16 @@ pub(crate) fn reset_refusal() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_scans_back_off_until_growth_or_regular_sweep() {
+        assert!(needs_pass(5, true, false, false));
+        assert!(!needs_pass(10, true, false, true));
+        assert!(needs_pass(15, true, false, true));
+        assert!(needs_pass(10, true, true, true));
+        assert!(!needs_pass(11, true, true, false));
+        assert!(!needs_pass(15, false, false, false));
+    }
 
     const GIB: u64 = 1 << 30;
     const MIB: u64 = 1 << 20;
@@ -417,6 +460,15 @@ mod tests {
         assert!(line.contains("40 of 1500 looks over the target, 8 eviction passes for it, 12 unused textures let go for it (96 MiB)"), "{line}");
         assert!(line.contains("48 MiB of empty heaps given back, 1 changes that reset refused"), "{line}");
         assert!(line.contains("textures 2560 MiB (2400 used)"), "{line}");
+        assert!(!line.contains("residency set"), "{line}");
+        // A 16 GB M5 in the world: 11.19 GiB allocated, 8.1 in the residency set.
+        let f = Figures::new(12_124 * MIB, 11_459 * MIB, 0);
+        let pools = crate::metal::bridge::MemoryArgs { resident: 8_294 * MIB, ..pools };
+        let line = super::line(f, f.used, 0, &counts, &pools);
+        assert!(
+            line.contains("the use 11.19 GiB, over it by 92 MiB (3.09 GiB of the use is outside the residency set: counted, and nothing a pass can let go), the highest"),
+            "{line}"
+        );
         let named = Figures::new(17_800 * MIB, 10 * GIB, 12 * GIB);
         assert!(super::line(named, 0, 0, &[0; COUNTS], &pools).contains("of a budget of 12.00 GiB (WINMAC_METAL_GOVERNOR_GB; the system's 17.38)"));
     }

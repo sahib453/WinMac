@@ -68,4 +68,4 @@ if [ "$status" -ne 0 ] && ! { [ "$timed_stop" -eq 1 ] && [ "$status" -eq 143 ]; 
     printf 'bench-native: launcher failed (exit %s), log: %s\n' "$status" "$log" >&2
     exit "$status"
 fi
-"$REPO/tools/macos/score-bench.sh" "$log"
+"$REPO/tools/macos/score-bench.sh" --require-frames "$log"

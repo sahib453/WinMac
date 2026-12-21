@@ -26,15 +26,52 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
     let (Some(d0), Some(d1)) = (crate::rt::read::<u32>(ib), crate::rt::read::<u32>(ib + 4)) else {
         return 0;
     };
-    let blocks = u64::from(d0 & 0x1FFFF);
-    let mut records = vec![0u8; (blocks * 16) as usize];
-    if records.is_empty() || crate::host::read_into((ib + 12) as *const u8, &mut records) {
-        packed_indices_len(d0, d1, &records)
-    } else {
-        // The records could not be read: the furthest placement falls back
-        // to the format's maximum.
-        packed_indices_len(d0, d1, &[])
-    }
+    packed_len_read(d0, d1, |records| crate::host::read_into((ib + 12) as *const u8, records))
+}
+
+/// [`packed_indices`] for header dwords `d0`, `d1`, its block records read
+/// by `read` into this thread's scratch ([`with_records_scratch`]). Records
+/// that cannot be read, whatever part of them `read` wrote before it failed,
+/// are not used: the furthest placement is then the format's furthest.
+/// Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
+fn packed_len_read(d0: u32, d1: u32, read: impl FnOnce(&mut [u8]) -> bool) -> u64 {
+    let len = (u64::from(d0 & 0x1FFFF) * 16) as usize;
+    with_records_scratch(len, |records| {
+        let read = len != 0 && read(records);
+        packed_indices_len(d0, d1, if read { records } else { &[] })
+    })
+}
+
+/// Retained capacity of [`RECORDS_SCRATCH`] between calls: a geometry with
+/// more block records (up to 2 MiB) borrows a larger buffer once and gives
+/// the excess back, so an outlier does not pin it on every builder thread.
+const RECORDS_SCRATCH_KEEP: usize = 256 << 10;
+
+thread_local! {
+    /// The block records of [`packed_indices`], reused across calls on
+    /// this thread (one per packed-index geometry of every build).
+    static RECORDS_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` over a `len`-byte scratch slice of this thread's
+/// [`RECORDS_SCRATCH`] (a fresh one if it is in use: a nested call), its
+/// capacity trimmed to [`RECORDS_SCRATCH_KEEP`] afterwards. The bytes are
+/// whatever the last call left: the caller overwrites them all or reads none.
+fn with_records_scratch<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    RECORDS_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut scratch) => {
+            if scratch.len() < len {
+                scratch.resize(len, 0);
+            }
+            let out = f(&mut scratch[..len]);
+            if scratch.capacity() > RECORDS_SCRATCH_KEEP {
+                scratch.truncate(RECORDS_SCRATCH_KEEP);
+                scratch.shrink_to(RECORDS_SCRATCH_KEEP);
+            }
+            out
+        }
+        Err(_) => f(&mut vec![0u8; len]),
+    })
 }
 
 /// The header and block-record arithmetic of [`packed_indices`], pure: the length of a
@@ -267,7 +304,7 @@ pub fn now_hooked(console: [usize; 4]) {
 
 #[cfg(test)]
 mod tests {
-    use super::packed_indices_len;
+    use super::{RECORDS_SCRATCH, RECORDS_SCRATCH_KEEP, packed_indices_len, packed_len_read, with_records_scratch};
 
     /// A 16-byte block record: `x` and `y` as the loaders read them.
     fn record(x: u32, y: u32) -> [u8; 16] {
@@ -308,5 +345,39 @@ mod tests {
         let expected = 12 + 16 * u64::from(blocks) + 4 * u64::from(d1) + 2 * 0xFFFF + 256 + 4;
         assert_eq!(expected, 251342);
         assert_eq!(packed_indices_len(blocks, d1, &records), expected);
+    }
+
+    #[test]
+    fn records_scratch_reuses_buffer_trims_outliers_and_handles_failed_reads() {
+        let first_ptr = with_records_scratch(1024, |buf| {
+            buf.fill(0xAA);
+            buf.as_ptr() as usize
+        });
+        let second_ptr = with_records_scratch(512, |buf| buf.as_ptr() as usize);
+        assert_eq!(first_ptr, second_ptr);
+
+        // Nested borrow falls back to a fresh buffer without panicking.
+        with_records_scratch(64, |outer| {
+            with_records_scratch(64, |inner| {
+                assert_ne!(outer.as_ptr(), inner.as_ptr());
+            });
+        });
+
+        // Outlier allocation is trimmed back to RECORDS_SCRATCH_KEEP afterwards.
+        with_records_scratch(RECORDS_SCRATCH_KEEP * 2, |buf| {
+            assert_eq!(buf.len(), RECORDS_SCRATCH_KEEP * 2);
+        });
+        RECORDS_SCRATCH.with(|cell| {
+            assert!(cell.borrow().capacity() <= RECORDS_SCRATCH_KEEP);
+        });
+
+        // Failed reads ignore partial bytes written into scratch and fall back to max furthest.
+        let blocks = 4u32;
+        let d1 = 10u32;
+        let fallback = packed_len_read(blocks, d1, |buf| {
+            buf.fill(0);
+            false
+        });
+        assert_eq!(fallback, packed_indices_len(blocks, d1, &[]));
     }
 }

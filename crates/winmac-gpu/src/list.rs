@@ -132,8 +132,9 @@ struct List {
     #[cfg(windows)]
     ab: std::sync::atomic::AtomicBool,
     /// mac: what the list recorded for Metal (`WINMAC_GPU=metal`, [`metal`]).
+    /// Lock-free while open; closed segments are published under a mutex on `Close`.
     #[cfg(windows)]
-    metal: std::sync::Mutex<Option<metal::Recording>>,
+    metal: metal::MetalSlot,
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
@@ -564,16 +565,16 @@ fn new_list(
         #[cfg(windows)]
         ab: false.into(),
         #[cfg(windows)]
-        metal: std::sync::Mutex::new(None),
+        metal: metal::MetalSlot::new(),
     });
     #[cfg(windows)]
     take_side(&list);
-    // mac: `WINMAC_MASK_COUNT=1` (`crate::mask_count`).
-    if crate::mask_count::on() {
-        crate::mask_count::reset(std::ptr::from_ref::<List>(&*list).cast(), pipeline);
-    }
     let hr = object::hand_out(LIST, list, iid, &LIST_IIDS, out);
     if hr == S_OK {
+        if crate::mask_count::on() {
+            // SAFETY: hand_out wrote the new list to out on success.
+            crate::mask_count::reset(unsafe { *out }, pipeline);
+        }
         crate::pipeline::bound(pipeline);
     }
     hr
@@ -2386,6 +2387,174 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
     use tracing::{Event, Metadata, Subscriber, span};
+
+    #[cfg(windows)]
+    #[test]
+    fn native_metal_sample_mask_recording() {
+        const TEST: &str = "list::tests::native_metal_sample_mask_recording";
+        const CHILD: &str = "WINMAC_TEST_NATIVE_MASK_CHILD";
+        let Some(enabled) = std::env::var_os(CHILD) else {
+            // The backend and diagnostic switches are cached for the process.
+            for enabled in ["1", "0"] {
+                let child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", TEST, "--nocapture"])
+                    .env(CHILD, enabled)
+                    .env("WINMAC_GPU", "metal")
+                    .env("WINMAC_MASK_COUNT", enabled)
+                    .env("WINMAC_METAL_DLL", "?:\\no-metal-bridge.dll")
+                    .output()
+                    .unwrap();
+                assert!(
+                    child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+                    "WINMAC_MASK_COUNT={enabled}: {}\n{}",
+                    String::from_utf8_lossy(&child.stdout),
+                    String::from_utf8_lossy(&child.stderr)
+                );
+            }
+            return;
+        };
+
+        use std::io::{self, Write};
+        struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let output = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let buffer = output.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || Capture(buffer.clone()))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let null: This = std::ptr::null();
+            let newer = guid(0x5405c344, 0xd457, 0x444e, [0xb4, 0xdd, 0x23, 0x66, 0xe4, 0x5a, 0xee, 0x39]);
+            let mut device = null;
+            assert_eq!(crate::device::create(null.cast(), &crate::device::CHECKED_VERSION, &newer, &mut device), S_OK);
+            let mut allocator = null;
+            assert_eq!(create_allocator(device, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+
+            #[repr(C)]
+            struct GraphicsDesc {
+                root: This,
+                stages: [(*const u8, usize); 5],
+            }
+            let pipeline = |bytes: &[u8]| {
+                let mut desc = GraphicsDesc { root: null, stages: [(null.cast(), 0); 5] };
+                desc.stages[1] = (bytes.as_ptr(), bytes.len());
+                let mut out = null;
+                let desc = std::ptr::from_ref(&desc).cast();
+                assert_eq!(crate::pipeline::create_graphics(device, desc, &PAGEABLE_IIDS[0], &mut out), S_OK);
+                out
+            };
+            let initial_bytes = b"mask counter synthetic initial pixel shader";
+            let updated_bytes = b"mask counter synthetic updated pixel shader";
+            let initial = pipeline(initial_bytes);
+            let updated = pipeline(updated_bytes);
+            let list = |pso| {
+                let mut out = null;
+                assert_eq!(create_list(device, 0, 0, allocator, pso, &LIST_IIDS[1], &mut out), S_OK);
+                // SAFETY: successful creation returned a live list whose first field is its table.
+                let table = unsafe { *out.cast::<*const *const ()>() };
+                assert_eq!(table, METAL_NEWER_LIST_FUNCTIONS.0.as_ptr());
+                out
+            };
+            let (a, b) = (list(initial), list(null));
+            let release = |o| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+            // The initial PSO is only in the diagnostic state on this backend.
+            // Release it before any draws to catch reliance on its raw address.
+            assert_eq!(release(initial), 0);
+            let mask = slot::<extern "system" fn(This, u64)>(a, 0x470);
+            let draw = slot::<extern "system" fn(This, u32, u32, u32, u32)>(a, 12 * 8);
+            let indexed = slot::<extern "system" fn(This, u32, u32, u32, i32, u32)>(a, 13 * 8);
+            let mesh = slot::<extern "system" fn(This, u32, u32, u32)>(a, newer_slot(127) * 8);
+            let mesh_x = slot::<extern "system" fn(This, u32, u64, u64, u64)>(a, newer_slot(98) * 8);
+            let dispatch = slot::<extern "system" fn(This, u32, u32, u32)>(a, 14 * 8);
+            let dispatch_x = slot::<extern "system" fn(This, u32, u32, u32, u32)>(a, newer_slot(78) * 8);
+            let set_pipeline = slot::<extern "system" fn(This, This)>(a, 25 * 8);
+            let reset = slot::<extern "system" fn(This, This, This) -> HRESULT>(a, 10 * 8);
+            let reset_x = slot::<extern "system" fn(This, This, This, u32) -> HRESULT>(a, newer_slot(137) * 8);
+            let topology = slot::<extern "system" fn(This, u32)>(a, 20 * 8);
+            let indirect = slot::<extern "system" fn(This, This, u32, This, u64, This, u64)>(
+                a, newer_slot(59) * 8,
+            );
+
+            const HALF: u64 = 0xffff_0000_0000_ffff;
+            mask(a, HALF);
+            topology(a, 17); // Rectangle-list entry, no translated geometry in this fixture.
+            draw(a, 3, 1, 0, 0);
+            draw(b, 3, 1, 0, 0); // Unset, independent of a.
+            set_pipeline(a, updated);
+            indexed(a, 3, 1, 0, 0, 0);
+            mesh(a, 1, 1, 1);
+            mesh_x(a, 1, 0, 0, 0);
+            dispatch(a, 1, 1, 1);
+            dispatch_x(a, 1, 1, 1, 0);
+
+            #[repr(C)]
+            struct SignatureDesc {
+                stride: u32,
+                count: u32,
+                arguments: *const [u32; 4],
+                nodes: u32,
+            }
+            for kinds in [&[0][..], &[1], &[10], &[2], &[105], &[99], &[2, 0], &[]] {
+                let args: Vec<_> = kinds.iter().map(|&kind| [kind, 0, 0, 0]).collect();
+                let desc = SignatureDesc { stride: 32, count: args.len() as u32, arguments: args.as_ptr(), nodes: 0 };
+                let mut signature = null;
+                assert_eq!(
+                    crate::signature::create(device, std::ptr::from_ref(&desc).cast(), null, &object::IUNKNOWN, &mut signature),
+                    S_OK
+                );
+                // No GPU resource is needed. The record count is not the diagnostic count.
+                indirect(a, signature, 37, null, 0, null, 0);
+                assert_eq!(release(signature), 0);
+            }
+
+            assert_eq!(reset(a, allocator, null), S_OK);
+            draw(a, 3, 1, 0, 0);
+            mask(a, HALF);
+            draw(a, 3, 1, 0, 0); // A null initial PSO clears the previous hash.
+            mask(a, crate::mask_count::FULL);
+            draw(a, 3, 1, 0, 0);
+            assert_eq!(reset_x(a, allocator, updated, 0), S_OK);
+            draw(a, 3, 1, 0, 0);
+            mask(a, HALF);
+            draw(a, 3, 1, 0, 0);
+            crate::mask_count::log(2.0);
+            draw(a, 3, 1, 0, 0); // The window resets, the list mask and PSO do not.
+            crate::mask_count::log(1.0);
+
+            for o in [a, b, updated, allocator] {
+                assert_eq!(release(o), 0);
+            }
+        });
+        let output = String::from_utf8(Arc::try_unwrap(output).unwrap().into_inner().unwrap()).unwrap();
+        let lines: Vec<_> = output.lines().filter(|line| line.contains("WINMAC_MASK_COUNT:")).collect();
+        if enabled == "0" {
+            assert!(!output.contains("WINMAC_MASK_COUNT"), "{output}");
+        } else {
+            assert_eq!(lines.len(), 2, "{output}");
+            let initial = blake3::hash(b"mask counter synthetic initial pixel shader").to_hex();
+            let updated = blake3::hash(b"mask counter synthetic updated pixel shader").to_hex();
+            assert!(lines[0].contains("0x470 2.0 calls/frame, 2 values"), "{}", lines[0]);
+            assert!(lines[0].contains("0xffffffffffffffff 0.5 calls 2.0 draws"), "{}", lines[0]);
+            assert!(lines[0].contains("0xffff00000000ffff 1.5 calls 4.5 draws"), "{}", lines[0]);
+            assert!(lines[0].contains("4.5 of 6.5 draws/frame under non-full masks, 1.5 before"), "{}", lines[0]);
+            assert!(lines[0].contains(&format!("{}/- 3.5, -/- 0.5, {}/- 0.5", &updated[..16], &initial[..16])),
+                "{}", lines[0]);
+            assert!(lines[1].contains("0x470 0.0 calls/frame, 0 values"), "{}", lines[1]);
+            assert!(lines[1].contains("1.0 of 1.0 draws/frame under non-full masks, 0.0 before"), "{}", lines[1]);
+            assert!(lines[1].ends_with(&format!("{}/- 1.0", &updated[..16])), "{}", lines[1]);
+        }
+    }
 
     struct PipelineBinds(Arc<AtomicUsize>);
 

@@ -104,7 +104,7 @@ const STAND_IN: PCWSTR = w!("winmac.standin");
 // gets round to it, which in a slow frame or a load is seconds apart; the
 // system then shows the busy cursor over the window, and a click turns it
 // into a "Not responding" ghost. So a top-level title window is made
-// message-only (never shown), and a stand-in with the title's text, style
+// message-only (never shown), and a WinMac window with the title's style
 // and (fitted) size is shown in its place, owned by a thread of ours that
 // does nothing but read its messages. The title loses nothing: its input
 // comes from GameInput (polled, not window messages), and frames are
@@ -292,20 +292,13 @@ fn stand_in(title: HWND, ex_style: u32, style: u32, x: i32, y: i32, width: i32, 
     } else {
         fit(std::ptr::null_mut(), x, y, width, height)
     };
-    let mut text = vec![0u16; 512];
-    // SAFETY: a window this thread just created; the buffer holds 512
-    // characters. Its icon, if its class has one.
-    let (icon, text) = unsafe {
-        let n = wm::GetWindowTextW(title, text.as_mut_ptr(), text.len() as i32);
-        text.truncate(n.max(0) as usize);
-        text.push(0);
-        (wm::GetClassLongPtrW(title, wm::GCLP_HICON), text)
-    };
+    // SAFETY: this thread just created the title window.
+    let icon = unsafe { wm::GetClassLongPtrW(title, wm::GCLP_HICON) };
     let (sender, receiver) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("winmac-window".into())
         .spawn(move || {
-            let window = make_stand_in(&text, ex_style, style, (x, y, width, height), icon);
+            let window = make_stand_in(ex_style, style, (x, y, width, height), icon);
             let _ = sender.send(window as usize);
             if !window.is_null() {
                 pump();
@@ -409,7 +402,6 @@ fn secondary_work_area() -> Option<RECT> {
 
 /// The stand-in window for `stand_in`, on the calling thread.
 fn make_stand_in(
-    text: &[u16],
     ex_style: u32,
     style: u32,
     (x, y, width, height): (i32, i32, i32, i32),
@@ -417,8 +409,9 @@ fn make_stand_in(
 ) -> HWND {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     const CLASS: PCWSTR = w!("WinMac.title");
+    let title: Vec<_> = winmac_gpu::window_title().encode_utf16().chain([0]).collect();
     // SAFETY: registers our class (again is harmless) and creates a window
-    // of it; `text` is NUL-terminated.
+    // of it.
     unsafe {
         let instance = GetModuleHandleW(std::ptr::null());
         let class = wm::WNDCLASSEXW {
@@ -433,7 +426,7 @@ fn make_stand_in(
         let window = wm::CreateWindowExW(
             ex_style,
             CLASS,
-            text.as_ptr(),
+            title.as_ptr(),
             style,
             x,
             y,
@@ -559,21 +552,7 @@ extern "system" fn window_proc(
             }
         }
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
-        let result = wm::CallWindowProcW(title, hwnd, message, wparam, lparam);
-        // The stand-in shows the title's text. Its thread never waits for
-        // The title's, so this cannot deadlock.
-        if message == wm::WM_SETTEXT && !window.is_null() {
-            wm::SendMessageTimeoutW(
-                window,
-                wm::WM_SETTEXT,
-                0,
-                lparam,
-                wm::SMTO_ABORTIFHUNG,
-                1000,
-                std::ptr::null_mut(),
-            );
-        }
-        result
+        wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
     }
 }
 
@@ -584,6 +563,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
     }
+    super::gameinput::stop_dualsense();
     let constrain = constrained().clone();
     let suspend = routines().clone();
     tracing::info!(
@@ -954,9 +934,9 @@ mod tests {
                 wm::GetDesktopWindow()
             );
             assert_eq!(wm::IsWindowVisible(hwnd), 0);
-            let mut text = [0u16; 16];
-            let n = wm::GetWindowTextW(stand_in, text.as_mut_ptr(), 16);
-            assert_eq!(String::from_utf16_lossy(&text[..n as usize]), "stand-in");
+            let mut text = vec![0u16; winmac_gpu::window_title().len() + 2];
+            let n = wm::GetWindowTextW(stand_in, text.as_mut_ptr(), text.len() as i32);
+            assert_eq!(String::from_utf16_lossy(&text[..n as usize]), winmac_gpu::window_title());
         }
         assert_ne!(thread_of(stand_in), thread_of(hwnd));
         assert!(!answers(hwnd, 200), "The title's thread is not reading");
@@ -998,11 +978,11 @@ mod tests {
             assert_ne!(wm::IsWindowVisible(stand_in), 0);
             assert_ne!(wm::IsIconic(stand_in), 0);
             assert_eq!(wm::IsWindowVisible(hwnd), 0);
-            // The title's text follows it to the stand-in.
+            // Renaming the hidden window leaves the visible caption alone.
             wm::SetWindowTextW(hwnd, w!("renamed"));
-            let mut text = [0u16; 16];
-            let n = wm::GetWindowTextW(stand_in, text.as_mut_ptr(), 16);
-            assert_eq!(String::from_utf16_lossy(&text[..n as usize]), "renamed");
+            let mut text = vec![0u16; winmac_gpu::window_title().len() + 2];
+            let n = wm::GetWindowTextW(stand_in, text.as_mut_ptr(), text.len() as i32);
+            assert_eq!(String::from_utf16_lossy(&text[..n as usize]), winmac_gpu::window_title());
             wm::DestroyWindow(hwnd);
         }
     }

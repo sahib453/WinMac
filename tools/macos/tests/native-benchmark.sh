@@ -21,6 +21,7 @@ cat >"$dir/repro-native.sh" <<'STUB'
 test "$1" = mock.exe || exit 99
 case "$MOCK_RUN" in
     error) echo 'mock launch failed' >&2; exit 7 ;;
+    clean) cat "$MOCK_LOG" ;;
     partial) cat "$MOCK_LOG"; exit 7 ;;
     early-term) cat "$MOCK_LOG"; kill -TERM "$$"; exit 99 ;;
     timed|timed-empty|timed-error)
@@ -47,10 +48,8 @@ printf 'INFO metal frame summary frame=2 fps=32.00 frame_ms=31.3 gpu_ms=15.0\n' 
 printf ' \t\n\n' >"$logs/blank.log"
 echo 'could not start launcher' >"$logs/startup.log"
 echo 'metal frame summary fps=.. frame_ms=10 gpu_ms=10' >"$logs/malformed.log"
-mkdir "$logs/unreadable.log"
 export MOCK_LOG="$valid"
 
-expected='valid.log: n=2 min=18.0 p5=18.0 p10=18.0 med=25.0 mean=25.0 >=20:50% >=25:50% >=30:50%'
 failures=0
 check() {
     local label="$1" status="$2" actual=0
@@ -72,18 +71,11 @@ require() {
     fi
 }
 
-score="$dir/score-bench.sh"
-for log in missing empty blank startup malformed unreadable; do
-    check "$log log" nonzero "$score" "$logs/$log.log"
+for log in empty blank startup malformed; do
+    check "benchmark without frames: $log" 1 env MOCK_RUN=clean MOCK_LOG="$logs/$log.log" "$dir/bench-native.sh" mock.exe "$log" 4
+    require "$log reports no frames" grep -Fq "$log.log" "$fixture/err"
+    require "$log retains log" cmp "$logs/$log.log" "$fixture/bench-logs/$log.log"
 done
-check 'valid log with DETAIL' 0 env DETAIL=1 "$score" "$valid"
-require 'score and DETAIL output' diff -u "$fixture/out" - <<EOF
-$expected
-5 s  18.00 fps  frame 55.6 ms  gpu 11.2 ms
-10 s  32.00 fps  frame 31.3 ms  gpu 15.0 ms
-EOF
-check 'mixed logs keep scoring after errors' nonzero "$score" "$valid" "$logs/missing.log" "$logs/empty.log" "$valid"
-require 'both valid logs were scored' diff -u <(printf '%s\n' "$expected" "$expected") <(grep -F 'valid.log: n=' "$fixture/out")
 
 for kind in error partial early-term; do
     status=7

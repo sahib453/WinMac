@@ -285,8 +285,14 @@ fn mirror(handle: u64) {
     let Some(index) = heap.index(handle) else {
         return;
     };
-    let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     if crate::metal::on() {
+        if let Some(twin) = heap.metal.get() {
+            if let Some(twin) = twin {
+                twin.mirror(index, handle);
+            }
+            return;
+        }
+        let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
         match heap.metal.get() {
             None => pending.push(index),
             Some(twin) => {
@@ -298,6 +304,13 @@ fn mirror(handle: u64) {
         }
         return;
     }
+    if let Some(host) = heap.host.get() {
+        if let Some(host) = host {
+            host.mirror(index, handle, false);
+        }
+        return;
+    }
+    let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
         None => pending.push(index),
         Some(host) => {
@@ -1110,9 +1123,82 @@ pub(crate) extern "system" fn create_dsv(
 }
 const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
+/// Fast non-cryptographic hasher (FxHash) for internal descriptor tables
+/// without adding external crate dependencies.
+const FX_K: u64 = 0x517cc1b727220a95;
+
+#[derive(Default)]
+pub(super) struct FxHasher(u64);
+
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let word = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(FX_K);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let word = u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64;
+            self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(FX_K);
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            let word = u16::from_ne_bytes(bytes[..2].try_into().unwrap()) as u64;
+            self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(FX_K);
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(FX_K);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(FX_K);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(FX_K);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(FX_K);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct FxBuildHasher;
+
+impl std::hash::BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> FxHasher {
+        FxHasher(0)
+    }
+}
+
+pub(super) type FxHashMap<K, V> = std::collections::HashMap<K, V, FxBuildHasher>;
+
+#[inline]
+pub(super) fn fx_hash<T: std::hash::Hash + ?Sized>(val: &T) -> u64 {
+    use std::hash::Hasher;
+    let mut h = FxHasher(0);
+    val.hash(&mut h);
+    h.finish()
+}
+
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -1131,6 +1217,115 @@ pub(crate) enum View {
     Placed(bool, [u32; 14], [u32; 16]),
 }
 
+/// Fixed-size slabs of 4,096 view entries so growth never reallocates or
+/// copies the entire view table under the exclusive `VIEWS` lock.
+const VIEW_SLAB_SHIFT: usize = 12;
+const VIEW_SLAB_SIZE: usize = 1 << VIEW_SLAB_SHIFT;
+const VIEW_SLAB_MASK: usize = VIEW_SLAB_SIZE - 1;
+
+struct ViewList {
+    slabs: Vec<Vec<(View, u32)>>,
+    len: usize,
+}
+
+impl ViewList {
+    fn new() -> Self {
+        Self {
+            slabs: Vec::new(),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[cfg(windows)]
+    fn capacity(&self) -> usize {
+        self.slabs.iter().map(Vec::capacity).sum()
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> Option<&(View, u32)> {
+        self.slabs.get(i >> VIEW_SLAB_SHIFT)?.get(i & VIEW_SLAB_MASK)
+    }
+
+    #[inline]
+    fn get_mut(&mut self, i: usize) -> Option<&mut (View, u32)> {
+        self.slabs
+            .get_mut(i >> VIEW_SLAB_SHIFT)?
+            .get_mut(i & VIEW_SLAB_MASK)
+    }
+
+    fn push(&mut self, entry: (View, u32)) {
+        if self.len & VIEW_SLAB_MASK == 0 {
+            self.slabs.push(Vec::with_capacity(VIEW_SLAB_SIZE));
+        }
+        self.slabs[self.len >> VIEW_SLAB_SHIFT].push(entry);
+        self.len += 1;
+    }
+
+    #[cfg(any(windows, test))]
+    fn iter(&self) -> impl Iterator<Item = &(View, u32)> {
+        self.slabs.iter().flat_map(|s| s.iter())
+    }
+}
+
+/// 64-bucket hash index for [`Views`] so each bucket stays small and avoids
+/// large single-table rehashes under the exclusive `VIEWS` lock.
+const VIEW_INDEX_BUCKETS: usize = 64;
+
+struct ViewIndex {
+    buckets: Box<[FxHashMap<View, u32>]>,
+    len: usize,
+}
+
+impl ViewIndex {
+    fn new() -> Self {
+        let buckets = (0..VIEW_INDEX_BUCKETS)
+            .map(|_| FxHashMap::with_hasher(FxBuildHasher))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self { buckets, len: 0 }
+    }
+
+    #[inline]
+    fn bucket(view: &View) -> usize {
+        let h = fx_hash(view);
+        ((h ^ (h >> 32)) as usize) & (VIEW_INDEX_BUCKETS - 1)
+    }
+
+    #[cfg(windows)]
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn get(&self, view: &View) -> Option<&u32> {
+        self.buckets[Self::bucket(view)].get(view)
+    }
+
+    #[inline]
+    fn insert(&mut self, view: View, i: u32) {
+        let b = Self::bucket(&view);
+        if self.buckets[b].insert(view, i).is_none() {
+            self.len += 1;
+        }
+    }
+
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    #[inline]
+    fn remove(&mut self, view: &View) -> Option<u32> {
+        let removed = self.buckets[Self::bucket(view)].remove(view);
+        if removed.is_some() {
+            self.len -= 1;
+        }
+        removed
+    }
+}
+
 /// Every distinct view in use; a descriptor holds a tag, an index into it
 /// and the entry's generation, which survive titles copying descriptors as
 /// bytes. A view of a resource lives as long as the resource: when the
@@ -1143,10 +1338,10 @@ pub(crate) enum View {
 /// memory and sampler states.
 struct Views {
     /// Each entry's view and generation.
-    list: Vec<(View, u32)>,
-    index: std::collections::BTreeMap<View, u32>,
+    list: ViewList,
+    index: ViewIndex,
     /// Entries naming each resource.
-    by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
+    by_resource: FxHashMap<usize, Vec<u32>>,
     free: Vec<u32>,
 }
 
@@ -1154,11 +1349,13 @@ struct Views {
 /// title's threads at once; written when a view is first seen or its
 /// resource released. mac: taken through [`views_read`] and
 /// [`views_write`], which count the waits for it.
-static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
-    list: Vec::new(),
-    index: std::collections::BTreeMap::new(),
-    by_resource: std::collections::BTreeMap::new(),
-    free: Vec::new(),
+static VIEWS: std::sync::LazyLock<std::sync::RwLock<Views>> = std::sync::LazyLock::new(|| {
+    std::sync::RwLock::new(Views {
+        list: ViewList::new(),
+        index: ViewIndex::new(),
+        by_resource: FxHashMap::with_hasher(FxBuildHasher),
+        free: Vec::new(),
+    })
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
@@ -1220,7 +1417,7 @@ pub(crate) fn log_views(frames: f64) {
     let (len, free, constants, placed, bytes) = {
         let views = views_read();
         let (mut constants, mut placed) = (0usize, 0usize);
-        for (view, _) in &views.list {
+        for (view, _) in views.list.iter() {
             match view {
                 View::Constant(..) => constants += 1,
                 View::Placed(..) => placed += 1,
@@ -1296,7 +1493,10 @@ fn record_entry(handle: u64, view: View) {
     // lock, which keeps `forget` from making it stale while it is written.
     let known = {
         let views = views_read();
-        let found = views.index.get(&view).map(|&i| (i, views.list[i as usize].1));
+        let found = views
+            .index
+            .get(&view)
+            .and_then(|&i| views.list.get(i as usize).map(|(_, g)| (i, *g)));
         if let Some((i, generation)) = found {
             // SAFETY: the handle is a descriptor slot, at least 16 bytes.
             unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
@@ -1315,7 +1515,7 @@ fn record_entry(handle: u64, view: View) {
             meter(NEW_ENTRIES, 1);
             let i = match views.free.pop() {
                 Some(i) => {
-                    views.list[i as usize].0 = view.clone();
+                    views.list.get_mut(i as usize).unwrap().0 = view.clone();
                     i
                 }
                 None => {
@@ -1330,7 +1530,7 @@ fn record_entry(handle: u64, view: View) {
             i
         }
     };
-    let generation = views.list[i as usize].1;
+    let generation = views.list.get(i as usize).unwrap().1;
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
     drop(views);
@@ -1348,13 +1548,18 @@ pub(crate) fn views_forgot() -> u64 {
 
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
+    // Most released resources have no table-recorded views: avoid taking
+    // the exclusive lock on the common path.
+    if !views_read().by_resource.contains_key(&resource) {
+        return;
+    }
     let mut views = views_write();
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
     let mut freed = Vec::new();
     for i in entries {
-        let (view, generation) = views.list[i as usize].clone();
+        let (view, generation) = views.list.get(i as usize).unwrap().clone();
         // Entries freed through a view's other resource may hold another
         // view by now.
         if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
@@ -1363,7 +1568,8 @@ pub(crate) fn forget(resource: usize) {
         views.index.remove(&view);
         // mac: below the bits that say a record is no table entry
         // (`inline::GENERATIONS`; a billion releases of one entry away).
-        views.list[i as usize].1 = (generation.wrapping_add(1) & inline::GENERATIONS).max(1);
+        views.list.get_mut(i as usize).unwrap().1 =
+            (generation.wrapping_add(1) & inline::GENERATIONS).max(1);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
@@ -1527,6 +1733,49 @@ fn views_current_into(records: &[[u32; 3]], out: &mut Vec<bool>) {
                 views.list.get(i as usize).is_some_and(|(_, current)| *current == generation)
             }
     }));
+}
+
+/// mac (`crate::list::metal`, barriers by reach): the title memory (`[start, end)`, up to two ranges, `(0, 0)`
+/// for none) the view a descriptor slot's words (tag, index, generation) name is of. A slot that holds no view
+/// names none. `None`: it cannot be told (a record no longer current, a resource with no bound).
+#[cfg(any(windows, test))]
+pub(crate) fn view_ranges([tag, i, generation]: [u32; 3]) -> Option<([(u64, u64); 2], bool)> {
+    const NONE: (u64, u64) = (0, 0);
+    if tag != VIEW_TAG || (i == 0 && generation == 0) {
+        return Some(([NONE; 2], false));
+    }
+    // A buffer view's own bytes of its buffer (`whole`), as its description says; a texture's, all of it.
+    let part = |whole: (u64, u64), buffer: bool, desc: Option<&[u32; 10]>, unordered: bool| -> (u64, u64) {
+        let Some(d) = desc.filter(|_| buffer) else { return whole };
+        let (offset, size) = metal::buffer_range(d, unordered, whole.1 - whole.0);
+        let start = whole.0.saturating_add(offset).min(whole.1);
+        (start, start.saturating_add(size.max(1)).min(whole.1).max(start + 1))
+    };
+    // The ranges, and whether the view is one for unordered access.
+    let of = |view: &View| -> Option<([(u64, u64); 2], bool)> {
+        Some(match view {
+            View::Constant(address, bytes) => ([(*address, address.checked_add(u64::from(*bytes).max(1))?), NONE], false),
+            View::Shader(r, d) => ([part(crate::resource::byte_range(*r as This)?, crate::resource::buffer_bytes(*r as This).is_some(), d.as_ref(), false), NONE], false),
+            View::Unordered(r, counter, d) => (
+                [
+                    part(crate::resource::byte_range(*r as This)?, crate::resource::buffer_bytes(*r as This).is_some(), d.as_ref(), true),
+                    if *counter == 0 { NONE } else { crate::resource::byte_range(*counter as This)? },
+                ],
+                true,
+            ),
+            View::Placed(unordered, resource, desc) => {
+                let whole = crate::resource::words_byte_range(u64::from(desc[10]) | u64::from(desc[11]) << 32, resource)?;
+                let plain: [u32; 10] = desc[..10].try_into().ok()?;
+                ([part(whole, resource[0] == 1, Some(&plain), *unordered), NONE], *unordered)
+            }
+            View::Sampler(_) | View::ConsoleSampler(_) => ([NONE; 2], false),
+        })
+    };
+    if inline::kind(generation) != 0 {
+        return inline::view_of(i, generation).and_then(|v| of(&v));
+    }
+    let views = views_read();
+    views.list.get(i as usize).filter(|(_, current)| *current == generation).and_then(|(v, _)| of(v))
 }
 
 /// The view recorded at `handle`, if one is (and its resource is alive),
@@ -2149,6 +2398,7 @@ pub(crate) mod tests {
         (resource[1], resource[13]) = (0, 0);
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a72_0000 + k as u32);
         desc[3] = 0;
+        desc[12..16].fill(0);
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_2000_0000..0x6_3000_0000).contains(address),
             View::Placed(_, r, _) => *r == resource,
@@ -2391,6 +2641,27 @@ pub(crate) mod tests {
             let queued = reused.pending.lock().unwrap().as_slice() == [0];
             release(h);
             assert!(queued, "the descriptor write reached the heap at the reused address");
+        }
+    }
+
+    #[test]
+    fn view_list_and_index_span_multiple_slabs() {
+        let mut list = ViewList::new();
+        let mut index = ViewIndex::new();
+        let count = VIEW_SLAB_SIZE + 900;
+        for n in 0..count {
+            let v = View::Constant(0x1000 + (n as u64) * 256, 256);
+            list.push((v.clone(), 1));
+            index.insert(v, n as u32);
+        }
+        assert_eq!(list.len(), count);
+        assert_eq!(list.iter().count(), count);
+        for n in [0, VIEW_SLAB_SIZE - 1, VIEW_SLAB_SIZE, count - 1] {
+            let v = View::Constant(0x1000 + (n as u64) * 256, 256);
+            assert_eq!(index.get(&v), Some(&(n as u32)));
+            assert_eq!(list.get(n), Some(&(v.clone(), 1)));
+            assert_eq!(index.remove(&v), Some(n as u32));
+            assert_eq!(index.get(&v), None);
         }
     }
 }

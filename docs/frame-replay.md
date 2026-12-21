@@ -97,6 +97,40 @@ and a guard reference. Replay does not rerun MetalFX interpolation.
 Unsupported textures and captures over the 256 MiB texture budget are
 skipped. The extra copies and reference draws affect frame timing.
 
+## Capture one motion snapshot
+
+With MetalFX frame generation active on the rebuilt bridge, use a separate
+launch to capture the depth and motion snapshot used for interpolation.
+The feature is off by default. Set an existing absolute output directory
+outside the checkout and a positive 32-bit frame number.
+
+```sh
+export WINMAC_FRAME_DIR="$(mktemp -d)"
+export WINMAC_COMPUTE_AT=120
+```
+
+The presentation call for frame 119 opens the window for frame 120.
+The first eligible snapshot in that window consumes the request. The
+window follows presentation calls, so the number alone does not identify
+a displayed image. If the pass never runs, no file is written.
+
+Wait for `V2 saved` before reading the file. Existing files are preserved.
+Keep captures local and unset `WINMAC_COMPUTE_AT` before the next launch.
+
+```sh
+sample="$WINMAC_FRAME_DIR/frame-$WINMAC_COMPUTE_AT-motion.wmf2"
+tools/macos/frame-replay.sh inspect "$sample"
+tools/macos/frame-replay.sh replay "$sample" 3
+```
+
+The V2 file contains the active input rectangle, snapshot constants,
+dispatch dimensions and both output textures. Supported depth formats
+are R32Float, Depth32Float and Depth32Float_Stencil8 (depth plane only).
+Motion can be RG16Float, RG32Float or RGBA16Float. Both dimensions must
+be at most 4096 and the area at most 4,194,304 pixels. Extra encoder
+boundaries and GPU readbacks affect timing. Replay checks the snapshot
+kernel only and does not run the MetalFX interpolator.
+
 Run `tools/macos/tests/frame-replay.sh` on a compatible Mac with Python 3
 to check fixture generation, replay, reference mismatches and invalid inputs.
 

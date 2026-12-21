@@ -1,4 +1,4 @@
-//! Ported from LARP (github.com/larpcity/larp, GPL-3.0-or-later).
+//! Ported from earlier GPL-3.0-or-later projects (see NOTICE).
 //!
 //! Keyboard key caps, PlayStation symbols or Nintendo labels in place of the title's Xbox
 //! button pictures.
@@ -37,6 +37,8 @@ mod playstation;
 pub enum Style {
     /// Key caps of the keys the keyboard's stand-in gamepad binds.
     KeyCaps,
+    /// Keyboard labels for the front end, pause menu and map.
+    MenuKeys,
     /// A PlayStation pad's symbols, in the title's own button frames.
     PlayStation,
     /// Nintendo labels in the title's button frames.
@@ -56,6 +58,7 @@ impl Style {
     ) -> Result<Vec<u8>, Refusal> {
         match self {
             Self::KeyCaps => key_caps(movie, glyph),
+            Self::MenuKeys => key_caps_with_bound(movie, BOUND_KEYS.get().map(|(_, menu)| menu.as_slice()), glyph),
             Self::PlayStation => playstation::playstation(movie, glyph),
             Self::Nintendo => nintendo::nintendo(movie, glyph),
         }
@@ -251,7 +254,8 @@ pub fn use_printed_letters(printed: [u8; 26]) -> bool {
 
 /// The keys F1's MOUSE AND KEYBOARD binds to each control (`bindings.ini`),
 /// when it is on: the prompts show those in place of the stand-in pad's.
-static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
+type PromptKeys = Vec<(PadControl, Vec<u8>)>;
+static BOUND_KEYS: OnceLock<(PromptKeys, PromptKeys)> = OnceLock::new();
 
 /// The key that pushes both sticks for the hotwire (`spin`, V), when bound.
 static SPIN_KEY: OnceLock<u8> = OnceLock::new();
@@ -275,13 +279,13 @@ fn spin_label(number: u32) -> Option<&'static str> {
 /// when keys were given already. Right Stick directions explicitly left empty
 /// render as directional mouse-movement vector icons; any other control that
 /// none of its keys can name keeps its gamepad picture.
-pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
-    BOUND_KEYS.set(keys).is_ok()
+pub fn use_bound_keys(keys: PromptKeys, menu: PromptKeys) -> bool {
+    BOUND_KEYS.set((keys, menu)).is_ok()
 }
 
 #[cfg(test)]
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
+    labels_for(BOUND_KEYS.get().map(|(play, _)| play.as_slice()), controls)
 }
 
 /// The first virtual key bound to `control` that has a label; without custom
@@ -314,7 +318,7 @@ fn labels_for(
 }
 
 /// Both sticks pressed in (L3 + R3) where one key presses both (`focus`, bound under each stick): that key's
-/// label, one cap in place of the two sticks' own keys (Shift + N).
+/// label, one cap in place of the two sticks' own keys (Shift + C).
 fn both_sticks_key(bound: Option<&[(PadControl, Vec<u8>)]>, controls: &[PadControl]) -> Option<&'static str> {
     let ([PadControl::LeftStick, PadControl::RightStick] | [PadControl::RightStick, PadControl::LeftStick]) = controls else {
         return None;
@@ -985,7 +989,7 @@ pub(crate) fn key_caps(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
-    key_caps_with_bound(movie, BOUND_KEYS.get().map(Vec::as_slice), glyph)
+    key_caps_with_bound(movie, BOUND_KEYS.get().map(|(play, _)| play.as_slice()), glyph)
 }
 
 fn key_caps_with_bound(
@@ -1102,17 +1106,19 @@ pub(crate) fn alternate_platform(style: Option<Style>) -> &'static [u8] {
     match style {
         None => b"platform_xbox",
         Some(Style::KeyCaps) => b"platform_keys",
+        Some(Style::MenuKeys) => b"platform_menu",
         Some(Style::PlayStation) => b"platform_ps5x",
         Some(Style::Nintendo) => b"platform_nswx",
     }
 }
 
 /// The looks in the order of [`LOOK_MARKERS`].
-pub(crate) const LOOKS: [Option<Style>; 4] = [
+pub(crate) const LOOKS: [Option<Style>; 5] = [
     None,
     Some(Style::KeyCaps),
     Some(Style::PlayStation),
     Some(Style::Nintendo),
+    Some(Style::MenuKeys),
 ];
 
 /// The package prefix of the live icon classes, which show every look and
@@ -1121,18 +1127,19 @@ pub(crate) const LIVE_PLATFORM: &[u8] = b"platform_live";
 
 /// The class a live icon looks up each frame; the lookup hook answers it
 /// with the marker of the look picked now ([`LOOK_MARKERS`]).
-pub(crate) const LOOK_PROBE: &[u8] = b"larp_look.Current";
+pub(crate) const LOOK_PROBE: &[u8] = b"wm_look.Current";
 
 /// One empty class per look of [`LOOKS`], for the probe to answer with.
 pub(crate) const LOOK_MARKERS: [&[u8]; LOOKS.len()] = [
-    b"larp_look.L0",
-    b"larp_look.L1",
-    b"larp_look.L2",
-    b"larp_look.L3",
+    b"wm_look.L0",
+    b"wm_look.L1",
+    b"wm_look.L2",
+    b"wm_look.L3",
+    b"wm_look.L4",
 ];
 
 /// The base of the live icon classes.
-const LIVE_BASE: &[u8] = b"larp_live.LiveIcon";
+const LIVE_BASE: &[u8] = b"wm_live.LiveIcon";
 
 /// The class name of icon `number` under `platform`.
 pub(crate) fn icon_class(platform: &[u8], number: u32) -> Vec<u8> {
@@ -1177,9 +1184,9 @@ fn live_classes(
     }
     let base = abc.class_name(LIVE_BASE)?;
     let slots = std::array::from_fn::<_, { LOOKS.len() }, _>(|i| {
-        abc.qname(b"", format!("larpLook{i}").as_bytes())
+        abc.qname(b"", format!("wmLook{i}").as_bytes())
     });
-    let frame = abc.qname(b"", b"larpFrame");
+    let frame = abc.qname(b"", b"wmFrame");
     let add_child = abc.qname(b"", b"addChild");
     let remove_children = abc.qname(b"", b"removeChildren");
     let add_listener = abc.qname(b"", b"addEventListener");
@@ -1190,7 +1197,7 @@ fn live_classes(
     let probe = abc.string(LOOK_PROBE);
     let visible = abc.qname(b"", b"visible");
 
-    // constructor(xbox, keys, playstation, nintendo): one instance each, added as
+    // constructor(xbox, keys, playstation, nintendo, menu): one instance each, added as
     // children; the frame handler run now and on every frame (a weak
     // listener, so the icon is not kept alive by it).
     let mut code = Code::new()
@@ -1228,7 +1235,7 @@ fn live_classes(
         locals: LOOKS.len() as u32 + 1,
         code,
     };
-    // larpFrame(event): the look picked now is the marker the probe gives;
+    // wmFrame(event): the look picked now is the marker the probe gives;
     // each look's instance is visible when it is that look's, the Xbox one
     // also when the probe gives no alternate marker.
     let mut code = Code::new()
@@ -2045,8 +2052,8 @@ mod tests {
         assert!(exported.iter().all(|look| look.numbers & (1 << 30) != 0));
         assert!(
             combined
-                .windows(b"LarpStored_Main_Button_30".len())
-                .any(|s| s == b"LarpStored_Main_Button_30"),
+                .windows(b"WmStored_Main_Button_30".len())
+                .any(|s| s == b"WmStored_Main_Button_30"),
             "old AS3 definition moved aside"
         );
         for (id, class) in original.classes().unwrap() {
@@ -2068,7 +2075,7 @@ mod tests {
         );
 
         // The replacement definitions include both dynamic-lookup and
-        // original-linkage classes, sharing the same four-style base.
+        // original-linkage classes, sharing the same live base.
         let classes = super::LOOKS.map(|style| icon_class(super::alternate_platform(style), 30));
         let mut abc = Abc::new();
         live_classes(
@@ -2083,8 +2090,8 @@ mod tests {
             b"platform_live.input_icons",
             b"removeChildren",
             b"enterFrame",
-            b"larp_look.Current",
-            b"larpLook3",
+            b"wm_look.Current",
+            b"wmLook4",
         ] {
             assert!(
                 body.windows(word.len()).any(|s| s == word),

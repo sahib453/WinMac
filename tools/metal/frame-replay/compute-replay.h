@@ -12,6 +12,9 @@ static id<MTLLibrary> v2Library(id<MTLDevice> gpu, NSString *kernel)
         options.mathMode = MTLMathModeSafe;
         options.preprocessorMacros = @{@"GRID_WIDTH":@96, @"GRID_HEIGHT":@54};
         source = lightingSource;
+    } else if ([NSProcessInfo.processInfo.environment[@"WINMAC_METALFX_FG_TILED"] isEqual:@"1"]) {
+        options = [MTLCompileOptions new];
+        options.preprocessorMacros = @{@"FG_TILED": @1};
     }
     NSError *error = nil;
     id<MTLLibrary> library = [gpu newLibraryWithSource:source options:options error:&error];
