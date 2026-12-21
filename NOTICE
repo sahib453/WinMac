@@ -19,12 +19,6 @@ release carries no change to their licence.
 
 Included third-party material
 -----------------------------
-- Eight compute helpers and 64 tracing shaders with their binding files and
-  shared shadow include in shaders/replace/ by skuza-oss and upstream contributors
-  (GPL-3.0-or-later), adapted for WinMac on 2026-12-13. Source revision
-  b41937665944205050d39aca516887a53b2796c9 (https://github.com/skuza-oss).
-  WinMac adapted the view heap limits and slots to Metal, added source
-  notices and normalized whitespace. See shaders/replace/README.md.
 - crates/winmac-shader/src/gfx10/opcodes.rs: opcode table derived from Mesa
   (MIT licence, notice kept in the file).
 - crates/winmac-formats/src/texture.rs: tiling rules derived from AMD addrlib
@@ -33,6 +27,14 @@ Included third-party material
   UwUCammie against Wine 11.22 (LGPL-2.1-or-later, as Wine). The other
   patches in tools/macos/patches apply to CodeWeavers' CrossOver Wine source
   and share its licence.
+
+Fetched at setup, not included
+------------------------------
+- tools/macos/fetch-arm64-loader.sh downloads the signed native ARM64 Wine
+  loader (wine.app) of the MetalSharp Wine release it names, for the optional
+  native ARM64 setup. The loader is Wine's (LGPL-2.1-or-later); that project's
+  own material is AGPL-3.0. It is used as published, signature included, and
+  is not part of this repository or of WinMac's releases.
 
 No game files
 -------------

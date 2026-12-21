@@ -24,7 +24,8 @@ printf '#!/bin/sh\necho "$0"\n' > "$prefix/bin/wine"
 chmod +x "$tmp/bin/"* "$prefix/bin/wine"
 
 launch() {
-    env -i HOME="$tmp" PATH="$tmp/bin:/usr/bin:/bin" WINE="${1:-}" sh "$launcher" --version
+    env -i HOME="$tmp" PATH="$tmp/bin:/usr/bin:/bin" WINMAC_SAVES_FOLDER=0 \
+        WINMAC_WINE_ARM64="${2:-0}" WINE="${1:-}" sh "$launcher" --version
 }
 reject() {
     rm -f "$tmp/built"
@@ -44,6 +45,12 @@ ln -s "$tmp/mock-ntdll" "$unix/ntdll.so"
 ln -s "$tmp/old location/target" "$cache"
 # A moved checkout with a complete local install still works.
 test "$(launch)" = "$prefix/bin/wine"
+chmod 000 "$tmp/mock-ntdll"
+if [ ! -r "$tmp/mock-ntdll" ]; then
+    reject "$unix/ntdll.so"
+    grep -Fq 'missing, unreadable or empty' "$tmp/log"
+fi
+chmod 600 "$tmp/mock-ntdll"
 rm "$tmp/mock-ntdll"
 reject "$unix/ntdll.so"
 grep -Fq '.winmac-patches' "$tmp/log"
@@ -56,6 +63,16 @@ mv "$repo/target" "$tmp/External Disk"
 reject "$cache"
 grep -Fq "old location/target" "$tmp/log"
 test -L "$cache"
+# A dangling Rosetta cache must not interfere with native Wine selection.
+arm="$repo/target/wine-arm64"
+app="$arm/lib/wine/aarch64-unix/wine.app/Contents/MacOS"
+mkdir -p "$arm/bin" "$app" "$arm/lib/external/D3DMetal.framework"
+cp "$tmp/External Disk/wine-cx/bin/wine" "$arm/bin/wine"
+ln -s "$arm/bin/wine" "$app/wine"
+printf '#!/bin/sh\necho arm64\n' > "$tmp/bin/file"
+chmod +x "$tmp/bin/file"
+test "$(launch '' 1)" = "$arm/bin/wine"
+rm "$tmp/bin/file"
 rm "$cache"
 ln -s "$tmp/External Disk" "$cache"
 reject 'ntdll.so'
