@@ -454,11 +454,17 @@ if [ "${1:-}" = run ] && [ "${2:-}" = --execute ] && [ "${WINMAC_GPU:-}" = metal
     esac
 fi
 ensure_windows_build
+_winmac_command="${1:-} ${2:-}"
 set --  "$WINE" "$target_dir/$TARGET/release/winmac.exe" "$@"
 if [ "${WINMAC_METAL:-0}" = 1 ]; then
     cargo build --quiet --release -p winmac-metal-host --target x86_64-apple-darwin
     export WINMAC_METAL_BOX="$target_dir/metal-box.txt"
     rm -f "$WINMAC_METAL_BOX" "${WINMAC_METAL_BOX%.txt}.claimed"
     set -- /usr/bin/env DYLD_INSERT_LIBRARIES="$target_dir/x86_64-apple-darwin/release/libwinmac_metal_host.dylib" "$@"
+fi
+# WINMAC_GAME_MODE_LOG=1: macOS Game Mode in the run's log. The exec below keeps this process id, so the helper ends
+# with the game; started from a subshell, it is not a child of Wine.
+if [ "${WINMAC_GAME_MODE_LOG:-0}" = 1 ] && [ "$_winmac_command" = "run --execute" ]; then
+    (sh "$ROOT/tools/macos/game-mode-log.sh" "$$" </dev/null >&2 &)
 fi
 exec "$@"
