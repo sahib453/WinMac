@@ -78,8 +78,8 @@ impl Op {
 pub(crate) enum Sym {
     Unknown,
     K(u32),
-    /// The lane's own value of a VGPR value from before the section.
-    Own(Value),
+    /// A VGPR from before the section and the lane it came from.
+    Input(Value, u32),
     /// A uniform value from before the section.
     Uni(Value),
     /// `op` over `lanes` of `mask ? src : ident` (`op` none: one lane).
@@ -422,7 +422,7 @@ fn simulate(insts: &[Inst], wave: u32, saved: (Value, Value)) -> HashMap<Value, 
                     Some(x) => vec
                         .get(&x)
                         .cloned()
-                        .unwrap_or_else(|| (0..wave).map(|_| Sym::Own(x)).collect()),
+                        .unwrap_or_else(|| (0..wave).map(|l| Sym::Input(x, l)).collect()),
                     None => one(Sym::Unknown),
                 },
                 Operand::Scalar { code, .. } if code != NULL => match inst.read(Reg::S(code)) {
@@ -645,13 +645,16 @@ fn simulate(insts: &[Inst], wave: u32, saved: (Value, Value)) -> HashMap<Value, 
                 let b = src(1).unwrap_or_default();
                 (0..wave as usize)
                     .map(|l| match (a[l], b.get(l).copied(), mask) {
-                        (Sym::K(ident), Some(Sym::Own(x)), Some(m)) => Sym::Red {
-                            op: None,
-                            src: x,
-                            mask: m,
-                            ident,
-                            lanes: 1 << l,
-                        },
+                        // The mask tests this lane, not the source of a shuffle.
+                        (Sym::K(ident), Some(Sym::Input(x, from)), Some(m)) if from as usize == l => {
+                            Sym::Red {
+                                op: None,
+                                src: x,
+                                mask: m,
+                                ident,
+                                lanes: 1 << l,
+                            }
+                        }
                         _ => Sym::Unknown,
                     })
                     .collect()
@@ -779,7 +782,7 @@ fn shapes(
     let mut out = HashMap::new();
     let single = |s: Sym| match s {
         Sym::K(k) => Some(Shape::K(k)),
-        Sym::Own(x) | Sym::Uni(x) => Some(Shape::Value(x)),
+        Sym::Uni(x) => Some(Shape::Value(x)),
         Sym::Red {
             op: Some(op),
             src,
@@ -819,6 +822,13 @@ fn shapes(
 
 fn per_lane(lanes: &[Sym], all: u64) -> Option<Shape> {
     let first = lanes[0];
+    if let Sym::Input(x, _) = first {
+        return lanes
+            .iter()
+            .enumerate()
+            .all(|(l, &s)| s == Sym::Input(x, l as u32))
+            .then_some(Shape::Value(x));
+    }
     let own = |l: usize, s: Sym| match s {
         Sym::Red {
             op: None,
@@ -837,7 +847,7 @@ fn per_lane(lanes: &[Sym], all: u64) -> Option<Shape> {
     if lanes.iter().all(|&s| s == first) {
         return match first {
             Sym::K(k) => Some(Shape::K(k)),
-            Sym::Uni(x) | Sym::Own(x) => Some(Shape::Value(x)),
+            Sym::Uni(x) => Some(Shape::Value(x)),
             Sym::Red {
                 op: Some(op),
                 src,
@@ -1131,6 +1141,27 @@ mod tests {
             );
             assert_eq!(sec.shapes.get(&v4_val), None);
         }
+    }
+
+    #[test]
+    fn a_lane_read_and_its_broadcast_are_not_each_lanes_input() {
+        let mut words = vec![
+            sop1(0, 0x25, 193), // s_or_saveexec_b64 s[0:1], -1
+            vop1(1, 1, 256),   // v_mov_b32 v1, v0
+        ];
+        words.extend(vop3(2, 0x360, 256, 128, 0)); // v_readlane_b32 s2, v0, 0
+        words.push(vop1(2, 1, 2)); // v_mov_b32 v2, s2
+        words.push(sop1(EXEC, 0x04, 0));
+        let p = build(&words, true);
+        let insts = &p.blocks[0].insts;
+        let shapes = &sections(&p, 0)[&0].shapes;
+        let input = insts[1].read(Reg::V(0)).unwrap();
+        assert_eq!(
+            shapes.get(&insts[1].write(Reg::V(1)).unwrap()),
+            Some(&Shape::Value(input))
+        );
+        assert!(!shapes.contains_key(&insts[2].write(Reg::S(2)).unwrap()));
+        assert!(!shapes.contains_key(&insts[3].write(Reg::V(2)).unwrap()));
     }
 
     #[test]
