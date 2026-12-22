@@ -20,8 +20,12 @@ PATCHES=("${0:A:h}"/patches/*.patch(N))
 # the game no input. It changes the stamp, so setup.sh rebuilds winebus; a Wine
 # source tree already patched with it needs `rm -rf target/crossover` to drop it.
 [[ ${WINMAC_WINE_XBOX_BLE:-0} == 1 ]] && PATCHES+=("${0:A:h}"/patches-optional/winebus-xbox-ble.patch)
-# Include SDL2 so setup.sh upgrades Wine installs built without it.
-stamp() { { cat "${PATCHES[@]}" /dev/null; print 'with SDL2'; } | shasum -a 256 | cut -c1-64; }
+# SDL2 is a dependency library rather than a Wine source patch, but its patch
+# set changes the libSDL2 dylib copied into the Wine install.
+SDL_PATCHES=("$ROOT"/tools/macos/patches-sdl/*.patch(N))
+# Include SDL2 so setup.sh upgrades Wine installs built without it, and include
+# the SDL2 patches so a changed library is refreshed and reinstalled.
+stamp() { { cat "${PATCHES[@]}" /dev/null; print 'with SDL2'; cat "${SDL_PATCHES[@]}" /dev/null; } | shasum -a 256 | cut -c1-64; }
 if [[ ${1-} == --stamp ]]; then stamp; exit 0; fi
 DEPS_REAL="${DEPS:?set DEPS to an x86_64 prefix with FreeType, GnuTLS and SDL2}"
 # Wine's build splits flags at spaces, and both the project and the deps
@@ -33,20 +37,27 @@ ln -sfn "$ROOT/target" "$ALIAS/target"
 # The deps are copied, and each library's recorded path is pointed at the
 # copy, because a prefix built elsewhere may record a folder that is gone.
 DEPS="$ALIAS/target/deps"
-# Refresh a dependency copy made before SDL2 was added.
-if [[ ! -f $DEPS/.relinked || ! -f $DEPS/lib/libSDL2-2.0.0.dylib ]]; then
-  rm -rf "$DEPS"
-  ditto "$DEPS_REAL" "$DEPS"
-  for lib in "$DEPS"/lib/*.dylib(.N); do
-    old_dir="$(otool -D "$lib" | sed -n 2p)"
-    old_dir="${old_dir:h}"
-    install_name_tool -id "$DEPS/lib/${lib:t}" "$lib" 2> /dev/null
-    for ref in $(otool -L "$lib" | awk 'NR > 2 {print $1}' | grep -F "$old_dir/" || true); do
-      install_name_tool -change "$ref" "$DEPS/lib/${ref:t}" "$lib" 2> /dev/null
+deps_stamp() { shasum -a 256 "$DEPS_REAL/lib/libSDL2-2.0.0.dylib" 2> /dev/null | cut -d' ' -f1; }
+# Refresh a dependency copy made before SDL2 was added, or after SDL2 was
+# rebuilt (build-deps.sh rewrites the dylib in DEPS_REAL).
+if [[ ! -f $DEPS/lib/libSDL2-2.0.0.dylib || ! -f $DEPS/.relinked ||
+      "$(cat "$DEPS/.relinked" 2> /dev/null)" != "$(deps_stamp)" ]]; then
+  if [[ $DEPS_REAL -ef $DEPS ]]; then
+    [[ -f $DEPS/lib/libSDL2-2.0.0.dylib ]] && deps_stamp > "$DEPS/.relinked"
+  else
+    rm -rf "$DEPS"
+    ditto "$DEPS_REAL" "$DEPS"
+    for lib in "$DEPS"/lib/*.dylib(.N); do
+      old_dir="$(otool -D "$lib" | sed -n 2p)"
+      old_dir="${old_dir:h}"
+      install_name_tool -id "$DEPS/lib/${lib:t}" "$lib" 2> /dev/null
+      for ref in $(otool -L "$lib" | awk 'NR > 2 {print $1}' | grep -F "$old_dir/" || true); do
+        install_name_tool -change "$ref" "$DEPS/lib/${ref:t}" "$lib" 2> /dev/null
+      done
+      codesign -f -s - "$lib" 2> /dev/null || true
     done
-    codesign -f -s - "$lib" 2> /dev/null || true
-  done
-  touch "$DEPS/.relinked"
+    deps_stamp > "$DEPS/.relinked"
+  fi
 fi
 [[ -f $DEPS/lib/libSDL2-2.0.0.dylib ]] || { echo "$DEPS_REAL has no SDL2: build it with tools/macos/build-deps.sh" >&2; exit 1; }
 WORK="$ALIAS/target/crossover"
@@ -98,15 +109,39 @@ if [[ -x $PREFIX/bin/wine ]]; then
   (( ${#outside} == 0 )) || { echo "the patches change ${outside[*]}: remove $PREFIX and build Wine again" >&2; exit 1; }
 fi
 
-# Each patch goes in once: one that already reverses cleanly is in. A patch
-# is applied only after a dry run shows all of it applies, and one that
-# neither applies nor reverses stops the build.
-for p in $PATCHES; do
-  patch -d "$SRC" -p1 -R -f -s --dry-run < "$p" > /dev/null 2>&1 && continue
-  patch -d "$SRC" -p1 -f -s --dry-run < "$p" > /dev/null 2>&1 || { echo "${p:t} does not apply to CrossOver $VERSION" >&2; exit 1; }
-  echo "applying ${p:t}"
-  patch -d "$SRC" -p1 -f -s < "$p"
+# Each patch goes in once. Some patches overlap (the CoreAudio patches all edit
+# coreaudio.c), and a later patch can change the context an earlier patch needs
+# to reverse, so test and apply on a scratch copy of the files they touch:
+# reverse whichever patches are present from last to first to recover the
+# baseline, then apply all of them in order. Source files are replaced only if
+# the result differs. A patch that neither reverses nor applies stops the build.
+patch_files=($(grep -h '^+++ ' "${PATCHES[@]}" /dev/null | awk '{sub(/^b\//, "", $2); print $2}' | sort -u))
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/winmac-wine-patches.XXXXXX")"
+trap 'rm -rf "$scratch"' EXIT
+for f in $patch_files; do
+  mkdir -p "$scratch/${f:h}"
+  cp -p "$SRC/$f" "$scratch/$f"
 done
+for (( i=${#PATCHES[@]}; i>=1; i-- )); do
+  p="${PATCHES[i]}"
+  if patch -d "$scratch" -p1 -R -f -s --dry-run < "$p" > /dev/null 2>&1; then
+    patch -d "$scratch" -p1 -R -f -s < "$p"
+  elif ! patch -d "$scratch" -p1 -f -s --dry-run < "$p" > /dev/null 2>&1; then
+    echo "${p:t} does not apply to CrossOver $VERSION" >&2
+    exit 1
+  fi
+done
+for p in $PATCHES; do
+  patch -d "$scratch" -p1 -f -s --dry-run < "$p" > /dev/null 2>&1 || { echo "${p:t} does not apply to CrossOver $VERSION" >&2; exit 1; }
+  patch -d "$scratch" -p1 -f -s < "$p"
+done
+for f in $patch_files; do
+  if ! cmp -s "$scratch/$f" "$SRC/$f"; then
+    echo "patching $f"
+    cp -p "$scratch/$f" "$SRC/$f"
+  fi
+done
+rm -rf "$scratch"
 
 cd "$OBJ"
 # Reconfigure a cached build that was made without SDL2.

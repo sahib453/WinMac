@@ -663,7 +663,9 @@ WINEPREFIX=<the title's prefix> target/wine-cx/bin/wine reg add \
 
 With `DisableHidraw` = 1 and SDL2 2.32.10 in Wine's HID bus, a DualShock 4 (054C:09CC) shows `creating non-hidraw device 054c:09cc` in a `WINEDEBUG=+hid` trace, is connected in XInput slot 0 on the USB cable, and moves the player character and the camera in play over Bluetooth. A DualSense (054C:0CE6) works the same way on an M4 Max. Rumble on PlayStation pads is not tested.
 
-The build stamp includes SDL2, so setup upgrades existing installs once. Wine's configure must find SDL2 or the build stops. The shared library is installed with `install` rather than overwritten in place, so Rosetta does not keep an old cached code signature.
+`tools/macos/winmac.sh` exports `SDL_JOYSTICK_HIDAPI_PS4_RUMBLE=0` by default. Wine's HID bus turns SDL's PS4 rumble on over Bluetooth (`bus_sdl.c`, "CW HACK 19629"). Upstream SDL 2.32.10 still enables enhanced report mode from Bluetooth state packets and sends output reports when opening a pad, changing mode and as a keep-alive. Those output reports can block in `IOHIDDeviceSetReport` while SDL holds the device lock, so its update loop skips the pad and input stops with no disconnect. `tools/macos/build-deps.sh` applies `tools/macos/patches-sdl/sdl-hidapi-ps4-bluetooth-output.patch`: when the hint is unset or `0`, a Bluetooth DualShock 4 does not enter enhanced mode and SDL sends it no output reports, while incoming state reports are parsed as before. Set `SDL_JOYSTICK_HIDAPI_PS4_RUMBLE=1` to opt back in (Wine's PS4 rumble is separate from `WINMAC_PAD_RUMBLE`, which stays `0` by default).
+
+The build stamp includes the SDL2 patch set, and Wine's stamp includes it too, so `./setup.sh` rebuilds and reinstalls SDL2 and Wine's HID bus when a patch changes. Wine's configure must find SDL2 or the build stops. The shared library is installed with `install` rather than overwritten in place, so Rosetta does not keep an old cached code signature.
 
 ## CrossOver's Wine is patched
 
@@ -736,7 +738,7 @@ starvation, not a count of audible glitches or CoreAudio underruns.
 
 ### Rebuilding after a patch changes
 
-`./setup.sh` compares a stamp of the patches with `target/wine-cx/.winmac-patches`. A Wine built before a patch was added or changed, or before SDL2 support, gets only its server, `ntdll.so` (ntdll's Unix library), `winebus.so` (the HID bus) and `winecoreaudio.so` (the CoreAudio driver) rebuilt and installed, which takes a few minutes, because `make install` would put Wine's own DLLs back over D3DMetal's, and D3DMetal replaces none of those four. A patch that changes anything outside `server/`, `dlls/ntdll/unix/` and `dlls/winecoreaudio.drv/coreaudio.c` needs a new Wine: remove `target/wine-cx` and run `./setup.sh` again.
+`./setup.sh` compares a stamp of the patches and the SDL2 patches with `target/wine-cx/.winmac-patches`. A Wine built before a patch was added or changed, or before SDL2 support, gets only its server, `ntdll.so` (ntdll's Unix library), `winebus.so` (the HID bus) and `winecoreaudio.so` (the CoreAudio driver) rebuilt and installed, which takes a few minutes, because `make install` would put Wine's own DLLs back over D3DMetal's, and D3DMetal replaces none of those four. A patch that changes anything outside `server/`, `dlls/ntdll/unix/` and `dlls/winecoreaudio.drv/coreaudio.c` needs a new Wine: remove `target/wine-cx` and run `./setup.sh` again.
 
 `tools/macos/patches-optional` holds patches applied only on request (`WINMAC_WINE_XBOX_BLE=1`, below).
 

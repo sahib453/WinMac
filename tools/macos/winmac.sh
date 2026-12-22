@@ -282,6 +282,15 @@ export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b${W
 case "${WINMAC_CACHE_DIR:-}" in
     /*) export WINMAC_CACHE_DIR="Z:$(printf '%s' "$WINMAC_CACHE_DIR" | tr '/' '\\')" ;;
 esac
+# Bluetooth DualShock 4: Wine enables SDL's PS4 rumble over Bluetooth ("CW HACK
+# 19629" in CrossOver's bus_sdl.c). SDL's output writes at open, mode changes
+# and its keep-alive can block in IOHIDDeviceSetReport while holding the device
+# lock, stopping input updates with no disconnect. With
+# patches-sdl/sdl-hidapi-ps4-bluetooth-output.patch applied to SDL2,
+# SDL_JOYSTICK_HIDAPI_PS4_RUMBLE=0 keeps a Bluetooth pad out of enhanced mode
+# and sends it no output reports. The title's rumble is already off unless
+# WINMAC_PAD_RUMBLE=1. Set this variable to 1 in the environment to opt back in.
+export SDL_JOYSTICK_HIDAPI_PS4_RUMBLE="${SDL_JOYSTICK_HIDAPI_PS4_RUMBLE:-0}"
 # Wine prefers raw HID for Sony pads, hiding them from XInput. Use SDL in our
 # dedicated play prefix only. Respect an existing explicit choice (including 0).
 if [ "$WINEPREFIX" = "$ROOT/target/wineprefix-play" ] &&

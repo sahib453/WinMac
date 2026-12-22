@@ -13,7 +13,18 @@ JOBS="$(sysctl -n hw.ncpu)"
 . "${0:A:h}/native-build-tools.sh"
 x86() { arch -x86_64 /usr/bin/env PATH="$NATIVE_TOOLS:$BREW/opt/bison/bin:$BREW/opt/flex/bin:$BREW/bin:/usr/bin:/bin:/usr/sbin:/sbin" "$@"; }
 
-if [[ -f $PREFIX/lib/libgnutls.30.dylib && -f $PREFIX/lib/libfreetype.6.dylib && -f $PREFIX/lib/libSDL2-2.0.0.dylib ]]; then
+# SDL2 gets a small source patch. Its stamp is checked
+# separately from Wine's so a patch change rebuilds and reinstalls only SDL2.
+SDL_PATCHES=("${0:A:h}"/patches-sdl/*.patch(N))
+sdl_stamp() {
+  { print 'SDL2-2.32.10'; cat "${SDL_PATCHES[@]}" /dev/null; } | shasum -a 256 | cut -c1-64
+}
+sdl_current() {
+  [[ -f $PREFIX/lib/libSDL2-2.0.0.dylib && -f $PREFIX/.sdl2-patches ]] &&
+    [[ "$(cat "$PREFIX/.sdl2-patches")" == "$(sdl_stamp)" ]]
+}
+
+if [[ -f $PREFIX/lib/libgnutls.30.dylib && -f $PREFIX/lib/libfreetype.6.dylib ]] && sdl_current; then
   echo "libraries already built"
   exit 0
 fi
@@ -44,28 +55,41 @@ for entry in $DEPS; do
   (( ok )) || { echo "could not download $name from any mirror" >&2; exit 1; }
   tar -xf "$file" -C "$WORK"
 done
+# Each SDL2 patch goes in once: one that already reverses cleanly is in. A
+# patch is applied only after a dry run shows all of it applies, and one that
+# neither applies nor reverses stops the build.
+for p in $SDL_PATCHES; do
+  patch -d "$WORK/SDL2-2.32.10" -p1 -R -f -s --dry-run < "$p" > /dev/null 2>&1 && continue
+  patch -d "$WORK/SDL2-2.32.10" -p1 -f -s --dry-run < "$p" > /dev/null 2>&1 || { echo "${p:t} does not apply to SDL2 2.32.10" >&2; exit 1; }
+  echo "applying ${p:t} to SDL2"
+  patch -d "$WORK/SDL2-2.32.10" -p1 -f -s < "$p"
+done
 
 common=(--host=x86_64-apple-darwin --build=aarch64-apple-darwin --prefix="$PREFIX")
 export CC="clang -arch x86_64" CXX="clang++ -arch x86_64"
 export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" CPPFLAGS="-I$PREFIX/include" LDFLAGS="-L$PREFIX/lib"
-# build <library it installs> <source folder> <configure options>. A library
-# already in the prefix is kept, so a prefix from before a library was added
-# gets only that one built.
+# build <library it installs> <source folder> <force 0/1> <configure options>.
+# A library already in the prefix is kept unless forced, so a prefix from
+# before a library was added gets only that one built.
 build() {
-  local lib="$1" dir="$WORK/$2"; shift 2
-  [[ -f $PREFIX/lib/$lib ]] && return
+  local lib="$1" dir="$WORK/$2" force="${3:-0}"; shift 3
+  [[ -f $PREFIX/lib/$lib && $force == 0 ]] && return
   echo "building ${dir:t}"
   ( cd "$dir" && CONFIG_SITE=/dev/null x86 ./configure "${common[@]}" "$@" > configure.log 2>&1 \
+      && { if (( force )); then x86 make clean > clean.log 2>&1 || true; fi; } \
       && x86 make -j"$JOBS" > make.log 2>&1 && x86 make install > install.log 2>&1 ) \
     || { echo "building ${dir:t} failed, see the logs in $dir" >&2; exit 1; }
 }
-build libgmp.10.dylib gmp-6.3.0 --disable-assembly --enable-shared --enable-static
-build libnettle.8.dylib nettle-3.10 --disable-documentation --disable-assembler --enable-shared --enable-static
-build libgnutls.30.dylib gnutls-3.8.13 --with-included-libtasn1 --with-included-unistring --without-p11-kit \
+build libgmp.10.dylib gmp-6.3.0 0 --disable-assembly --enable-shared --enable-static
+build libnettle.8.dylib nettle-3.10 0 --disable-documentation --disable-assembler --enable-shared --enable-static
+build libgnutls.30.dylib gnutls-3.8.13 0 --with-included-libtasn1 --with-included-unistring --without-p11-kit \
   --disable-doc --disable-tests --disable-tools --without-idn --without-brotli --without-zstd \
   --disable-guile --disable-cxx --disable-nls --disable-libdane --disable-openssl-compatibility \
   --disable-hardware-acceleration --enable-shared --enable-static=no
-build libfreetype.6.dylib freetype-2.14.3 --without-harfbuzz --without-png --without-bzip2 --without-brotli
+build libfreetype.6.dylib freetype-2.14.3 0 --without-harfbuzz --without-png --without-bzip2 --without-brotli
 # Wine's HID bus uses only SDL's game controller, joystick and haptic parts.
-build libSDL2-2.0.0.dylib SDL2-2.32.10 --disable-audio --disable-video --disable-render
+if ! sdl_current; then
+  build libSDL2-2.0.0.dylib SDL2-2.32.10 1 --disable-audio --disable-video --disable-render
+  echo "$(sdl_stamp)" > "$PREFIX/.sdl2-patches"
+fi
 echo "libraries installed in $PREFIX"

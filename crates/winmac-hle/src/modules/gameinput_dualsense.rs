@@ -1,5 +1,7 @@
-//! One native DualSense takes over all host slots while present. Wine's SDL
-//! pad can occupy any slot, so merging XInput here can count the pad twice.
+//! One native GameController pad (DualShock 4 or DualSense) takes over all
+//! host slots while present. Wine's SDL pad can occupy any slot, so merging
+//! XInput here can count the pad twice. Enabled by default; set
+//! WINMAC_DUALSENSE=0 to use Wine's SDL/XInput path.
 use super::PadState;
 use winmac_gpu::dualsense::Sample;
 
@@ -7,7 +9,7 @@ use winmac_gpu::dualsense::Sample;
 pub(super) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("WINMAC_DUALSENSE").as_deref() == Ok("1")
+        std::env::var("WINMAC_DUALSENSE").as_deref() != Ok("0")
             && std::env::var("WINMAC_HOST_PADS").as_deref() != Ok("0")
     })
 }
