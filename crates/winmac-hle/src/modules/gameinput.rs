@@ -63,6 +63,8 @@ pub fn bound_keys() -> Option<KeyboardLabels> {
         let bindings = bind::load();
         let mouse = mouse_pad_enabled();
         KeyboardLabels {
+            right_drag: bindings.keys("right_stick_drag").iter().copied().filter(|_| context_prompts())
+                .find(|key| mouse || !matches!(*key, 1 | 2 | 4 | 5 | 6)),
             play: prompt_keys(&bindings, Style::KeyCaps, mouse),
             menu: prompt_keys(&bindings, Style::MenuKeys, mouse),
             drive: prompt_keys(&bindings, Style::DriveKeys, mouse),

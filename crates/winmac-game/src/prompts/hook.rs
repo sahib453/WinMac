@@ -717,6 +717,47 @@ fn live_names() -> &'static [Box<[u8]>] {
     })
 }
 
+// The four live clips can run in any order. Keep companion probes for
+// a few frames, never for the whole session like the first-use log.
+#[derive(Default)]
+struct GaugeGroup {
+    seen: [AtomicU64; 3],
+}
+
+impl GaugeGroup {
+    fn select(&self, index: usize, style: Option<Style>, now: u64) -> Option<Style> {
+        if let Some(slot) = self.seen.get(index) {
+            slot.store(now, Ordering::Relaxed);
+            return style;
+        }
+        if !matches!(style, Some(Style::KeyCaps | Style::DriveKeys | Style::FlightKeys | Style::MenuKeys)) {
+            return style;
+        }
+        let paired = self.seen.iter().all(|slot| {
+            let at = slot.load(Ordering::Relaxed);
+            at != 0 && now.saturating_sub(at) <= 250
+        });
+        Some(if paired { Style::DriveKeys } else { Style::KeyCaps })
+    }
+}
+
+#[test]
+fn single_gauge_recovers_after_paired_sticks() {
+    let group = GaugeGroup::default();
+    let drag = Some(Style::KeyCaps);
+    let spin = Some(Style::DriveKeys);
+    assert_eq!(group.select(3, spin, 1), drag);
+    group.select(0, drag, 2);
+    group.select(2, drag, 3);
+    assert_eq!(group.select(3, drag, 4), drag);
+    group.select(1, drag, 5);
+    assert_eq!(group.select(3, drag, 45), spin);
+    for pad in [None, Some(Style::PlayStation), Some(Style::Nintendo)] {
+        assert_eq!(group.select(3, pad, 46), pad);
+    }
+    assert_eq!(group.select(3, spin, 300), drag);
+}
+
 /// The class to look up in place of `name`: an icon class of the title's
 /// becomes that icon's live class, which shows every look, when every icon
 /// movie served exports it; the live icons' probe becomes the marker of the
@@ -724,6 +765,14 @@ fn live_names() -> &'static [Box<[u8]>] {
 fn redirected(name: &[u8]) -> Option<&'static [u8]> {
     if name == LOOK_PROBE {
         return Some(LOOK_MARKERS[look_index(pick())]);
+    }
+    if name.starts_with(b"wm_look.") {
+        let index = super::GAUGE_PROBES.iter().position(|(_, probe)| *probe == name)?;
+        static GROUP: OnceLock<GaugeGroup> = OnceLock::new();
+        static START: OnceLock<std::time::Instant> = OnceLock::new();
+        let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+        let style = GROUP.get_or_init(GaugeGroup::default).select(index, pick(), now);
+        return Some(LOOK_MARKERS[look_index(style)]);
     }
     name.strip_prefix(ICON_CLASS)?;
     let number = icon_number(name).filter(|&number| number < u64::BITS)?;
