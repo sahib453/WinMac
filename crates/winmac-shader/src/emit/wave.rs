@@ -159,35 +159,41 @@ pub(crate) fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
             Fields::Sop {
                 dst: Some(Operand::Scalar { code, .. }),
                 ..
-            } if start => inst.write(Reg::S(*code)),
+            } if start => mask_pair(wave, *code, |r| inst.write(r)).map(|pair| (*code, pair)),
             _ => None,
         };
-        let Some(saved) = saved else {
+        let Some((code, saved)) = saved else {
             i += 1;
             continue;
         };
+        // A split restore still ends the search, but cannot justify
+        // simulating this section. Keep looking for later sections.
         let end = (i + 1..insts.len()).find(|&j| {
             insts[j].write(Reg::S(EXEC)).is_some()
-                && insts[j].read(Reg::S(saved_code(inst))) == Some(saved)
+                && insts[j].read(Reg::S(code)) == Some(saved.0)
         });
         let Some(end) = end else {
             break;
         };
-        let shapes = simulate(&insts[i + 1..end], wave, saved);
-        out.insert(i, Section { end, shapes });
+        if wave == 32 || insts[end].read(Reg::S(code + 1)) == Some(saved.1) {
+            let shapes = simulate(&insts[i + 1..end], wave, saved);
+            out.insert(i, Section { end, shapes });
+        }
         i = end + 1;
     }
     out
 }
 
-fn saved_code(inst: &Inst) -> u8 {
-    match &inst.fields {
-        Fields::Sop {
-            dst: Some(Operand::Scalar { code, .. }),
-            ..
-        } => *code,
-        _ => NULL,
-    }
+/// As in `structure`, a mask's low dword names it only while the high
+/// dword is intact. In wave32 the low dword alone is the mask.
+fn mask_pair(wave: u32, code: u8, value: impl Fn(Reg) -> Option<Value>) -> Option<(Value, Value)> {
+    let lo = value(Reg::S(code))?;
+    let hi = if wave == 64 {
+        value(Reg::S(code + 1))?
+    } else {
+        lo
+    };
+    Some((lo, hi))
 }
 
 /// The lane `l` reads with DPP, whether it reads 0 instead, and whether it
@@ -323,7 +329,7 @@ fn half(op: Op, a: Sym, b: Option<Sym>, old: Sym) -> Sym {
     }
 }
 
-fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
+fn simulate(insts: &[Inst], wave: u32, saved: (Value, Value)) -> HashMap<Value, Shape> {
     let all = if wave == 64 {
         u64::MAX
     } else {
@@ -364,12 +370,20 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
             exec = ((exec & 0xFFFF_FFFF) | ((k & 0xFFFF_FFFF) << 32)) & all;
             continue;
         }
+        let tracked = |op: &Operand| {
+            let Operand::Scalar { code, .. } = *op else {
+                return None;
+            };
+            let pair = mask_pair(wave, code, |r| inst.read(r))?;
+            masked.contains(&pair).then_some(pair.0)
+        };
         if let Fields::Sop { dst, src, .. } = &inst.fields {
             if name.starts_with("s_and_b")
-                && src.iter().any(|o| matches!(*o, Operand::Scalar { code, .. } if inst.read(Reg::S(code)).is_some_and(|v| masked.contains(&v))))
-                && let Some(&(_, w)) = inst.writes.iter().find(|w| matches!(w.0, Reg::S(_)))
+                && src.iter().any(|o| tracked(o).is_some())
+                && let Some(Operand::Scalar { code, .. }) = dst
+                && let Some(pair) = mask_pair(wave, *code, |r| inst.write(r))
             {
-                masked.push(w);
+                masked.push(pair);
             }
             if name == "s_mov_b32"
                 && let (Some(Operand::Scalar { code: dc, .. }), Some(s0)) = (dst, src.first())
@@ -627,22 +641,17 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
                 })
                 .collect(),
             ("v_cndmask_b32", Some(a)) => {
-                let mask = match v.src.get(2) {
-                    Some(&Operand::Scalar { code, .. }) => inst.read(Reg::S(code)),
-                    _ => None,
-                };
+                let mask = v.src.get(2).and_then(tracked);
                 let b = src(1).unwrap_or_default();
                 (0..wave as usize)
                     .map(|l| match (a[l], b.get(l).copied(), mask) {
-                        (Sym::K(ident), Some(Sym::Own(x)), Some(m)) if masked.contains(&m) => {
-                            Sym::Red {
-                                op: None,
-                                src: x,
-                                mask: m,
-                                ident,
-                                lanes: 1 << l,
-                            }
-                        }
+                        (Sym::K(ident), Some(Sym::Own(x)), Some(m)) => Sym::Red {
+                            op: None,
+                            src: x,
+                            mask: m,
+                            ident,
+                            lanes: 1 << l,
+                        },
                         _ => Sym::Unknown,
                     })
                     .collect()
@@ -1121,6 +1130,25 @@ mod tests {
                 Some(&Shape::Prefix(Op::AddU, v0_in, saved, 0, false))
             );
             assert_eq!(sec.shapes.get(&v4_val), None);
+        }
+    }
+
+    #[test]
+    fn a_chained_and_needs_both_mask_words_only_in_wave64() {
+        for wave64 in [false, true] {
+            let mut w = vec![
+                sop1(0, if wave64 { 0x25 } else { 0x3D }, 193), // save EXEC, enable all
+                if wave64 { 0x8782_6A00 } else { 0x8702_6A00 }, // s2 = s0 & vcc
+                sop1(3, 0x03, 128), // s_mov_b32 s3, 0
+                if wave64 { 0x8784_6A02 } else { 0x8704_6A02 }, // s4 = s2 & vcc
+            ];
+            w.extend(vop3(1, 0x101, 128, 256, 4)); // v_cndmask_b32 v1, 0, v0, s4
+            w.push(sop1(EXEC, if wave64 { 0x04 } else { 0x03 }, 0));
+            let p = build(&w, wave64);
+            let insts = &p.blocks[0].insts;
+            let v1 = insts[4].write(Reg::V(1)).unwrap();
+            let section = &sections(&p, 0)[&0];
+            assert_eq!(section.shapes.contains_key(&v1), !wave64);
         }
     }
 

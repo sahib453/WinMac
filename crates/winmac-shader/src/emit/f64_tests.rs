@@ -551,6 +551,34 @@ fn a_whole_wave_sum_of_the_64_bit_float_one_translates() {
     assert_eq!(halves.wave_size, Some(32));
 }
 
+/// Clearing s9 leaves only lanes 30 and 31, not 30 to 63. Neither
+/// select may use the original mask once its high word has changed.
+#[test]
+fn a_wave64_count_refuses_a_rewritten_mask_high_word() {
+    // Before both selects or between them (each is two words).
+    for offset in [1, 3] {
+        let mut words = count_of_lanes(0x3FF0_0000);
+        let and = words.iter().position(|&w| w == 0x8788_066A).unwrap();
+        words.insert(and + offset, 0xBE89_0380); // s_mov_b32 s9, 0
+        let why = lowered_wave64(&words, false, false).map(drop).unwrap_err();
+        assert!(why.to_string().contains("a whole-wave section step"), "{why}");
+    }
+}
+
+#[test]
+fn a_split_restore_does_not_hide_the_next_wave64_count() {
+    let mut words = vec![
+        0xBE8E_25C1, // s_or_saveexec_b64 s[14:15], -1
+        0xBE8F_03C1, // s_mov_b32 s15, -1
+        0xBEFE_040E, // s_mov_b64 exec, s[14:15]
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+    ];
+    words.extend(count_of_lanes(0x3FF0_0000));
+    let lowered = lowered_wave64(&words, false, false).expect("intact second count");
+    assert!(lowered.wave_ops);
+    assert_eq!(lowered.wave_size, Some(64));
+}
+
 /// Any other summand would need 64-bit float additions, which the host
 /// does not have: refused, by name.
 #[test]
