@@ -2551,6 +2551,27 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 compute_dirty = 0;
                 break;
             }
+            case K_DETILE_BC: {
+                uint32_t args[24];
+                id<MTLComputePipelineState> dp = detile_bc_open(o, len, args);
+                if (!dp) { ok = 0; break; }
+                if (!args[0] || !args[1]) break;
+                M4_PREP_DISPATCH();
+                if (!ok) break;
+                if (compute_dirty) {
+                    [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                                 visibilityOptions:MTL4VisibilityOptionDevice];
+                }
+                [ce4 setComputePipelineState:dp];
+                M4_RESET_C();
+                [at_c setAddress:[OBJ(o[0]) gpuAddress] + o[1] atIndex:0];
+                [at_c setAddress:[OBJ(o[2]) gpuAddress] + o[3] atIndex:1];
+                [at_c setAddress:M4_TLAB(args, sizeof(args)) atIndex:2];
+                [ce4 dispatchThreadgroups:detile_bc_groups(args) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                ce4_stages_dirty |= MTLStageDispatch;
+                compute_dirty = 1;
+                break;
+            }
             case K_SPATIAL_UPSCALE: {
                 if (len != 7) { ok = 0; break; }
                 id<MTLTexture> src_tex = o[0] ? OBJ(o[0]) : nil;
