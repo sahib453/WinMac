@@ -551,6 +551,88 @@ fn a_whole_wave_sum_of_the_64_bit_float_one_translates() {
     assert_eq!(halves.wave_size, Some(32));
 }
 
+/// Start with a nonzero low word and 2.0's high word. Only lanes above
+/// 29 write the two words of 1.0 before the whole-wave section.
+fn guarded_one() -> Vec<u32> {
+    let mut words = count_of_lanes(0x3FF0_0000);
+    words.splice(
+        7..7,
+        [
+            vop1(1, 19, 129), // v_mov_b32 v19, 1
+            vop1(1, 20, LITERAL),
+            0x4000_0000,
+            0xBEFE_046A, // s_mov_b64 exec, vcc
+        ],
+    );
+    words
+}
+
+#[test]
+fn a_guarded_one_counts_when_every_contributor_wrote_both_words() {
+    let words = guarded_one();
+    for (halves, size) in [(false, 64), (true, 32)] {
+        let count = lowered_wave64(&words, halves, halves).expect("only updated lanes");
+        assert!(count.wave_ops);
+        assert_eq!(count.wave_size, Some(size));
+    }
+    let err = lowered_wave64(&words, true, false).map(drop).unwrap_err();
+    assert!(
+        err.to_string().contains("a wave reduction over both 32-lane halves"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_guarded_count_refuses_stale_words() {
+    // Guard just the low or just the high word. Lanes 20..29 keep
+    // that word's old value but join the count after EXEC is restored.
+    for (reg, start, end) in [(19, 7, 8), (20, 8, 10)] {
+        let mut words = count_of_lanes(0x3FF0_0000);
+        words.splice(
+            end..end,
+            [
+                0xBEFE_04C1, // s_mov_b64 exec, -1
+                0x7D82_0093, // v_cmp_lt_u32 vcc, 19, v0
+            ],
+        );
+        words.splice(start..start, [vop1(1, reg, 129), 0xBEFE_046A]); // old word 1; exec = vcc
+        let err = lowered_wave64(&words, false, false).map(drop).unwrap_err();
+        assert!(
+            err.to_string().contains("other than of the constant 1.0"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn a_guarded_count_requires_the_exact_unmodified_high_word() {
+    let mut words = guarded_one();
+    let high = words.iter().position(|&w| w == 0x3FF0_0000).unwrap();
+    // Inline f32 1.0 is not the high word of f64 1.0.
+    words.splice(high - 1..=high, [vop1(1, 20, 242)]);
+    let err = lowered_wave64(&words, false, false).map(drop).unwrap_err();
+    assert!(err.to_string().contains("other than of the constant 1.0"), "{err}");
+
+    // The literal itself is right but the move negates it.
+    let [op, src] = vop3(1, 20, LITERAL, false, true);
+    words.splice(high - 1..high, [op, src, 0x3FF0_0000]);
+    let err = lowered_wave64(&words, false, false).map(drop).unwrap_err();
+    assert!(err.to_string().contains("other than of the constant 1.0"), "{err}");
+}
+
+#[test]
+fn a_guarded_count_refuses_a_shuffle_from_outside_the_guard() {
+    let mut words = guarded_one();
+    let and = words.iter().position(|&w| w == 0x8788_066A).unwrap();
+    // DPP8 broadcasts lane 0 of each octet. Lanes 30 and 31 now
+    // contribute 2.0 from lane 24 rather than their own 1.0.
+    words.splice(and + 1..and + 1, [vop1(1, 20, 0xE9), 20]);
+    for halves in [false, true] {
+        let err = lowered_wave64(&words, halves, halves).map(drop).unwrap_err();
+        assert!(err.to_string().contains("a whole-wave section step"), "{err}");
+    }
+}
+
 /// Clearing s9 leaves only lanes 30 and 31, not 30 to 63. Neither
 /// select may use the original mask once its high word has changed.
 #[test]

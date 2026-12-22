@@ -49,6 +49,30 @@ pub(crate) fn count_f64_high(m: &mut Module, c: usize, n: V) -> V {
 }
 
 impl Lower<'_> {
+    /// A guarded move keeps the old word outside EXEC. It suffices that
+    /// every contributing lane ran the move in the reduction's block.
+    fn count_word(&self, v: Value, mask: Value, active: Bool) -> Option<u32> {
+        let (b, i, inst) = self.def_site(v)?;
+        let guard = self.x.st.guards[b][i]?;
+        let Fields::Valu(op) = &inst.fields else {
+            return None;
+        };
+        if self.def_block.get(&mask) != Some(&b)
+            || inst.name() != "v_mov_b32"
+            || op.sdwa.is_some()
+            || op.dpp.is_some()
+            || op.abs != 0
+            || op.neg != 0
+            || op.opsel != 0
+            || op.clamp
+            || op.omod != 0
+        {
+            return None;
+        }
+        let word = scalar_constant(*op.src.first()?)?;
+        (!self.x.st.bools.meet(&[(active, true), (guard, false)])).then_some(word)
+    }
+
     /// The low or `high` dword of the sum over the wave of the 64-bit float
     /// (`lo`, `hi`) in the lanes of `mask` and 0.0 in the others (the
     /// module notes).
@@ -64,17 +88,20 @@ impl Lower<'_> {
             return Err("a wave reduction in a mesh shader");
         }
         self.same_half("a wave reduction over both 32-lane halves (wave64 on a 32-lane host)")?;
-        let (lo, hi) = (self.i32_of(lo)?, self.i32_of(hi)?);
-        if self.s.m.int_value(lo) != Some(0) || self.s.m.int_value(hi) != Some(ONE_HIGH.into()) {
-            return Err("a whole-wave sum of 64-bit floats other than of the constant 1.0");
-        }
-        let c = self.cur;
         let &m = self
             .x
             .st
             .masks
             .get(&mask)
             .ok_or("a wave reduction's untracked mask")?;
+        for (v, expected) in [(lo, 0), (hi, ONE_HIGH)] {
+            let word = self.i32_of(v)?;
+            let literal = self.s.m.int_value(word).map(|k| k as u32);
+            if literal.or_else(|| self.count_word(v, mask, m)) != Some(expected) {
+                return Err("a whole-wave sum of 64-bit floats other than of the constant 1.0");
+            }
+        }
+        let c = self.cur;
         if !high {
             // A count of at most 64 has no bit in the low dword.
             return Ok(self.s.m.i32(0));
