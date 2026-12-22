@@ -11,14 +11,14 @@ trap 'rm -rf "$TMP"' EXIT
 # 1. Static wiring checks (Metal 3 + Metal 4).
 grep -q 'fg_guard_split_fragment' "$ROOT/tools/metal/bridge/layer-hud.h"
 grep -q 'fg_edge_split_fragment' "$ROOT/tools/metal/bridge/layer-hud.h"
-grep -q 'fg_guard_split_pipeline' "$ROOT/tools/macos/metal-bridge.sh"
-grep -q 'fg_edge_split_pipeline' "$ROOT/tools/macos/metal-bridge.sh"
+grep -q 'fg_guard_split_pipeline' "$ROOT/tools/metal/bridge/fg-interp-pass.h"
+grep -q 'fg_edge_split_pipeline' "$ROOT/tools/metal/bridge/fg-interp-pass.h"
 grep -q 'fg_guard_split_pipeline' "$ROOT/tools/metal/bridge/mtl4-fx.h"
 grep -q 'fg_edge_split_pipeline' "$ROOT/tools/metal/bridge/mtl4-fx.h"
-grep -q 'fg_moved_split_pipeline' "$ROOT/tools/macos/metal-bridge.sh"
+grep -q 'fg_moved_split_pipeline' "$ROOT/tools/metal/bridge/fg-interp-pass.h"
 grep -q 'fg_moved_split_pipeline' "$ROOT/tools/metal/bridge/mtl4-fx.h"
 # With the MetalFX present filter the frames around a made one are read between their pixels, as with the linear one.
-grep -q 'uint32_t linear = filter != 0;' "$ROOT/tools/macos/metal-bridge.sh"
+grep -q 'uint32_t linear = filter != 0;' "$ROOT/tools/metal/bridge/fg-interp-pass.h"
 grep -q 'uint32_t linear = filter != 0;' "$ROOT/tools/metal/bridge/mtl4-fx.h"
 ! grep -q 'fg_guard_pipeline && !reset_fg && !split' "$ROOT/tools/macos/metal-bridge.sh"
 ! grep -q 'fg_guard_pipeline && !disp_reset_fg && !split' "$ROOT/tools/metal/bridge/mtl4-fx.h"
