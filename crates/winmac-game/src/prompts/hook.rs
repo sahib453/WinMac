@@ -127,13 +127,7 @@ fn pick() -> Option<Style> {
 static LOGGED: AtomicU8 = AtomicU8::new(u8::MAX);
 
 fn choice_code(style: Option<Style>) -> u8 {
-    match style {
-        None => 0,
-        Some(Style::KeyCaps) => 1,
-        Some(Style::PlayStation) => 2,
-        Some(Style::Nintendo) => 3,
-        Some(Style::MenuKeys) => 4,
-    }
+    look_index(style) as u8
 }
 
 /// Logs what the title loads the icon movie with, when it changed.
@@ -143,7 +137,7 @@ fn log_choice(style: Option<Style>) {
     }
     match style {
         None => tracing::info!("prompts: the title loads the icon movie with its Xbox pictures"),
-        Some(Style::KeyCaps | Style::MenuKeys) => tracing::info!("prompts: the title loads the icon movie with key caps"),
+        Some(Style::KeyCaps | Style::MenuKeys | Style::DriveKeys | Style::FlightKeys) => tracing::info!("prompts: the title loads the icon movie with key caps"),
         Some(Style::PlayStation) => {
             tracing::info!("prompts: the title loads the icon movie with PlayStation symbols");
         }
@@ -469,7 +463,7 @@ fn redrawn(
             });
             drop(kept);
             match style {
-                Style::KeyCaps | Style::MenuKeys => tracing::info!(
+                Style::KeyCaps | Style::MenuKeys | Style::DriveKeys | Style::FlightKeys => tracing::info!(
                     bytes = redrawn.len(),
                     "prompts: key caps drawn into the icon movie"
                 ),
@@ -704,13 +698,7 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
 static EXPORTED: [AtomicU64; super::LOOKS.len()] = [const { AtomicU64::new(0) }; super::LOOKS.len()];
 
 fn look_index(style: Option<Style>) -> usize {
-    match style {
-        None => 0,
-        Some(Style::KeyCaps) => 1,
-        Some(Style::PlayStation) => 2,
-        Some(Style::Nintendo) => 3,
-        Some(Style::MenuKeys) => 4,
-    }
+    super::LOOKS.iter().position(|&look| look == style).expect("registered prompt style")
 }
 
 fn note_exported(exported: &[Exported]) {
@@ -989,13 +977,7 @@ mod tests {
     static WANTED: AtomicU8 = AtomicU8::new(1);
 
     fn want(style: Option<Style>) {
-        let code = match style {
-            None => 0,
-            Some(Style::KeyCaps) => 1,
-            Some(Style::PlayStation) => 2,
-            Some(Style::Nintendo) => 3,
-            Some(Style::MenuKeys) => 4,
-        };
+        let code = super::choice_code(style);
         WANTED.store(code, Ordering::Relaxed);
     }
 
@@ -1012,12 +994,14 @@ mod tests {
         assert!(
             CHOICE
                 .set(Choice {
-                    styles: vec![Style::KeyCaps, Style::PlayStation, Style::Nintendo, Style::MenuKeys],
+                    styles: vec![Style::KeyCaps, Style::PlayStation, Style::Nintendo, Style::MenuKeys, Style::DriveKeys, Style::FlightKeys],
                     pick: Box::new(|| match WANTED.load(Ordering::Relaxed) {
                         1 => Some(Style::KeyCaps),
                         2 => Some(Style::PlayStation),
                         3 => Some(Style::Nintendo),
                         4 => Some(Style::MenuKeys),
+                        5 => Some(Style::DriveKeys),
+                        6 => Some(Style::FlightKeys),
                         _ => None,
                     }),
                 })
@@ -1128,6 +1112,8 @@ mod tests {
             (Some(Style::PlayStation), 2),
             (Some(Style::Nintendo), 3),
             (Some(Style::MenuKeys), 4),
+            (Some(Style::DriveKeys), 5),
+            (Some(Style::FlightKeys), 6),
             (Some(Style::KeyCaps), 1),
         ] {
             want(style);

@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -54,24 +54,30 @@ mod menu;
 
 type PromptKeys = Vec<(winmac_core::pad::PadControl, Vec<u8>)>;
 
-/// Gameplay and menu bindings, respectively.
+use winmac_game::prompts::{KeyboardLabels, Style};
+
 /// What the on-screen prompts show for each pad control: the keys `controls.ini` binds to it, first choice
 /// first; `None` outside the PC layout. A right stick direction with no key is drawn as a mouse movement.
-pub fn bound_keys() -> Option<(PromptKeys, PromptKeys)> {
+pub fn bound_keys() -> Option<KeyboardLabels> {
     pc_keymap_enabled().then(|| {
         let bindings = bind::load();
         let mouse = mouse_pad_enabled();
-        (prompt_keys(&bindings, false, mouse), prompt_keys(&bindings, true, mouse))
+        KeyboardLabels {
+            play: prompt_keys(&bindings, Style::KeyCaps, mouse),
+            menu: prompt_keys(&bindings, Style::MenuKeys, mouse),
+            drive: prompt_keys(&bindings, Style::DriveKeys, mouse),
+            flight: prompt_keys(&bindings, Style::FlightKeys, mouse),
+        }
     })
 }
 
-fn prompt_keys(bindings: &bind::Bindings, menu: bool, mouse: bool) -> PromptKeys {
+fn prompt_keys(bindings: &bind::Bindings, style: Style, mouse: bool) -> PromptKeys {
     use winmac_core::pad::PadControl as C;
     let of = |actions: &[&str]| actions.iter().flat_map(|a| bindings.keys(a)).copied().collect::<Vec<u8>>();
     let actions: [(C, &[&str]); 20] = [
         (C::Menu, &["menu", "pause"]),
         (C::View, &["view", "map"]),
-        (C::A, if menu { &["confirm", "sprint"] } else { &["sprint", "confirm"] }),
+        (C::A, if style == Style::MenuKeys { &["confirm", "sprint"] } else { &["sprint", "confirm"] }),
         (C::B, &["cancel", "reload"]),
         (C::X, &["jump", "melee"]),
         (C::Y, &["enter_vehicle"]),
@@ -91,9 +97,39 @@ fn prompt_keys(bindings: &bind::Bindings, menu: bool, mouse: bool) -> PromptKeys
         (C::LeftStickRight, &["move_right"]),
     ];
     let mut keys: Vec<(C, Vec<u8>)> = actions.into_iter().map(|(control, names)| (control, of(names))).collect();
+    // Match Play::apply after the vehicle has claimed its keys. In particular
+    // Q opens the radio while driving, even though it also appears under cover.
+    let claimed = play::claimed_keys(bindings, style == Style::DriveKeys, style == Style::FlightKeys);
+    for (button, bound) in &mut keys {
+        bound.retain(|key| !claimed.contains(key));
+        *bound = match (style, *button) {
+            (Style::DriveKeys, C::Left) => of(&["radio_wheel"]).into_iter().chain(bound.iter().copied()).collect(),
+            (Style::DriveKeys, C::RightShoulder) => [play::MOUSE_LEFT].into_iter().chain(bound.iter().copied()).collect(),
+            (Style::DriveKeys, C::RightTrigger) => of(&["drive_gas", "move_up"]),
+            (Style::DriveKeys, C::LeftTrigger) => of(&["drive_brake", "move_down"]),
+            (Style::DriveKeys, C::LeftStickLeft) => of(&["drive_left", "move_left"]),
+            (Style::DriveKeys, C::LeftStickRight) => of(&["drive_right", "move_right"]),
+            (Style::DriveKeys, C::LeftStickUp) => vec![0xA0],
+            (Style::DriveKeys, C::LeftStickDown) => vec![0xA2],
+            (Style::DriveKeys, C::A) => of(&["handbrake"]),
+            (Style::DriveKeys, C::X) => of(&["headlights"]),
+            (Style::DriveKeys, C::LeftStick) => of(&["horn"]).into_iter().chain(bound.iter().copied()).collect(),
+            (Style::FlightKeys, C::LeftStick) => of(&["flight_gear"]).into_iter().chain(bound.iter().copied()).collect(),
+            (Style::FlightKeys, C::LeftStickUp) => of(&["flight_pitch_down"]),
+            (Style::FlightKeys, C::LeftStickDown) => of(&["flight_pitch_up"]),
+            (Style::FlightKeys, C::LeftStickLeft) => of(&["flight_roll_left"]),
+            (Style::FlightKeys, C::LeftStickRight) => of(&["flight_roll_right"]),
+            (Style::FlightKeys, C::RightTrigger) => of(&["flight_throttle_up"]),
+            (Style::FlightKeys, C::LeftTrigger) => of(&["flight_throttle_down"]),
+            (Style::FlightKeys, C::X) => of(&["flight_yaw_left"]),
+            (Style::FlightKeys, C::B) => of(&["flight_yaw_right"]),
+            (Style::FlightKeys, C::RightShoulder) => of(&["flight_fire"]),
+            _ => continue,
+        };
+    }
     // The left button presses X only unarmed (`lmb_melee`), so X's prompts (climb, smash) show its key; the mouse
     // is shown only when no key is bound to X.
-    if mouse && bindings.option("lmb_melee") != 0.0
+    if matches!(style, Style::KeyCaps | Style::MenuKeys) && mouse && bindings.option("lmb_melee") != 0.0
         && let Some((_, x)) = keys.iter_mut().find(|(control, _)| *control == C::X)
     {
         x.push(0x01);
@@ -114,7 +150,7 @@ fn prompt_keys(bindings: &bind::Bindings, menu: bool, mouse: bool) -> PromptKeys
 fn menu_prompts_prefer_confirm_and_fall_back_to_gameplay() {
     use winmac_core::pad::PadControl;
     let first = |text, menu| {
-        prompt_keys(&bind::Bindings::parse(text), menu, true)
+        prompt_keys(&bind::Bindings::parse(text), if menu { Style::MenuKeys } else { Style::KeyCaps }, true)
             .into_iter().find(|(button, _)| *button == PadControl::A).unwrap().1[0]
     };
     assert_eq!(first("", false), 0x20);
@@ -124,10 +160,22 @@ fn menu_prompts_prefer_confirm_and_fall_back_to_gameplay() {
 }
 
 /// Start on the front end. The icon callback only reads the latest input poll.
-static MENU_PROMPTS: AtomicBool = AtomicBool::new(true);
+static KEYBOARD_CONTEXT: AtomicU8 = AtomicU8::new(play::Context::Menu as u8);
 
-pub fn menu_prompts() -> bool {
-    MENU_PROMPTS.load(Ordering::Relaxed)
+/// Opt in at startup so the icon movie and the poll agree on available layouts.
+pub fn context_prompts() -> bool {
+    static ENABLED: LazyLock<bool> = LazyLock::new(|| std::env::var("WINMAC_CONTEXT_PROMPTS").is_ok_and(|v| v == "1"));
+    *ENABLED
+}
+
+pub fn keyboard_style() -> Style {
+    use play::Context;
+    match KEYBOARD_CONTEXT.load(Ordering::Relaxed) {
+        n if n == Context::Menu as u8 => Style::MenuKeys,
+        n if n == Context::Drive as u8 && context_prompts() => Style::DriveKeys,
+        n if n == Context::Flight as u8 && context_prompts() => Style::FlightKeys,
+        _ => Style::KeyCaps,
+    }
 }
 
 /// One keyboard and mouse action for the settings menu's Keys page: its keys now and its default's.
@@ -1204,8 +1252,8 @@ impl State {
                 .map(|b| b.1),
         );
         let title = crate::modules::title_controls::look();
-        MENU_PROMPTS.store(title.map || !title.playing, Ordering::Relaxed);
         let (mut pad, look) = self.play.apply(mouse, &down, title, take_motion(), now);
+        KEYBOARD_CONTEXT.store(look.context as u8, Ordering::Relaxed);
         #[cfg(windows)]
         {
             use crate::settings::options::Control;
