@@ -1,4 +1,4 @@
-//! mac: `WINMAC_WIRE_OVERLAY=1` (set by the launcher; `0` turns it off): overhead wires drawn again at output resolution after the
+//! mac: `WINMAC_WIRE_OVERLAY=1` (set by the launcher on Apple family 10; `0` turns it off): overhead wires drawn again at output resolution after the
 //! temporal upscale.
 //!
 //! The title draws power lines and similar thin geometry with conservative rasterization, which lights
@@ -24,7 +24,7 @@
 //! Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
 //!
 //! Switches (read once):
-//! - `WINMAC_WIRE_OVERLAY=1`: on (the launcher sets it; unset or `0`: off).
+//! - `WINMAC_WIRE_OVERLAY=1`: on (the launcher sets it on Apple family 10; unset or `0`: off).
 //! - `WINMAC_WIRE_OVERLAY_COLOR=r,g,b` (or one value): linear colour wires darken toward (0.05).
 //! - `WINMAC_WIRE_OVERLAY_SAMPLES=1|4|9`: draws per wire at sub-pixel offsets (9, a 3x3 grid).
 //! - `WINMAC_WIRE_OVERLAY_GAIN`: coverage multiplier (0.85).

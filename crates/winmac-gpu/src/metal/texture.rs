@@ -446,7 +446,7 @@ fn target_evict() -> bool {
     })
 }
 
-/// mac (`WINMAC_METAL_TARGET_EVICT_ANY=1`, set by the launcher, `0` turns it off; needs `WINMAC_METAL_TARGET_EVICT`): a target whose
+/// mac (`WINMAC_METAL_TARGET_EVICT_ANY=1`, set by the launcher on Apple family 10, `0` turns it off; needs `WINMAC_METAL_TARGET_EVICT`): a target whose
 /// resource the title released at any time, not only in a frame reset's window, may go. Nothing opens that window
 /// (`frame_reset_begins` has no caller), so without it no target is ever let go: each cutscene or new area left its
 /// render targets behind (1920x1088 colour targets 6 -> 19 alive, none freed, in a 75 min Series X session).

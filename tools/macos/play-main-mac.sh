@@ -34,6 +34,10 @@ if [ -n "${WINMAC_SHADERS_DIR:-}" ] || [ -n "${WINMAC_SHADER_REPLACE_DIR:-}" ]; 
   rays_default=1
 fi
 if [ "${WINMAC_GPU:-}" = metal ]; then
+  # The Apple GPU family, for defaults measured on one family only (rays.sh reads it too). Native ARM64 setup alone
+  # builds its own bridge folder. 0: no probe, so those defaults stay off.
+  gpu_family=$("$(dirname "$0")/../../target/metal/gpu-family" 2> /dev/null ||
+    "$(dirname "$0")/../../target/metal-arm64/gpu-family" 2> /dev/null) || gpu_family=0
   case "${RAYS:-$rays_default}" in
     0)
       lighting="stand-in (RAYS=0)"
@@ -295,12 +299,13 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # The same for a render target the title released at any time, not only at a frame reset (nothing marks a reset, so
   # without it no target went): cutscenes and new areas left theirs behind, 1920x1088 targets 6 -> 19 alive in 75 min
   # of Series X; with it 65 targets (319 MiB) went in 31 min and render-target heaps stayed at 0.69 GiB. Played on
-  # Apple family 10 (M5 Pro) only. 0 turns it off.
-  d WINMAC_METAL_TARGET_EVICT_ANY 1
+  # Apple family 10 (M5 Pro) only, so on by default there only. 0 turns it off, 1 turns it on.
+  if [ "$gpu_family" = 1010 ]; then d WINMAC_METAL_TARGET_EVICT_ANY 1; else d WINMAC_METAL_TARGET_EVICT_ANY 0; fi
   # Overhead wires drawn again at output resolution after the upscale: the title draws them with conservative
   # rasterization, which Apple GPUs lack, so they came out thin and broken (dotted against the sky) with MetalFX and
-  # FSR 4 alike; with it they are solid, anti-aliased lines. Played on Apple family 10 (M5 Pro) only. 0 turns it off.
-  d WINMAC_WIRE_OVERLAY 1
+  # FSR 4 alike; with it they are solid, anti-aliased lines. Played on Apple family 10 (M5 Pro) only, so on by
+  # default there only. 0 turns it off, 1 turns it on.
+  if [ "$gpu_family" = 1010 ]; then d WINMAC_WIRE_OVERLAY 1; else d WINMAC_WIRE_OVERLAY 0; fi
   # Repair invalid motion with the title's camera, keeping valid vectors at depth edges.
   # The guard corrects outliers in generated frames when both rendered frames agree.
   # Only a caller-supplied switch takes precedence over settings.ini.
