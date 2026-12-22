@@ -36,7 +36,7 @@ pub fn built_in() -> Defaults {
                 .into(),
         ),
         no_depth_write: Some("edc1cad8ffb79bc9".into()),
-        texture_back: Some("256x256f41,256x256f16,64x64f16,128x128f36".into()),
+        texture_back: Some("256x256f41,256x256f16,64x64f16,128x128f36,256x256f61,64x64f50,2048x128f62,4096x64f62,4096x64f57".into()),
         // The exposure program; its step is dword 233 of b6.
         exposure: Some(("00fae01469d3945d".into(), 0x3a4)),
     }

@@ -9,6 +9,10 @@
 //! a 256x256 height map (R32_FLOAT, `f41`) and displacement map
 //! (R32G32_FLOAT, `f16`), its min/max passes a 64x64 R32G32_FLOAT and a
 //! 128x128 R16G16_UINT (`f36`) texture, and its CPU code samples all four.
+//! It also reads the 256x256 R8_UNORM (`f61`) map around the player (128 is
+//! calm) and the river tables, 64x64 R8G8_UINT (`f50`), 2048x128 and 4096x64
+//! R8_UINT (`f62`) and 4096x64 R16_UINT (`f57`); without them every pool and
+//! river pulls what floats in it steadily one way.
 //! Without them, in the mission after the boat cutscene the boat sinks into
 //! a pit in the water and the mission fails.
 //!
@@ -40,8 +44,8 @@
 //! The title's and uploads nothing.
 //!
 //! `WINMAC_TEXTURE_BACK=256x256f41,256x256f16,64x64f16,128x128f36`: the
-//! water's four kinds, as `<width>x<height>f<DXGI format>` separated by
-//! commas. `1` (or `on`) stands for the same four. Unset,
+//! water's nine kinds, as `<width>x<height>f<DXGI format>` separated by
+//! commas. `1` (or `on`) stands for the same nine. Unset,
 //! empty, `0` or `off`: nothing is copied back, and nothing here runs but
 //! one check of a stored value per texture bound for unordered access. A
 //! value with an entry not of that form turns it off, with a warning.
@@ -82,8 +86,8 @@ use crate::object::This;
 /// A title texture's width, height and DXGI format number.
 pub(crate) type Kind = (u64, u32, u32);
 
-/// The water's four kinds, and what `1` stands for.
-const WATER: &str = "256x256f41,256x256f16,64x64f16,128x128f36";
+/// The water's nine kinds, and what `1` stands for.
+const WATER: &str = "256x256f41,256x256f16,64x64f16,128x128f36,256x256f61,64x64f50,2048x128f62,4096x64f62,4096x64f57";
 
 /// The kinds value `value` of `WINMAC_TEXTURE_BACK` names (none: off), or
 /// the first entry not understood.
@@ -117,6 +121,10 @@ fn describe(&(w, h, f): &Kind) -> String {
         16 => " (R32G32_FLOAT)",
         36 => " (R16G16_UINT)",
         41 => " (R32_FLOAT)",
+        61 => " (R8_UNORM)",
+        50 => " (R8G8_UINT)",
+        62 => " (R8_UINT)",
+        57 => " (R16_UINT)",
         _ => "",
     };
     format!("{w}x{h} f{f}{name}")
@@ -937,12 +945,22 @@ mod tests {
 
     #[test]
     fn the_switch_names_its_kinds() {
-        let water = vec![(256, 256, 41), (256, 256, 16), (64, 64, 16), (128, 128, 36)];
+        let water = vec![
+            (256, 256, 41),
+            (256, 256, 16),
+            (64, 64, 16),
+            (128, 128, 36),
+            (256, 256, 61),
+            (64, 64, 50),
+            (2048, 128, 62),
+            (4096, 64, 62),
+            (4096, 64, 57),
+        ];
         for off in [None, Some(""), Some(" 0 "), Some("OFF")] {
             assert_eq!(parse(off), Ok(Vec::new()), "{off:?}");
         }
         assert_eq!(parse(Some(WATER)), Ok(water.clone()));
-        // `1` is the same four, not none.
+        // `1` is the same nine, not none.
         assert_eq!(parse(Some("1")), Ok(water.clone()));
         assert_eq!(parse(Some("on")), Ok(water));
         assert_eq!(parse(Some(" 64x64F16 , 128X128f36,64x64f16, ")), Ok(vec![(64, 64, 16), (128, 128, 36)]));
@@ -958,7 +976,9 @@ mod tests {
         let line = start_line(&parse(Some("1")).unwrap());
         assert!(line.contains("copied back"), "{line}");
         assert!(line.ends_with(
-            "256x256 f41 (R32_FLOAT), 256x256 f16 (R32G32_FLOAT), 64x64 f16 (R32G32_FLOAT), 128x128 f36 (R16G16_UINT)"
+            "256x256 f41 (R32_FLOAT), 256x256 f16 (R32G32_FLOAT), 64x64 f16 (R32G32_FLOAT), 128x128 f36 (R16G16_UINT), \
+             256x256 f61 (R8_UNORM), 64x64 f50 (R8G8_UINT), 2048x128 f62 (R8_UINT), 4096x64 f62 (R8_UINT), \
+             4096x64 f57 (R16_UINT)"
         ));
     }
 

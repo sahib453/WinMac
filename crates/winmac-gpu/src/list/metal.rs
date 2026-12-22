@@ -3510,6 +3510,8 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
     with_state(this, |r| {
         r.end_pass();
         if let Some((a, t, size, slice_count, view_format)) = attachment(&record, false) {
+            // A cleared target of a kind copied back is written too (rivers and pools: calm water is a clear).
+            r.note_texback(record.resource);
             let full_clear = rects.is_empty()
                 || (rects.len() == 1
                     && rects[0].left <= 0
