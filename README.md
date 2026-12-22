@@ -224,6 +224,16 @@ Two different things look alike here:
 - **Specks, black blocks or holes on water**, next to anything standing in front of it (a shoreline, a pole, a figure), by day or night. Fixed by default since 21 Dec 2026 (`WINMAC_WATER_FIX`, #469). `WINMAC_WATER_FIX=0` brings the old picture back, for comparing.
 - **Green or magenta fringes on object edges in dark scenes** that move with the camera (#356). Set `WINMAC_METALFX_TEMPORAL_CLAMP=1` (**WinMac.app:** under **Advanced**, type the name as a custom switch; **command line:** in front of the launcher). It is off by default. Testers report it removes the fringes with MetalFX temporal; with FSR 4 it is not confirmed yet.
 
+### Testing long Metal 4 presentation stalls (#535)
+
+**Applies to:** Apple family 9, queue ordering tested on M4 Pro only.
+
+To test whether a later render signal releases a display wait too early, set
+`WINMAC_METAL4_DISPLAY_EVENT=1` before launching. This uses one additional shared
+event and may increase waiting when display work falls behind. The log reports
+observed overtakes. Leave the watchdog enabled. Remove the switch to restore
+the shared timeline. The connection to gameplay stalls is under investigation.
+
 ### Faster defaults from 20 Dec 2026: what to switch off if something breaks
 
 **Applies to:** every Apple family. Measured on family 10 (M5) and family 9 (M4 Max); families 7 and 8 (M1, M2) are not measured yet.

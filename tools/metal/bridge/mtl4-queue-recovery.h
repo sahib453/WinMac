@@ -298,9 +298,12 @@ static int mtl4_replace_queue_locked(const char *reason, u64 at_serial, int fata
     if (residency && !detach_on()) [new_q addResidencySet:residency];
 
     if (fatal) {
+        mtl4_release_display();
         if (event && last_serial > event.signaledValue) event.signaledValue = last_serial;
         if (mtl4_xev && mtl4_xval > mtl4_xev.signaledValue) mtl4_xev.signaledValue = mtl4_xval;
     } else {
+        if (mtl4_display_event && mtl4_display_value)
+            [new_q waitForEvent:mtl4_display_event value:mtl4_display_value];
         if (event && last_serial > 0) [new_q waitForEvent:event value:last_serial];
         if (mtl4_xev && mtl4_xval > 0) [new_q waitForEvent:mtl4_xev value:mtl4_xval];
     }
@@ -412,9 +415,13 @@ static void mtl4_check_disp_queue_health_locked(
         return;
     }
     if (residency && !detach_on()) [new_dq addResidencySet:residency];
-    if (dp >= 2 && mtl4_xev && mtl4_xval > mtl4_xev.signaledValue) {
+    if (dp >= 2 && mtl4_display_event) {
+        mtl4_release_display();
+    } else if (dp >= 2 && mtl4_xev && mtl4_xval > mtl4_xev.signaledValue) {
         mtl4_xev.signaledValue = mtl4_xval;
     }
+    if (dp < 2 && mtl4_display_event && mtl4_display_value)
+        [new_dq waitForEvent:mtl4_display_event value:mtl4_display_value];
     if (*disp_q_slot && mtl4_retired_queues) {
         [mtl4_retired_queues addObject:*disp_q_slot];
     }

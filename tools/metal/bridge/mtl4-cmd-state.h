@@ -23,6 +23,7 @@ static _Atomic int mtl4_post_fault_bar = 0;
 static __strong id mtl4_queue;
 static id<MTLSharedEvent> mtl4_xev;
 static u64 mtl4_xval = 0;
+#include "mtl4-display-sync.h"
 static int mtl4_last_on_m3 = 0;
 static int mtl4_need_queue_bar = 0;
 
@@ -212,6 +213,7 @@ static void mtl4_wake_all_waiters(void)
 {
     if (event && last_serial > event.signaledValue) event.signaledValue = last_serial;
     if (mtl4_xev && mtl4_xval > mtl4_xev.signaledValue) mtl4_xev.signaledValue = mtl4_xval;
+    mtl4_release_display();
     if (completion_word && last_serial > 0) {
         u64 seen = atomic_load(completion_word);
         while (seen < last_serial && !atomic_compare_exchange_weak(completion_word, &seen, last_serial)) {}

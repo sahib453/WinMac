@@ -145,6 +145,13 @@ static void mtl4_fx_init(void)
         }
         if (residency && !detach_on()) [dq4 addResidencySet:residency];
 
+        // Opt-in experiment on Apple family 9 (M4 Pro).
+        const char *split_event = getenv("WINMAC_METAL4_DISPLAY_EVENT");
+        if (split_event && !strcmp(split_event, "1")) {
+            mtl4_display_event = [device newSharedEvent];
+            fprintf(stderr, "winmac_metal: separate display completion event %s\n",
+                    mtl4_display_event ? "enabled" : "unavailable");
+        }
         mtl4_fx_compiler = comp;
         mtl4_disp_queue = dq4;
         mtl4_disp_fence = df4;
@@ -785,10 +792,7 @@ static BOOL present_mtl4_body_impl(
                             }
                         }
                         if (slots_ok) {
-                            if (mtl4_disp_done_val > 0) {
-                                [q4 waitForEvent:mtl4_xev value:mtl4_disp_done_val];
-                                mtl4_disp_done_val = 0;
-                            }
+                            mtl4_wait_display(q4, &mtl4_disp_done_val);
                             os_unfair_lock_lock(&residency_lock);
                             drain_pending_residency();
                             if (residency_dirty) { pace_residency(residency); if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; }
@@ -1002,10 +1006,7 @@ static BOOL present_mtl4_body_impl(
     if (__builtin_expect(fg_seeded_this_frame && fg_seed_dst != nil && present_src != nil, 0)) {
         int seed_slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
         if (mtl4_wait_sem(mtl4_pres_sem[seed_slot], "present_fg_seed")) {
-            if (mtl4_disp_done_val > 0) {
-                [q4 waitForEvent:mtl4_xev value:mtl4_disp_done_val];
-                mtl4_disp_done_val = 0;
-            }
+            mtl4_wait_display(q4, &mtl4_disp_done_val);
             os_unfair_lock_lock(&residency_lock);
             drain_pending_residency();
             if (residency_dirty) { pace_residency(residency); if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; }
@@ -1346,9 +1347,7 @@ static BOOL present_mtl4_body_impl(
     [dq4 waitForDrawable:drawable];
     [dq4 commit:&cb_r4 count:1 options:ropts];
     [dq4 signalDrawable:drawable];
-    u64 disp_done = ++mtl4_xval;
-    [dq4 signalEvent:mtl4_xev value:disp_done];
-    mtl4_disp_done_val = disp_done;
+    mtl4_signal_display(dq4, &mtl4_disp_done_val);
     if (fg_paced_real) [drawable presentAfterMinimumDuration:fg_pace_dt];
     else [drawable present];
 
