@@ -436,8 +436,101 @@ unsafe fn step_over(info: *mut EXCEPTION_POINTERS) -> bool {
     true
 }
 
+/// Byte offset inside Wine 12's ARM64EC `EXP+#KiUserExceptionDispatcher`
+/// x86-64 thunk (`cld; mov rax, [rip+...]; test rax, rax; je +0x17`)
+/// where changing `0x85` (`test`) to `0x09` (`or`) is semantically
+/// identical while tripping Wine's 16-byte `KiUserExceptionDispatcher_orig`
+/// check so unpatched Wine 12 crosses `ExitToX64` and clears CrossArch's
+/// `InSimulation` state before ARM64EC VEH handlers run.
+#[cfg(any(target_arch = "arm64ec", test))]
+fn crossarch_ki_thunk_patch_at(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() >= 13
+        && bytes[0] == 0xFC
+        && bytes[1..4] == [0x48, 0x8B, 0x05]
+        && bytes[8] == 0x48
+        && (bytes[9] == 0x85 || bytes[9] == 0x09)
+        && bytes[10..13] == [0xC0, 0x74, 0x17]
+    {
+        Some(9)
+    } else {
+        None
+    }
+}
+
+/// On unpatched ARM64EC Wine running Apple's `libcrossarchitecture.dll`,
+/// arms `ntdll!KiUserExceptionDispatcher`'s x86-64 thunk so `prepare_exception_arm64ec`
+/// routes through `ExitToX64` and clears `InSimulation` before VEH handlers run.
+/// Opt out with `WINMAC_CROSSARCH_EXC_FIX=0`.
+#[cfg(target_arch = "arm64ec")]
+pub fn ensure_crossarch_exception_reset() -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    static DONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DONE.get_or_init(|| {
+        if std::env::var("WINMAC_CROSSARCH_EXC_FIX").ok().as_deref() == Some("0") {
+            return false;
+        }
+        // SAFETY: static NUL-terminated DLL and export names.
+        unsafe {
+            if GetModuleHandleA(c"libcrossarchitecture.dll".as_ptr().cast()).is_null() {
+                return false;
+            }
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            if ntdll.is_null() {
+                return false;
+            }
+            let Some(ki) = GetProcAddress(ntdll, c"KiUserExceptionDispatcher".as_ptr().cast()) else {
+                tracing::warn!("crossarch: ntdll!KiUserExceptionDispatcher not found");
+                return false;
+            };
+            let ptr = ki as *mut u8;
+            let bytes = std::slice::from_raw_parts(ptr, 16);
+            let Some(off) = crossarch_ki_thunk_patch_at(bytes) else {
+                let mut hex = String::new();
+                for b in bytes {
+                    let _ = write!(hex, "{b:02x} ");
+                }
+                tracing::warn!(
+                    at = format_args!("{:#x}", ptr as usize),
+                    bytes = hex.trim_end(),
+                    "crossarch: unexpected KiUserExceptionDispatcher thunk bytes"
+                );
+                return false;
+            };
+            if bytes[off] == 0x09 {
+                return true;
+            }
+            let mut old = 0u32;
+            if VirtualProtect(ptr.cast(), 16, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+                tracing::warn!(
+                    error = %std::io::Error::last_os_error(),
+                    "crossarch: VirtualProtect failed on KiUserExceptionDispatcher thunk"
+                );
+                return false;
+            }
+            ptr.add(off).write(0x09);
+            let _ = VirtualProtect(ptr.cast(), 16, old, &mut old);
+            FlushInstructionCache(GetCurrentProcess(), ptr.cast(), 16);
+            tracing::info!(
+                "crossarch: armed ntdll!KiUserExceptionDispatcher x64 thunk so unpatched ARM64EC Wine clears InSimulation before VEH"
+            );
+            true
+        }
+    })
+}
+
+/// No-op off ARM64EC.
+#[cfg(not(target_arch = "arm64ec"))]
+pub fn ensure_crossarch_exception_reset() -> bool {
+    false
+}
+
 /// Installs the handlers; call once before running title code.
 pub fn report_crashes() {
+    ensure_crossarch_exception_reset();
     STEP_OVER.get_or_init(|| {
         let asked = std::env::var("WINMAC_STEP_OVER").unwrap_or_default();
         if asked
@@ -2263,6 +2356,109 @@ mod tests {
             end.copy_from_nonoverlapping(code.as_ptr(), 3);
             assert_eq!(instruction_bytes(end as usize), "0f 01 fd");
             VirtualFree(page.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn crossarch_ki_thunk_matcher_accepts_wine12_thunk_and_rejects_other_bytes() {
+        let mut thunk = [
+            0xFC, 0x48, 0x8B, 0x05, 0xD8, 0xFA, 0x08, 0x00, 0x48, 0x85, 0xC0, 0x74, 0x17, 0x48,
+            0x83, 0xEC,
+        ];
+        assert_eq!(crossarch_ki_thunk_patch_at(&thunk), Some(9));
+        thunk[9] = 0x09;
+        assert_eq!(crossarch_ki_thunk_patch_at(&thunk), Some(9));
+        assert_eq!(crossarch_ki_thunk_patch_at(&thunk[..12]), None);
+        let mut bad = thunk;
+        bad[0] = 0x90;
+        assert_eq!(crossarch_ki_thunk_patch_at(&bad), None);
+        let mut bad_op = thunk;
+        bad_op[9] = 0x31;
+        assert_eq!(crossarch_ki_thunk_patch_at(&bad_op), None);
+    }
+
+    #[cfg(target_arch = "arm64ec")]
+    #[test]
+    fn crossarch_x64_write_fault_resumes_cleanly() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            EXCEPTION_CONTINUE_EXECUTION, FlushInstructionCache, RemoveVectoredExceptionHandler,
+        };
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+            PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        static TARGET_DATA: AtomicUsize = AtomicUsize::new(0);
+        static FAULTS: AtomicU32 = AtomicU32::new(0);
+
+        unsafe extern "system" fn unguard(info: *mut EXCEPTION_POINTERS) -> i32 {
+            // SAFETY: system passes valid exception pointers.
+            unsafe {
+                let r = &*(*info).ExceptionRecord;
+                let data = TARGET_DATA.load(Ordering::Acquire);
+                if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
+                    && r.NumberParameters >= 2
+                    && r.ExceptionInformation[0] == 1
+                    && r.ExceptionInformation[1] == data
+                {
+                    let mut old = 0u32;
+                    VirtualProtect(data as *const _, 0x1000, PAGE_READWRITE, &mut old);
+                    FAULTS.fetch_add(1, Ordering::AcqRel);
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
+                EXCEPTION_CONTINUE_SEARCH
+            }
+        }
+
+        let armed = ensure_crossarch_exception_reset();
+        // SAFETY: querying loaded DLL and allocating test pages.
+        unsafe {
+            if !GetModuleHandleA(c"libcrossarchitecture.dll".as_ptr().cast()).is_null() {
+                assert!(armed, "ensure_crossarch_exception_reset must arm thunk under CrossArch");
+            }
+            let code = VirtualAlloc(
+                std::ptr::null(),
+                0x1000,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_EXECUTE_READWRITE,
+            )
+            .cast::<u8>();
+            assert!(!code.is_null());
+            // x86-64: mov dword ptr [rcx], 0x12345678; ret
+            let stub: [u8; 7] = [0xC7, 0x01, 0x78, 0x56, 0x34, 0x12, 0xC3];
+            code.copy_from_nonoverlapping(stub.as_ptr(), stub.len());
+            FlushInstructionCache(GetCurrentProcess(), code.cast(), stub.len());
+            let mut old = 0u32;
+            assert_ne!(VirtualProtect(code.cast(), 0x1000, PAGE_EXECUTE_READ, &mut old), 0);
+
+            let data = VirtualAlloc(
+                std::ptr::null(),
+                0x1000,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+            .cast::<u32>();
+            assert!(!data.is_null());
+            assert_ne!(VirtualProtect(data.cast(), 0x1000, PAGE_READONLY, &mut old), 0);
+
+            TARGET_DATA.store(data as usize, Ordering::Release);
+            FAULTS.store(0, Ordering::Release);
+            let veh = AddVectoredExceptionHandler(1, Some(unguard));
+            assert!(!veh.is_null());
+
+            let f: extern "system" fn(*mut u32) = std::mem::transmute(code);
+            f(data);
+
+            RemoveVectoredExceptionHandler(veh);
+            let written = *data;
+            let faults = FAULTS.load(Ordering::Acquire);
+            VirtualFree(data.cast(), 0, MEM_RELEASE);
+            VirtualFree(code.cast(), 0, MEM_RELEASE);
+            assert_eq!(faults, 1);
+            assert_eq!(written, 0x1234_5678);
         }
     }
 }
