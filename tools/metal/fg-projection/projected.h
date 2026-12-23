@@ -29,6 +29,7 @@ typedef struct {
 } FGProjectParams;
 _Static_assert(sizeof(FGProjectParams) == 48, "metal motion layout");
 static id<MTLComputePipelineState> fg_project_pso, fg_synthesize_pso, fg_camera_pso, fg_risk_pso;
+static id<MTLComputePipelineState> fg_hud_seen_pso, fg_hud_is_pso; // with it, for a HUD in the picture
 static id<MTLComputePipelineState> fg_settle_pso; // nil unless WINMAC_METALFX_FG_SETTLE is on
 static id<MTLBuffer> fg_project_map, fg_project_camera;
 static id<MTLTexture> fg_project_depth, fg_project_motion;
@@ -375,6 +376,11 @@ static BOOL fg_project_compile(id<MTLDevice> d)
             fprintf(stderr, "winmac_metal: FG settle unavailable: %s\n", err.localizedDescription.UTF8String ?: "shape");
             fg_settle_pso = nil;
         }
+        if (fg_settle_pso && fg_settle_learns()) {
+            id<MTLFunction> learn = [lib newFunctionWithName:@"wmHudSeen"], is = [lib newFunctionWithName:@"wmHudIs"];
+            fg_hud_seen_pso = learn ? [d newComputePipelineStateWithFunction:learn error:&err] : nil;
+            fg_hud_is_pso = is ? [d newComputePipelineStateWithFunction:is error:&err] : nil;
+        }
         if (!fg_risk_pso || fg_risk_pso.maxTotalThreadsPerThreadgroup < 128 ||
             !fg_camera_pso || fg_camera_pso.maxTotalThreadsPerThreadgroup < 128 || !fg_project_pso ||
             !fg_synthesize_pso || fg_project_pso.maxTotalThreadsPerThreadgroup < 128 ||
@@ -438,6 +444,13 @@ static BOOL fg_project_init(id<MTLDevice> d, id<MTLTexture> depth, id<MTLTexture
     return YES;
 }
 
+static BOOL fg_project_color_format(MTLPixelFormat fmt)
+{
+    return fmt == MTLPixelFormatRGBA8Unorm
+        || fmt == MTLPixelFormatRGB10A2Unorm
+        || fmt == MTLPixelFormatBGR10A2Unorm;
+}
+
 static BOOL fg_project_match(id<MTLTexture> tex, MTLPixelFormat fmt, NSUInteger w, NSUInteger h, MTLTextureUsage usage)
 {
     return tex && tex.pixelFormat == fmt && tex.textureType == MTLTextureType2D && tex.sampleCount == 1 &&
@@ -453,7 +466,8 @@ static BOOL fg_project_encode(
     BOOL valid = fg_project_ready && !reset;
     fg_project_ready = NO;
     NSUInteger w = depth.width, h = depth.height, outW = dst.width, outH = dst.height;
-    MTLPixelFormat fmt = MTLPixelFormatRGBA8Unorm;
+    MTLPixelFormat fmt = dst ? dst.pixelFormat : MTLPixelFormatInvalid;
+    if (!fg_project_color_format(fmt)) return NO;
     MTLTextureUsage read = MTLTextureUsageShaderRead;
     if (!cb || !gate || !isfinite(fov) || fov < 5.0f || fov > 150.0f || !fg_project_size(w, h, outW, outH) ||
         !isfinite(sx) || !isfinite(sy) || fabsf(sx) > w || fabsf(sy) > h || !sx || !sy ||

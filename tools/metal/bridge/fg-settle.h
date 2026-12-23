@@ -4,6 +4,8 @@ enum { FG_FLOW_DIV = 2, FG_FLOW_LEVELS = 6, FG_FLOW_WIDE = 8, FG_FLOW_FINE = 4 }
 static id<MTLComputePipelineState> fg_flow_luma, fg_flow_search[3], fg_flow_median, fg_flow_widen, fg_flow_half, fg_flow_histo, fg_flow_differ, fg_flow_verdict;
 static id<MTLTexture> fg_flow_pic[2], fg_flow_level[2][FG_FLOW_LEVELS], fg_flow_vec[2][FG_FLOW_LEVELS];
 static id<MTLBuffer> fg_flow_field, fg_flow_scene, fg_flow_bins;
+static id<MTLBuffer> fg_hud_tiles; // wmHudSeen's memory, for this output size
+static BOOL fg_hud_fresh;
 static NSUInteger fg_flow_w, fg_flow_h;
 static BOOL fg_flow_failed;
 
@@ -20,7 +22,8 @@ static void fg_flow_release(void)
     if (fg_flow_field) defer_unresident(fg_flow_field);
     if (fg_flow_scene) defer_unresident(fg_flow_scene);
     if (fg_flow_bins) defer_unresident(fg_flow_bins);
-    fg_flow_field = fg_flow_scene = fg_flow_bins = nil;
+    if (fg_hud_tiles) defer_unresident(fg_hud_tiles);
+    fg_flow_field = fg_flow_scene = fg_flow_bins = fg_hud_tiles = nil;
     fg_flow_w = fg_flow_h = 0;
 }
 
@@ -93,7 +96,10 @@ static BOOL fg_flow_init(NSUInteger outW, NSUInteger outH)
         fg_flow_field = [device newBufferWithLength:blocks * 8 options:MTLResourceStorageModePrivate];
         fg_flow_scene = [device newBufferWithLength:256 options:MTLResourceStorageModePrivate];
         fg_flow_bins = [device newBufferWithLength:18 * 256 * 4 options:MTLResourceStorageModePrivate];
-        ok = fg_flow_field && fg_flow_scene && fg_flow_bins;
+        fg_hud_tiles = [device newBufferWithLength:((outW + 7) / 8) * ((outH + 7) / 8) * 12 options:MTLResourceStorageModePrivate];
+        fg_hud_fresh = YES;
+        ok = fg_flow_field && fg_flow_scene && fg_flow_bins && fg_hud_tiles;
+        if (fg_hud_tiles) make_resident(fg_hud_tiles);
         if (fg_flow_field) make_resident(fg_flow_field);
         if (fg_flow_scene) make_resident(fg_flow_scene);
         if (fg_flow_bins) make_resident(fg_flow_bins);
@@ -178,10 +184,43 @@ static void fg_flow_encode(id<MTL4ComputeCommandEncoder> ce, id<MTL4ArgumentTabl
 #undef FLOW_THEN
 }
 
+// Learns the HUD's place from this pair of pictures; the caller has bound the motion, the pictures and the parameters.
+static void fg_hud_encode(id<MTL4ComputeCommandEncoder> ce, id<MTL4ArgumentTable> at, NSUInteger outW, NSUInteger outH) API_AVAILABLE(macos(26.0))
+{
+    MTLSize tiles = MTLSizeMake((outW + 7) / 8, (outH + 7) / 8, 1), eight = MTLSizeMake(8, 8, 1);
+    [at setAddress:fg_hud_tiles.gpuAddress atIndex:6];
+    if (fg_hud_fresh) {
+        [ce fillBuffer:fg_hud_tiles range:NSMakeRange(0, fg_hud_tiles.length) value:0];
+        [ce barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+        fg_hud_fresh = NO;
+    }
+    if (!fg_hud_seen_pso || !fg_hud_is_pso) return;
+    id<MTLComputePipelineState> steps[] = { fg_hud_seen_pso, fg_hud_is_pso };
+    for (int i = 0; i < 2; i++) {
+        [ce setComputePipelineState:steps[i]];
+        [ce dispatchThreads:tiles threadsPerThreadgroup:eight];
+        [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+    }
+}
+
 // Whether the next made picture is this step's.
 static BOOL fg_settle_now(void)
 {
     int mode = fg_settle_mode();
     if (!mode || fg_flow_failed || fg_project_failed || !fg_settle_pso) return NO;
     return mode == 1 || (now_ns() / 8000000000ull) % 2 == 0;
+}
+
+// WINMAC_METALFX_FG_SETTLE_UNSPLIT=1 asked for and not done for 300 presents: what stands in its way, once.
+static void fg_settle_unsplit_missed(BOOL format, BOOL size, BOOL match)
+{
+    static unsigned missed;
+    if (!fg_settle_unsplit_on() || fg_settle_mode() == 2 || missed >= 300 || ++missed < 300) return;
+    fprintf(stderr, "winmac_metal: WINMAC_METALFX_FG_SETTLE_UNSPLIT=1 is not in use, the HUD may flicker: %s\n",
+            !fg_project_enabled ? "projection is off (WINMAC_METALFX_FG_PROJECT=1 needs Apple family 10)"
+            : fg_project_failed ? "projection failed"
+            : !fg_settle_mode() ? "WINMAC_METALFX_FG_SETTLE is off"
+            : fg_flow_failed ? "the motion search failed"
+            : !fg_settle_pso ? "the settle program was not made"
+            : !format ? "the picture's format" : !size ? "the render or output size" : !match ? "the picture's texture" : "unknown");
 }
