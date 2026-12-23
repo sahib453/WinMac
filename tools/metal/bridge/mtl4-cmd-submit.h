@@ -355,6 +355,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         NSMutableArray *cb_retain = nil;
         NSMutableArray *unres_list = nil;
         NSMutableArray<void (^)(int)> *cb_post_done = nil;
+        int cb_wrote_fg_snap = 0;
         if (scratch && scratch_used_slot < 0) {
             if (!cb_retain) cb_retain = [NSMutableArray new];
             [cb_retain addObject:scratch];
@@ -681,6 +682,19 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     }]; \
     atomic_fetch_add(&cb_inflight, 1); \
     atomic_store(&cb_last_commit_ns, now_ns()); \
+    if (cb_wrote_fg_snap && mtl4_fg_done_val > 0 && mtl4_fg_ev) { \
+        if (mtl4_fg_ev.signaledValue < mtl4_fg_done_val) { \
+            [q4 waitForEvent:mtl4_fg_ev value:mtl4_fg_done_val]; \
+        } \
+        mtl4_fg_done_val = 0; \
+    } \
+    if (cb_wrote_fg_snap && mtl4_disp_done_val > 0 && mtl4_disp_ev) { \
+        if (mtl4_disp_ev.signaledValue < mtl4_disp_done_val) { \
+            [q4 waitForEvent:mtl4_disp_ev value:mtl4_disp_done_val]; \
+        } \
+        mtl4_disp_done_val = 0; \
+    } \
+    cb_wrote_fg_snap = 0; \
     [q4 commit:&cb4 count:1 options:_mopts]; \
     mid_committed = 1; \
     mtl4_last_on_m3 = 0; \
@@ -1331,6 +1345,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                     ce4_stages_dirty |= MTLStageBlit;
                                     [cb_retain addObject:cur_c];
                                     fg_composite_target = t;
+                                    cb_wrote_fg_snap = 1;
                                 }
                             }
                         }
@@ -1374,6 +1389,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                     [at_c setTexture:ow_slot->motion.gpuResourceID atIndex:1];
                                     [at_c setTexture:snap_d.gpuResourceID atIndex:2];
                                     [at_c setTexture:snap_m.gpuResourceID atIndex:3];
+                                    cb_wrote_fg_snap = 1;
                                     [at_c setAddress:M4_TLAB(&sa, sizeof(sa)) atIndex:0];
                                     [ce4 dispatchThreadgroups:MTLSizeMake((sw + 15) / 16, (sh + 15) / 16, 1)
                                         threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
@@ -1409,6 +1425,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                     [cb_retain addObject:ow_slot->motion];
                                     fg_pass_populate_snap_meta(ow_slot, rev);
                                     atomic_store_explicit(&fg_snap_valid, 1, memory_order_release);
+                                    cb_wrote_fg_snap = 1;
                                     fg_pass_log_once("m4-pre-overwrite", ow_slot->depth, ow_slot->motion, rev, smv_sx, smv_sy);
                                 }
                             }
@@ -3180,6 +3197,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                     [at_c setTexture:motion_tex.gpuResourceID atIndex:1];
                                     [at_c setTexture:snap_d.gpuResourceID atIndex:2];
                                     [at_c setTexture:snap_m.gpuResourceID atIndex:3];
+                                    cb_wrote_fg_snap = 1;
                                     [at_c setAddress:M4_TLAB(&sa, sizeof(sa)) atIndex:0];
                                     [ce4 dispatchThreadgroups:MTLSizeMake((sw + 15) / 16, (sh + 15) / 16, 1)
                                         threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
@@ -3481,6 +3499,18 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
 
         atomic_fetch_add(&cb_inflight, 1);
         atomic_store(&cb_last_commit_ns, now_ns());
+        if (cb_wrote_fg_snap && mtl4_fg_done_val > 0 && mtl4_fg_ev) {
+            if (mtl4_fg_ev.signaledValue < mtl4_fg_done_val) {
+                [q4 waitForEvent:mtl4_fg_ev value:mtl4_fg_done_val];
+            }
+            mtl4_fg_done_val = 0;
+        }
+        if (cb_wrote_fg_snap && mtl4_disp_done_val > 0 && mtl4_disp_ev) {
+            if (mtl4_disp_ev.signaledValue < mtl4_disp_done_val) {
+                [q4 waitForEvent:mtl4_disp_ev value:mtl4_disp_done_val];
+            }
+            mtl4_disp_done_val = 0;
+        }
         [q4 commit:&cb4 count:1 options:opts];
         [q4 signalEvent:event value:serial];
         if (stamped_mark) mtl4_mark_expected = serial;

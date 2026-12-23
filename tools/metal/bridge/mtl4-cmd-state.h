@@ -24,6 +24,12 @@ static __strong id mtl4_queue;
 static id<MTLSharedEvent> mtl4_xev;
 static _Atomic u64 mtl4_xval = 0;
 static _Atomic u64 mtl4_last_serial_pub = 0;
+static id<MTLSharedEvent> mtl4_fg_ev;
+static _Atomic u64 mtl4_fg_val = 0;
+static u64 mtl4_fg_done_val = 0;
+static id<MTLSharedEvent> mtl4_disp_ev;
+static _Atomic u64 mtl4_disp_val = 0;
+static u64 mtl4_disp_done_val = 0;
 static int mtl4_last_on_m3 = 0;
 static int mtl4_need_queue_bar = 0;
 
@@ -68,6 +74,16 @@ static int mtl4_cmd_enabled(void)
 static int mtl4_cmd_active(void)
 {
     return mtl4_cmd_is_active;
+}
+
+static int mtl4_fg_async_q_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("WINMAC_MTL4_FG_ASYNC_Q");
+        on = (e && !strcmp(e, "1")) ? 1 : 0;
+    }
+    return on;
 }
 
 static int mtl4_tbdr_pipe_on(void)
@@ -215,6 +231,10 @@ static void mtl4_wake_all_waiters(void)
     u64 xval = atomic_load_explicit(&mtl4_xval, memory_order_acquire);
     if (event && serial > event.signaledValue) event.signaledValue = serial;
     if (mtl4_xev && xval > mtl4_xev.signaledValue) mtl4_xev.signaledValue = xval;
+    u64 fgv = atomic_load_explicit(&mtl4_fg_val, memory_order_acquire);
+    if (mtl4_fg_ev && fgv > mtl4_fg_ev.signaledValue) mtl4_fg_ev.signaledValue = fgv;
+    u64 dv = atomic_load_explicit(&mtl4_disp_val, memory_order_acquire);
+    if (mtl4_disp_ev && dv > mtl4_disp_ev.signaledValue) mtl4_disp_ev.signaledValue = dv;
     if (completion_word && serial > 0) {
         u64 seen = atomic_load(completion_word);
         while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}
@@ -947,9 +967,9 @@ static void mtl4_cmd_init(void)
         mtl4_recovery_init();
         mtl4_fx_init();
         mtl4_cmd_is_active = 1;
-        fprintf(stderr, "winmac_metal: Metal 4 command path active (WINMAC_METAL4_CMD=1, ring=%d, tbdr=%d, coalesce=%d, gpu_times=%d, fx4=%d, recovery=%d, trail=%d)\n",
+        fprintf(stderr, "winmac_metal: Metal 4 command path active (WINMAC_METAL4_CMD=1, ring=%d, tbdr=%d, coalesce=%d, gpu_times=%d, fx4=%d, fg_async_q=%d, recovery=%d, trail=%d)\n",
                 MTL4_CMD_RING, mtl4_tbdr_pipe_on(), mtl4_blit_coalesce_mode(), gt_env_level(), mtl4_fx_enabled(),
-                mtl4_queue_recovery_on(), mtl4_gpu_trail_on());
+                mtl4_fg_async_q_on(), mtl4_queue_recovery_on(), mtl4_gpu_trail_on());
     } else {
         fprintf(stderr, "winmac_metal: WINMAC_METAL4_CMD=1 requires macOS 26+; using Metal 3\n");
     }
