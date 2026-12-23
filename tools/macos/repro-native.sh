@@ -140,6 +140,8 @@ else
         export WINMAC_MSC_LIB="$_msc_default"
     fi
 fi
+# Use the selected bridge for the launcher’s GPU family probe too.
+export BRIDGE_DIR
 d WINMAC_NATIVE_CLEAR_LOOPS 1
 d WINMAC_NATIVE_SSE4A 1
 d WINMAC_METAL_MEMLOG 1

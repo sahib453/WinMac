@@ -23,6 +23,8 @@ WINMAC_METAL_PRESENT_FILTER=linear tools/macos/repro-native.sh "/path/to/<title 
 | `WINMAC_GAME_EXE=<exe> tools/macos/play-logged.sh <name>` | The same, with the session's log kept in `bench-logs/<name>.log` (frames over 100 ms are noted) |
 | `tools/macos/play-main-mac.sh <exe>` | Apple's D3DMetal path. No Metal ray tracing |
 
+The native launcher checks the selected bridge for its GPU family helper, including on ARM64 with FSR 4. If the helper is missing it tries `target/metal/gpu-family`. The result controls the existing defaults for frame spacing and the presentation filter (Apple family 10) and native atomics (family 9 and later). Launcher tests ran on M5 Pro only, with simulated probes for other families.
+
 `WINMAC_CONSOLE=series-x` plays the Series X profile (more memory and GPU load; Series S is the measured one).
 In the launcher’s **Advanced** tab, search for `WINMAC_SKIP_CPU_CHECK`, enable it and enter `1` only if your environment can execute AVX2 instructions despite failing the startup check. This skips the check alone. Without AVX2 support or emulation, the game can still crash with an illegal instruction. Leave it disabled by default.
 
