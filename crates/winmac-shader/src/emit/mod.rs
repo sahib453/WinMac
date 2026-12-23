@@ -1163,7 +1163,13 @@ pub mod clean {
     /// Within a block, a read of a place read before gives that read's
     /// value while nothing is stored between.
     pub const LOADS: u32 = super::bitcode::opt::LOADS;
-    /// Every pass.
+    /// Branches round a few instructions that may as well run.
+    pub const FLAT: u32 = super::bitcode::opt::FLAT;
+    /// Ways that join only to part again on the same condition.
+    pub const JOIN: u32 = super::bitcode::opt::JOIN;
+    /// Every pass there is, those only run when named included.
+    pub const MODULE: u32 = super::bitcode::opt::MODULE;
+    /// The passes a program gets when none are named.
     pub const ALL: u32 = super::bitcode::opt::ALL;
 }
 

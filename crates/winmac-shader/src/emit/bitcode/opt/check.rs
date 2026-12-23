@@ -15,12 +15,18 @@
 //!
 //! [`Shader::finish`](crate::emit::shader) runs both before and after the
 //! passes when [`arm`] asked for it, and keeps the result for [`take`].
+//!
+//! One thread is not enough for [`MEET`](super::MEET): what goes there is what
+//! a thread does for the others. [`before`] runs it first, as `optimise`
+//! does; [`super::group`] then compares what whole thread groups do before
+//! and after all passes, and [`run`] what the other passes changed.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
-use super::super::{Bin, Cast, Const, Op, Term, Ty, TypeDef, V, for_each_operand, pred};
-use super::{Effect, Module, Tree, mask, signed};
+use super::super::{Bin, Cast, Const, Inst, Op, Term, Ty, TypeDef, V, for_each_operand, pred};
+use super::group::{Did, Group, differs};
+use super::{Effect, FLAT, JOIN, MEET, Module, Tree, mask, signed};
 
 /// The blocks run before [`run`] stops a program (loops whose count comes
 /// from made-up values run long).
@@ -28,6 +34,53 @@ const MAX_BLOCKS: u32 = 4000;
 
 /// Made-up inputs a program is run on.
 pub(crate) const SEEDS: [u64; 3] = [1, 0x9E37_79B9_7F4A_7C15, 0xDEAD_BEEF_0BAD_F00D];
+
+/// A seed bit: values read are mostly small.
+pub(super) const SMALL: u64 = 1 << 63;
+pub(super) fn small(seed: u64, x: u64) -> u64 {
+    if seed & SMALL == 0 || SEEDS.contains(&seed) {
+        return x;
+    }
+    match x >> 60 {
+        0..=5 => 0,
+        6..=8 => x >> 20 & 1,
+        9..=11 => x >> 20 & 7,
+        12 => 0x3F80_0000,
+        13 => 0xFFFF_FFFF,
+        _ => x,
+    }
+}
+fn ext16(x: u64) -> f32 {
+    let (s, e, m) = (((x as u32) & 0x8000) << 16, x as u32 >> 10 & 31, x as u32 & 0x3FF);
+    if e == 31 {
+        return f32::from_bits(s | 0x7F80_0000 | m << 13);
+    }
+    let v = if e == 0 { m as f32 / 16_777_216.0 } else { f32::from_bits((e + 112) << 23 | m << 13) };
+    if s != 0 { -v } else { v }
+}
+fn rne16(x: f32) -> u16 {
+    let b = x.to_bits();
+    let s = (b >> 16 & 0x8000) as u16;
+    let a = b & 0x7FFF_FFFF;
+    if a > 0x7F80_0000 {
+        return s | 0x7C00 | (b >> 13 & 0x3FF) as u16;
+    }
+    if a >= 0x4780_0000 {
+        return s | 0x7C00;
+    }
+    let v = f32::from_bits(a);
+    if a < 0x3880_0000 {
+        let q = (v as f64 * 16_777_216.0).round_ties_even() as u16;
+        return s | q;
+    }
+    let m = a - 0x3800_0000;
+    let mut q = m >> 13;
+    let rest = m & 0x1FFF;
+    if rest > 0x1000 || rest == 0x1000 && q & 1 != 0 {
+        q += 1;
+    }
+    s | q as u16
+}
 
 /// What [`Shader::finish`](crate::emit::shader) found for one module.
 #[derive(Debug, Clone, Default)]
@@ -79,19 +132,65 @@ pub(crate) struct Before {
     bytes: usize,
     ssa: Option<String>,
     runs: Vec<(Vec<Event>, bool)>,
+    /// Its thread groups' runs, where it has any that hand something over.
+    groups: Vec<Did>,
+    size: [u32; 3],
+    /// Whether `runs` are [`run_by_lanes`]'s, and what the passes before those differed in.
+    branches: bool,
+    first: Option<String>,
+}
+
+/// The first input on which `m` does something else than `runs`, and how; and whether a run was stopped.
+fn differ(m: &Module, runs: &[(Vec<Event>, bool)], run: fn(&Module, u64) -> (Vec<Event>, bool)) -> (Option<String>, bool) {
+    let mut stopped = false;
+    for (n, (&seed, (want, cut))) in SEEDS.iter().zip(runs).enumerate() {
+        let (got, cut_after) = run(m, seed);
+        stopped |= *cut || cut_after;
+        // A run stopped at its number of blocks gets further with fewer blocks: then what both did is compared.
+        let both = if *cut { want.len().min(got.len()) } else { usize::MAX };
+        let same = if *cut { got[..both] == want[..both] } else { &got == want && !cut_after };
+        if !same {
+            let at = want.iter().zip(&got).position(|(a, b)| a != b).unwrap_or(want.len().min(got.len()));
+            let (w, g) = (want.get(at), got.get(at));
+            return (Some(format!("input {n}: effect {at} of {}/{}: {w:?} became {g:?}", want.len(), got.len())), stopped);
+        }
+    }
+    (None, stopped)
+}
+
+/// The groups run: the input, and whether the waves run last to first.
+const GROUPS: [(u64, bool); 4] = [(3 | SMALL, false), (5 | SMALL, true), (7, false), (9 | SMALL, true)];
+
+fn groups(m: &Module, size: [u32; 3]) -> Vec<Did> {
+    GROUPS.iter().map(|&(seed, back)| Group::run(m, seed, size, back)).collect()
 }
 
 /// One effect of a run: what (a function's name, or the instruction's
 /// kind) and its operands' values; or how the run ended.
-type Event = (String, Vec<u64>);
+pub(super) type Event = (String, Vec<u64>);
 
-pub(crate) fn before(m: &Module) -> Before {
-    Before {
-        shape: m.written_shape(),
-        bytes: if armed() { m.write().len() } else { 0 },
-        ssa: ssa(m).err(),
-        runs: SEEDS.iter().map(|&s| run(m, s)).collect(),
+/// Notes what `m` does, of thread groups of `size` (a compute program), and runs [`MEET`] over it if `passes` has it.
+pub(crate) fn before(m: &mut Module, passes: u32, size: Option<[u32; 3]>) -> Before {
+    let (shape, bytes, ssa) = (m.written_shape(), if armed() { m.write().len() } else { 0 }, ssa(m).err());
+    let meets = passes & MEET != 0 && !m.meetings.is_empty();
+    // (The smaller groups: one of 1024 threads takes seconds.)
+    let size = size.filter(|s| meets && s.iter().product::<u32>() <= 256);
+    let groups = size.map_or(Vec::new(), |s| groups(m, s));
+    if meets {
+        m.optimise(MEET);
+        m.meetings.clear();
     }
+    let mut runs: Vec<_> = SEEDS.iter().map(|&s| run(m, s)).collect();
+    // The passes that take branches away are compared with what the others left, by the lanes a wave operation has
+    // and not by the blocks before it; the others first, by the blocks.
+    let branches = passes & (FLAT | JOIN) != 0;
+    let mut first = None;
+    if branches {
+        m.optimise(passes & !(MEET | FLAT | JOIN));
+        first = differ(m, &runs, run).0;
+        runs = SEEDS.iter().map(|&s| run_by_lanes(m, s)).collect();
+    }
+    Before { shape, bytes, ssa, runs, groups, size: size.unwrap_or_default(), branches, first }
 }
 
 /// Compares `m` (after the passes) with what [`before`] found, and keeps the
@@ -107,24 +206,13 @@ pub(crate) fn after(m: &Module, before: Before, bitcode: &[u8], strict: bool) {
         bitcode: (bitcode.len(), fnv(bitcode)),
         ..Report::default()
     };
-    for (n, (&seed, (want, cut))) in SEEDS.iter().zip(&before.runs).enumerate() {
-        let (got, cut_after) = run(m, seed);
-        report.cut |= *cut || cut_after;
-        if &got != want || *cut != cut_after {
-            let at = want
-                .iter()
-                .zip(&got)
-                .position(|(a, b)| a != b)
-                .unwrap_or(want.len().min(got.len()));
-            report.differs = Some(format!(
-                "input {n}: effect {at} of {}/{}: {:?} became {:?}",
-                want.len(),
-                got.len(),
-                want.get(at),
-                got.get(at)
-            ));
-            break;
-        }
+    let (found, cut) = differ(m, &before.runs, if before.branches { run_by_lanes } else { run });
+    report.differs = before.first.map(|d| format!("before the branches: {d}")).or(found);
+    report.cut = cut;
+    if report.differs.is_none() && !before.groups.is_empty() {
+        let got = groups(m, before.size);
+        let differ = before.groups.iter().zip(&got).enumerate().find_map(|(n, (a, b))| Some((n, differs(a, b)?)));
+        report.differs = differ.map(|(n, d)| format!("group {n}: {d}"));
     }
     if strict {
         assert!(
@@ -281,7 +369,7 @@ fn through(
 }
 
 /// A 64-bit mix of `words` under `seed` (splitmix64 steps).
-fn hash(seed: u64, words: &[u64]) -> u64 {
+pub(super) fn hash(seed: u64, words: &[u64]) -> u64 {
     let mut h = seed ^ 0x6A09_E667_F3BC_C908;
     for &w in words {
         h ^= w;
@@ -294,13 +382,280 @@ fn hash(seed: u64, words: &[u64]) -> u64 {
     h
 }
 
-fn name_word(name: &str) -> u64 {
+pub(super) fn name_word(name: &str) -> u64 {
     fnv(name.as_bytes())
+}
+
+/// What an operation without memory, calls or joins gives for the operands `args`.
+pub(super) fn pure(m: &Module, seed: u64, inst: &Inst, args: &[u64]) -> u64 {
+    let bits = |ty: Ty| match m.types[ty.0 as usize] {
+        TypeDef::Int(b) => Some(b),
+        _ => None,
+    };
+    let is_float = |ty: Ty| matches!(m.types[ty.0 as usize], TypeDef::Float);
+    let ty = inst.ty;
+    match &inst.op {
+        Op::Bin(op, ..) => {
+            let (x, y) = (args[0], args[1]);
+            match bits(ty) {
+                Some(w) => {
+                    let r = match op {
+                        Bin::Add => x.wrapping_add(y),
+                        Bin::Sub => x.wrapping_sub(y),
+                        Bin::Mul => x.wrapping_mul(y),
+                        Bin::UDiv => x.checked_div(y).unwrap_or(0),
+                        Bin::SDiv => {
+                            let (sx, sy) = (signed(w, x), signed(w, y));
+                            sx.checked_div(sy).unwrap_or(0) as u64
+                        }
+                        Bin::URem => x.checked_rem(y).unwrap_or(0),
+                        Bin::Shl => {
+                            if y < u64::from(w) {
+                                x << y
+                            } else {
+                                0
+                            }
+                        }
+                        Bin::LShr => {
+                            if y < u64::from(w) {
+                                x >> y
+                            } else {
+                                0
+                            }
+                        }
+                        Bin::AShr => (signed(w, x) >> y.min(u64::from(w) - 1)) as u64,
+                        Bin::And => x & y,
+                        Bin::Or => x | y,
+                        Bin::Xor => x ^ y,
+                    };
+                    r & mask(w)
+                }
+                None if is_float(ty) => {
+                    let (x, y) = (f32::from_bits(x as u32), f32::from_bits(y as u32));
+                    let r = match op {
+                        Bin::Add => x + y,
+                        Bin::Sub => x - y,
+                        Bin::Mul => x * y,
+                        Bin::SDiv => x / y,
+                        _ => f32::from_bits(hash(
+                            seed,
+                            &[3, *op as u64, x.to_bits().into(), y.to_bits().into()],
+                        ) as u32),
+                    };
+                    u64::from(r.to_bits())
+                }
+                None if matches!(m.types[ty.0 as usize], TypeDef::Half) => {
+                    let (x, y) = (ext16(x), ext16(y));
+                    u64::from(rne16(match op {
+                        Bin::Add => x + y,
+                        Bin::Sub => x - y,
+                        Bin::Mul => x * y,
+                        _ => x / y,
+                    }))
+                }
+                None => hash(seed, &[4, *op as u64, x, y]),
+            }
+        }
+        Op::Cmp(p, a, _) => {
+            let (x, y) = (args[0], args[1]);
+            let holds = match bits(m.type_of(*a)) {
+                Some(w) => {
+                    let (sx, sy) = (signed(w, x), signed(w, y));
+                    match *p {
+                        pred::EQ => x == y,
+                        pred::NE => x != y,
+                        pred::IUGT => x > y,
+                        pred::IUGE => x >= y,
+                        pred::IULT => x < y,
+                        pred::IULE => x <= y,
+                        pred::SGT => sx > sy,
+                        pred::SGE => sx >= sy,
+                        pred::SLT => sx < sy,
+                        _ => sx <= sy,
+                    }
+                }
+                None => {
+                    let half = matches!(m.types[m.type_of(*a).0 as usize], TypeDef::Half);
+                    let of = |v: u64| if half { ext16(v) } else { f32::from_bits(v as u32) };
+                    let (x, y) = (of(x), of(y));
+                    if x.is_nan() || y.is_nan() {
+                        p & 8 != 0
+                    } else {
+                        (p & 1 != 0 && x == y)
+                            || (p & 2 != 0 && x > y)
+                            || (p & 4 != 0 && x < y)
+                    }
+                }
+            };
+            u64::from(holds)
+        }
+        Op::Select(..) => {
+            if args[0] & 1 != 0 {
+                args[1]
+            } else {
+                args[2]
+            }
+        }
+        Op::Cast(op, x) => {
+            let from_ty = m.type_of(*x);
+            let x = args[0];
+            let f = || f32::from_bits(x as u32);
+            let r = match op {
+                Cast::Trunc | Cast::ZExt | Cast::Bitcast => x,
+                Cast::SExt => signed(bits(from_ty).unwrap_or(64), x) as u64,
+                Cast::FpToUi => f() as u64,
+                Cast::FpToSi => f() as i64 as u64,
+                Cast::FpTrunc => u64::from(rne16(f())),
+                Cast::FpExt => {
+                    let h = x as u16;
+                    let s = u32::from(h & 0x8000) << 16;
+                    let e = u32::from((h >> 10) & 0x1F);
+                    let m = u32::from(h & 0x3FF);
+                    let bits = if e == 0 {
+                        if m == 0 { s } else {
+                            let shift = m.leading_zeros() - 21;
+                            s | ((127 - 14 - shift) << 23) | ((m << shift) & 0x3FF) << 13
+                        }
+                    } else if e == 31 {
+                        s | 0x7F80_0000 | (m << 13)
+                    } else {
+                        s | ((e + 112) << 23) | (m << 13)
+                    };
+                    u64::from(bits)
+                }
+                Cast::UiToFp => u64::from((x as f32).to_bits()),
+                Cast::SiToFp => {
+                    u64::from((signed(bits(from_ty).unwrap_or(64), x) as f32).to_bits())
+                }
+            };
+            fit(m, ty, r)
+        }
+        Op::Extract(_, n) => fit(m, ty, small(seed, hash(seed, &[5, args[0], u64::from(*n)]))),
+        Op::Gep(t, ..) => {
+            let mut w = vec![6, u64::from(t.0)];
+            w.extend(args);
+            hash(seed, &w)
+        }
+        _ => unreachable!("not a pure operation"),
+    }
+}
+
+/// `x` as a value of type `ty` holds it.
+pub(super) fn fit(m: &Module, ty: Ty, x: u64) -> u64 {
+    match m.types[ty.0 as usize] {
+        TypeDef::Int(b) => x & mask(b),
+        TypeDef::Float => x & 0xFFFF_FFFF,
+        TypeDef::Half => x & 0xFFFF,
+        _ => x,
+    }
+}
+
+/// The value of constant `c`.
+pub(super) fn constant(m: &Module, c: u32, seed: u64) -> u64 {
+    let (ty, k) = &m.consts[c as usize];
+    match k {
+        Const::Int(x) => match m.types[ty.0 as usize] {
+            TypeDef::Int(b) => *x as u64 & mask(b),
+            _ => *x as u64,
+        },
+        Const::Float(b) => u64::from(*b),
+        Const::Undef => {
+            let x = hash(seed, &[0xBAD, u64::from(ty.0)]);
+            match m.types[ty.0 as usize] {
+                TypeDef::Int(b) => x & mask(b),
+                TypeDef::Float => x & 0xFFFF_FFFF,
+                _ => x,
+            }
+        }
+        Const::Aggregate(fields) => {
+            let f: Vec<u64> = fields.iter().map(|&f| constant(m, f, seed)).collect();
+            hash(
+                seed,
+                &[u64::from(ty.0)].into_iter().chain(f).collect::<Vec<_>>(),
+            )
+        }
+    }
+}
+
+/// Per block: the first block every way on from it to the end goes through (`usize::MAX`: none).
+fn together_again(m: &Module) -> Vec<usize> {
+    let n = m.blocks.len();
+    let succs = |b: usize| super::super::successors(m.blocks[b].term);
+    let mut preds = vec![Vec::new(); n + 1];
+    for b in 0..n {
+        for &s in succs(b).iter() {
+            preds[s].push(b);
+        }
+        if matches!(m.blocks[b].term, Some(Term::Ret)) {
+            preds[n].push(b);
+        }
+    }
+    // Backwards from the end (`n`), each block after those it leads to.
+    let (mut number, mut post) = (vec![usize::MAX; n + 1], Vec::new());
+    let (mut seen, mut stack) = (vec![false; n + 1], vec![(n, 0usize)]);
+    seen[n] = true;
+    while let Some(top) = stack.last_mut() {
+        let (b, k) = *top;
+        top.1 += 1;
+        match preds[b].get(k) {
+            Some(&p) if !seen[p] => {
+                seen[p] = true;
+                stack.push((p, 0));
+            }
+            Some(_) => {}
+            None => {
+                number[b] = post.len();
+                post.push(b);
+                stack.pop();
+            }
+        }
+    }
+    let mut next = vec![usize::MAX; n + 1];
+    next[n] = n;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in post.iter().rev().filter(|&&b| b != n) {
+            let ends = matches!(m.blocks[b].term, Some(Term::Ret)).then_some(n);
+            let mut new = usize::MAX;
+            for s in succs(b).iter().copied().chain(ends).filter(|&s| next[s] != usize::MAX) {
+                if new == usize::MAX {
+                    new = s;
+                    continue;
+                }
+                let (mut x, mut y) = (s, new);
+                while x != y {
+                    while number[x] < number[y] {
+                        x = next[x];
+                    }
+                    while number[y] < number[x] {
+                        y = next[y];
+                    }
+                }
+                new = x;
+            }
+            if next[b] != new {
+                next[b] = new;
+                changed = true;
+            }
+        }
+    }
+    next.truncate(n);
+    next
 }
 
 /// Runs `m` with the made-up inputs of `seed`: its effects in order, and
 /// whether it was stopped at [`MAX_BLOCKS`].
 pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
+    run_as(m, seed, false)
+}
+
+/// [`run`], but wave operations see the branches the thread is inside of instead of the blocks it ran.
+fn run_by_lanes(m: &Module, seed: u64) -> (Vec<Event>, bool) {
+    run_as(m, seed, true)
+}
+
+fn run_as(m: &Module, seed: u64, by_lanes: bool) -> (Vec<Event>, bool) {
     let mut trace: Vec<Event> = Vec::new();
     if m.blocks.is_empty() {
         return (trace, false);
@@ -313,36 +668,21 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
         _ => None,
     };
     let is_float = |ty: Ty| matches!(m.types[ty.0 as usize], TypeDef::Float);
-    let fit = |ty: Ty, x: u64| match m.types[ty.0 as usize] {
-        TypeDef::Int(b) => x & mask(b),
-        TypeDef::Float => x & 0xFFFF_FFFF,
-        _ => x,
-    };
+    let fit = |ty: Ty, x: u64| fit(m, ty, x);
     let mut vals: Vec<Option<u64>> = vec![None; m.insts.len()];
     let mut memory: HashMap<u64, u64> = HashMap::new();
     // Bumped by every effect: what reads of memory see.
     let mut writes = 0u64;
-    // Bumped by every effect and every block entered: what wave operations
-    // see (the lanes running them).
+    // The branches the thread is inside of (each with the block where its two sides are together again), as a hash of
+    // their outcomes: which lanes run with it, what wave operations see. (Not the blocks entered: a branch both of
+    // whose sides are over has every lane back that was there before it.)
+    let meets = together_again(m);
+    let mut inside: Vec<(usize, u64, V, u32)> = Vec::new();
+    // How often each value was made: a branch on a value the thread is inside of a branch on already parts no lanes
+    // (unless it was made anew since, in a loop).
+    let mut times = vec![0u32; m.insts.len()];
+    // Bumped by every effect: they see those too.
     let mut lanes = 0u64;
-    fn constant(m: &Module, c: u32, seed: u64) -> u64 {
-        let (ty, k) = &m.consts[c as usize];
-        match k {
-            Const::Int(x) => match m.types[ty.0 as usize] {
-                TypeDef::Int(b) => *x as u64 & mask(b),
-                _ => *x as u64,
-            },
-            Const::Float(b) => u64::from(*b),
-            Const::Undef => 0,
-            Const::Aggregate(fields) => {
-                let f: Vec<u64> = fields.iter().map(|&f| constant(m, f, seed)).collect();
-                hash(
-                    seed,
-                    &[u64::from(ty.0)].into_iter().chain(f).collect::<Vec<_>>(),
-                )
-            }
-        }
-    }
     let eval = |vals: &[Option<u64>], v: V| -> Result<u64, String> {
         match v {
             V::Inst(i) => vals[i as usize].ok_or_else(|| format!("%{i} read before it ran")),
@@ -361,7 +701,10 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
     let mut path: Vec<usize> = Vec::new();
     for _ in 0..MAX_BLOCKS {
         let blk = &m.blocks[b];
-        lanes += 1;
+        lanes += u64::from(!by_lanes);
+        while inside.last().is_some_and(|x| x.0 == b) {
+            inside.pop();
+        }
         // Joins take their values together, before any is assigned.
         let mut joined = Vec::with_capacity(blk.phis.len());
         for &p in &blk.phis {
@@ -395,6 +738,7 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
         }
         for (p, x) in joined {
             vals[p as usize] = x;
+            times[p as usize] += 1;
         }
         // What `Module::write` writes: an instruction nothing reads that
         // has no effect is not run.
@@ -412,136 +756,7 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
             }
             let ty = inst.ty;
             let r = match &inst.op {
-                Op::Bin(op, ..) => {
-                    let (x, y) = (args[0], args[1]);
-                    match bits(ty) {
-                        Some(w) => {
-                            let r = match op {
-                                Bin::Add => x.wrapping_add(y),
-                                Bin::Sub => x.wrapping_sub(y),
-                                Bin::Mul => x.wrapping_mul(y),
-                                Bin::UDiv => x.checked_div(y).unwrap_or(0),
-                                Bin::SDiv => {
-                                    let (sx, sy) = (signed(w, x), signed(w, y));
-                                    sx.checked_div(sy).unwrap_or(0) as u64
-                                }
-                                Bin::URem => x.checked_rem(y).unwrap_or(0),
-                                Bin::Shl => {
-                                    if y < u64::from(w) {
-                                        x << y
-                                    } else {
-                                        0
-                                    }
-                                }
-                                Bin::LShr => {
-                                    if y < u64::from(w) {
-                                        x >> y
-                                    } else {
-                                        0
-                                    }
-                                }
-                                Bin::AShr => (signed(w, x) >> y.min(u64::from(w) - 1)) as u64,
-                                Bin::And => x & y,
-                                Bin::Or => x | y,
-                                Bin::Xor => x ^ y,
-                            };
-                            r & mask(w)
-                        }
-                        None if is_float(ty) => {
-                            let (x, y) = (f32::from_bits(x as u32), f32::from_bits(y as u32));
-                            let r = match op {
-                                Bin::Add => x + y,
-                                Bin::Sub => x - y,
-                                Bin::Mul => x * y,
-                                Bin::SDiv => x / y,
-                                _ => f32::from_bits(hash(
-                                    seed,
-                                    &[3, *op as u64, x.to_bits().into(), y.to_bits().into()],
-                                ) as u32),
-                            };
-                            u64::from(r.to_bits())
-                        }
-                        None => hash(seed, &[4, *op as u64, x, y]),
-                    }
-                }
-                Op::Cmp(p, a, _) => {
-                    let (x, y) = (args[0], args[1]);
-                    let holds = match bits(m.type_of(*a)) {
-                        Some(w) => {
-                            let (sx, sy) = (signed(w, x), signed(w, y));
-                            match *p {
-                                pred::EQ => x == y,
-                                pred::NE => x != y,
-                                pred::IUGT => x > y,
-                                pred::IUGE => x >= y,
-                                pred::IULT => x < y,
-                                pred::IULE => x <= y,
-                                pred::SGT => sx > sy,
-                                pred::SGE => sx >= sy,
-                                pred::SLT => sx < sy,
-                                _ => sx <= sy,
-                            }
-                        }
-                        None => {
-                            let (x, y) = (f32::from_bits(x as u32), f32::from_bits(y as u32));
-                            if x.is_nan() || y.is_nan() {
-                                p & 8 != 0
-                            } else {
-                                (p & 1 != 0 && x == y)
-                                    || (p & 2 != 0 && x > y)
-                                    || (p & 4 != 0 && x < y)
-                            }
-                        }
-                    };
-                    u64::from(holds)
-                }
-                Op::Select(..) => {
-                    if args[0] & 1 != 0 {
-                        args[1]
-                    } else {
-                        args[2]
-                    }
-                }
-                Op::Cast(op, x) => {
-                    let from_ty = m.type_of(*x);
-                    let x = args[0];
-                    let f = || f32::from_bits(x as u32);
-                    let r = match op {
-                        Cast::Trunc | Cast::ZExt | Cast::Bitcast => x,
-                        Cast::SExt => signed(bits(from_ty).unwrap_or(64), x) as u64,
-                        Cast::FpToUi => f() as u64,
-                        Cast::FpToSi => f() as i64 as u64,
-                        Cast::FpTrunc => u64::from(crate::emit::f16_host_tests::rne16(f())),
-                        Cast::FpExt => {
-                            let h = x as u16;
-                            let s = u32::from(h & 0x8000) << 16;
-                            let e = u32::from((h >> 10) & 0x1F);
-                            let m = u32::from(h & 0x3FF);
-                            let bits = if e == 0 {
-                                if m == 0 { s } else {
-                                    let shift = m.leading_zeros() - 21;
-                                    s | ((127 - 14 - shift) << 23) | ((m << shift) & 0x3FF) << 13
-                                }
-                            } else if e == 31 {
-                                s | 0x7F80_0000 | (m << 13)
-                            } else {
-                                s | ((e + 112) << 23) | (m << 13)
-                            };
-                            u64::from(bits)
-                        }
-                        Cast::UiToFp => u64::from((x as f32).to_bits()),
-                        Cast::SiToFp => {
-                            u64::from((signed(bits(from_ty).unwrap_or(64), x) as f32).to_bits())
-                        }
-                    };
-                    fit(ty, r)
-                }
-                Op::Extract(_, n) => fit(ty, hash(seed, &[5, args[0], u64::from(*n)])),
-                Op::Gep(t, ..) => {
-                    let mut w = vec![6, u64::from(t.0)];
-                    w.extend(&args);
-                    hash(seed, &w)
-                }
+                Op::Bin(..) | Op::Cmp(..) | Op::Select(..) | Op::Cast(..) | Op::Extract(..) | Op::Gep(..) => pure(m, seed, inst, &args),
                 Op::Load(_) => {
                     let p = args[0];
                     let x = memory
@@ -593,7 +808,7 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
                         // A host table reads the same whatever the program stores (`opt::TABLES`).
                         Effect::Reads if operands.len() > 1 && m.host_tables.contains(&operands[1]) => {}
                         Effect::Reads => w.push(writes),
-                        Effect::Lanes => w.push(lanes),
+                        Effect::Lanes => w.extend([lanes, inside.last().map_or(0, |x| x.1)]),
                         Effect::Writes => {
                             trace.push((func.name.clone(), args.clone()));
                             writes += 1;
@@ -601,7 +816,15 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
                             w.push(writes);
                         }
                     }
-                    fit(ty, hash(seed, &w))
+                    let x = match (func.name.as_str(), &args[..]) {
+                        ("dx.op.unary.f32", &[6, x]) => x & 0x7FFF_FFFF,
+                        ("dx.op.unary.f16", &[6, x]) => x & 0x7FFF,
+                        ("dx.op.unary.f32", &[7, x]) => u64::from(f32::from_bits(x as u32).max(0.0).min(1.0).to_bits()),
+                        ("dx.op.unary.f16", &[7, x]) => u64::from(rne16(ext16(x).max(0.0).min(1.0))),
+                        _ => hash(seed, &w),
+                    };
+                    let read = matches!(effects[*f as usize], Effect::Reads | Effect::Lanes);
+                    fit(ty, if read { small(seed, x) } else { x })
                 }
                 Op::Phi(_) => {
                     fail(&mut trace, format!("join %{i} in a block's body"));
@@ -609,6 +832,7 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
                 }
             };
             vals[i as usize] = Some(r);
+            times[i as usize] += 1;
         }
         from = b;
         let passes_on = blk.phis.is_empty() && matches!(blk.term, Some(Term::Br(_)));
@@ -627,8 +851,14 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
             }
             Some(Term::Br(t)) => t,
             Some(Term::CondBr(c, t, f)) => match eval(&vals, c) {
-                Ok(x) if x & 1 != 0 => t,
-                Ok(_) => f,
+                Ok(x) => {
+                    let made = if let V::Inst(i) = c { times[i as usize] } else { 0 };
+                    if by_lanes && t != f && made != 0 && !inside.iter().any(|x| (x.2, x.3) == (c, made)) {
+                        let outer = inside.last().map_or(0, |x| x.1);
+                        inside.push((meets[from], hash(seed, &[11, outer, x & 1]), c, made));
+                    }
+                    if x & 1 != 0 { t } else { f }
+                }
                 Err(e) => {
                     fail(&mut trace, e);
                     return (trace, false);

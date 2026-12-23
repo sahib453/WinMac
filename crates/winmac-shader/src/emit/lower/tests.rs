@@ -2347,13 +2347,13 @@ fn metal_valu(body: &[u32], native_metal: bool) -> Lowered {
 
 #[test]
 fn metal_class_masks_must_include_both_signs() {
-    for mask in [516, 504, 4, 512] {
+    for mask in [516, 504, 3, 519, 4, 512] {
         let body = [
             0xD488_006A, 257 | (255 << 9), mask, // v_cmp_class_f32 vcc, v1, mask
             0xD501_0000, 128 | (129 << 9) | (106 << 18), // v_cndmask_b32 v0, 0, 1, vcc
         ];
         let (base, metal) = (metal_valu(&body, false), metal_valu(&body, true));
-        if matches!(mask, 516 | 504) {
+        if matches!(mask, 516 | 504 | 3 | 519) {
             assert!(metal.shape.instructions < base.shape.instructions);
         } else {
             assert!(metal.dxil == base.dxil);

@@ -23,6 +23,7 @@ use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usa
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source, USER_DATA};
 use crate::structure::{Atom, Bool, LaneExit, Map, Set, Structured};
 
+mod class_range;
 mod barriers;
 mod atomics;
 mod buffer;
@@ -51,6 +52,7 @@ pub(crate) use mesh::{KeptOutputs, idle_clip, plan_merge};
 pub(crate) use halves::Local as HalvesLocal;
 pub(crate) use mac::Mac;
 pub(crate) use exchange::wanted as exchanges_wanted;
+pub(crate) use together::group_values;
 #[cfg(test)]
 pub(crate) use f64_sum::count_f64_high;
 #[cfg(test)]
@@ -9121,6 +9123,16 @@ impl<'a> Lower<'a> {
                     let inf = self.s.m.i32(0x7f80_0000);
                     let p = if mask == 516 { pred::EQ } else { pred::IULT };
                     let r = self.s.m.cmp(c, p, mag, inf);
+                    self.lane_bits_for(inst, r);
+                    return Ok(());
+                }
+                if !f16 && self.x.mac.native_metal
+                    && let Some((p, least)) = self.s.m.int_value(mask).and_then(class_range::class_range)
+                {
+                    let abs = self.s.m.i32(0x7fff_ffff);
+                    let mag = self.s.m.bin(c, Bin::And, x, abs);
+                    let least = self.s.m.i32(least);
+                    let r = self.s.m.cmp(c, p, mag, least);
                     self.lane_bits_for(inst, r);
                     return Ok(());
                 }

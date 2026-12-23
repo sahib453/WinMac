@@ -360,6 +360,9 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   d WINMAC_HALVES_FAST_FIRST 1
   d WINMAC_HALVES_GROUP_SKIP 1
   d WINMAC_SHADER_CLEAN 1
+  # The clean-up passes from 64 up give the same results in less GPU time. 64 and 128 are measured on an M4 Pro (Apple
+  # family 9) only, so other families keep the passes they had; 256 and 512 are not measured alone: on nowhere yet.
+  if [ "$fg_family" = 1009 ]; then d WINMAC_SHADER_CLEAN_PASSES 223; else d WINMAC_SHADER_CLEAN_PASSES 31; fi
   d WINMAC_METAL_REFLECTION_OPT 1
   d WINMAC_SHADOW_26 1
   # Metal 4: command queue with inline MetalFX, exact-box blit coalescing, Metal 4 pipeline compiler (families 7 and 8
