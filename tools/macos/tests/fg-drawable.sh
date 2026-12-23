@@ -35,12 +35,13 @@ int main(int argc, char **argv) {
             layer.second = mask & 2 ? (id)[NSObject new] : nil;
             BOOL want_fg = (mask & 4) != 0;
             struct { uint64_t waited_ns; } args = {0}, *a = &args;
-            uint64_t asked = 10, before_fg = 0;
+            uint64_t asked = 10, before_fg = 0, before_real = 0;
 OBJC
-    sed -n '/id<CAMetalDrawable> drawable_interp = want_fg/,/^        if (!drawable) {$/ {
-        /^        if (!drawable) {$/!p
+    sed -n '/id<CAMetalDrawable> drawable_interp = want_fg/,/^[[:space:]]*real_drawable = drawable;$/ {
+        /^[[:space:]]*real_drawable = drawable;$/!p
     }' tools/macos/metal-bridge.sh
     cat <<'OBJC'
+            assert(before_real == 0);
             BOOL rescue = enabled && want_fg && layer.first && !layer.second;
             assert(layer.calls == (want_fg ? 2 : 1));
             assert(args.waited_ns == 32);

@@ -215,6 +215,12 @@ Each entry says which Macs it applies to, by chip and Apple GPU family: M1 is fa
 
 **If an AI agent is setting WinMac up for you:** it must read this section, find your chip, and tell you which entries apply to your Mac before the first start.
 
+### Frame generation on a fixed-refresh monitor
+
+**Applies to:** tested on Apple family 10 (M5 Pro) with an external 4K 60 Hz display in the original contribution. Other families and the rebased presenter await gameplay testing.
+
+To try the optional presenter, set `WINMAC_METALFX_FG_SPACING=0 WINMAC_METALFX_FG_PRESENTER=1`. The presenter moves drawable acquisition off the title thread. Existing frame spacing remains the default.
+
 ### Coloured speckles on water, and fringes on edges in dark scenes
 
 **Applies to:** seen on Apple family 10 (M5 Air, M5 Pro, M5 Max, with temporal upscaling) and on an M6; other families are not measured.

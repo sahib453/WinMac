@@ -480,12 +480,12 @@ static uint8_t hud_char_code(char ch)
 }
 
 // When frame generation presented each of its last made frames, for the counter (to show the rate frame generation
-// presents at beside the title's). Written and read on the presenting thread.
-static u64 fg_shown_ts[64];
-static unsigned fg_shown_head;
+// presents at beside the title's). The optional presenter records submissions from its worker.
+static _Atomic u64 fg_shown_ts[64];
+static _Atomic unsigned fg_shown_head;
 static void fg_note_shown(void)
 {
-    fg_shown_ts[fg_shown_head++ & 63] = now_ns();
+    atomic_store(&fg_shown_ts[atomic_fetch_add(&fg_shown_head, 1) & 63], now_ns());
 }
 
 // The pipeline queue as the PE side last told it (each present): pipelines queued and not made yet, and made so far.

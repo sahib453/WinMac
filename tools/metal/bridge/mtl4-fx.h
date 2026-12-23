@@ -638,12 +638,14 @@ static BOOL fg_project_encode_mtl4(
 static BOOL present_mtl4_body_impl(
     struct present_args *a, id<CAMetalDrawable> drawable, id<CAMetalDrawable> drawable_interp,
     id<MTLTexture> target, BOOL fit, MTLViewport viewport, id<MTLRenderPipelineState> pipeline,
-    u64 start, u64 before_fg, u64 before_real, u64 real_ns) API_AVAILABLE(macos(26.0))
+    u64 start, u64 before_fg, u64 before_real, u64 real_ns, PresenterFrame *slot,
+    id<MTLRenderPipelineState> copy, id<MTLTexture> made_target) API_AVAILABLE(macos(26.0))
 {
     if (!mtl4_fx_is_ready || !mtl4_disp_queue) return NO;
     mtl4_check_queue_health_locked();
     mtl4_check_disp_queue_health_locked(&mtl4_disp_queue, &mtl4_disp_fence, &mtl4_disp_fence_armed, &mtl4_disp_done_val);
     if (atomic_load(&mtl4_gpu_halted)) {
+        if (slot) presenter_send(slot, nil, nil, copy, 0, 0);
         pthread_mutex_unlock(&submit_lock);
         a->width = target.width;
         a->height = target.height;
@@ -658,6 +660,7 @@ static BOOL present_mtl4_body_impl(
     id<MTL4ArgumentTable> at_f = (id<MTL4ArgumentTable>)mtl4_at_pres_f;
     u64 frame_id = a->frame;
 
+    PresenterReady made_ready = nil;
     id<MTLTexture> src = a->texture ? OBJ(a->texture) : nil;
     int filter = pipeline ? present_filter() : 0;
     id<MTLTexture> present_src = src;
@@ -752,7 +755,7 @@ static BOOL present_mtl4_body_impl(
                     && fg_prev_fmt == (u64)src.pixelFormat
                     && (fg_prev_usage & (u64)col_u) == (u64)col_u;
                 fg_prev_split = split;
-                if (!prev_matches || !drawable_interp) {
+                if (!prev_matches || !made_target) {
                     fg_project_ready = fg_was_projected = NO;
                     id<MTLTexture> seed = mfx_ensure_private_tex(
                         &fg_prev_color, &fg_prev_w, &fg_prev_h, &fg_prev_fmt, &fg_prev_usage,
@@ -767,7 +770,7 @@ static BOOL present_mtl4_body_impl(
                         atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
                         fg_need_reset = 1;
                     }
-                    drawable_interp = nil;
+                    made_target = nil; drawable_interp = nil;
                 } else {
                     u64 now_fg = now_ns();
                     double elapsed_s = (fg_prev_time_ns > 0 && now_fg > fg_prev_time_ns)
@@ -788,7 +791,7 @@ static BOOL present_mtl4_body_impl(
                         fg_seed_dst = fg_prev_color;
                         fg_seeded_this_frame = 1;
                         fg_need_reset = 1;
-                        drawable_interp = nil;
+                        made_target = nil; drawable_interp = nil;
                     } else {
                         NSMutableArray *fg_retain = [NSMutableArray new];
                         id<MTLTexture> cur_c = mfx_ensure_private_tex(
@@ -979,7 +982,7 @@ static BOOL present_mtl4_body_impl(
                                         projected ? "Projected" : "MetalFX",
                                         (unsigned long)out_w, (unsigned long)out_h, (unsigned long)src.pixelFormat,
                                         (unsigned long)in_w, (unsigned long)in_h, (int)split,
-                                        (unsigned long)drawable_interp.texture.width, (unsigned long)drawable_interp.texture.height);
+                                        (unsigned long)made_target.width, (unsigned long)made_target.height);
                             }
                             if (split && !projected) {
                                 static dispatch_once_t m4_ui_split_once;
@@ -1016,17 +1019,17 @@ static BOOL present_mtl4_body_impl(
                             fg_paced_real = bail_hold ? 0 : 1;
                             fg_pace_dt = bail_hold ? 0.0 : half_dt;
                         } else {
-                            drawable_interp = nil;
+                            made_target = nil; drawable_interp = nil;
                         }
                     }
                 }
             } else {
-                drawable_interp = nil;
+                made_target = nil; drawable_interp = nil;
             }
         } else {
             atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
             fg_need_reset = 1;
-            drawable_interp = nil;
+            made_target = nil; drawable_interp = nil;
         }
     }
     if (fg_project_enabled && !fg_seeded_this_frame && !fg_paced_real) {
@@ -1097,7 +1100,7 @@ static BOOL present_mtl4_body_impl(
     [dq4 waitForEvent:mtl4_xev value:handoff_val];
 
     // Stage 3a: interpolated frame drawable blit on dedicated display queue dq4.
-    if (fg_disp_ready && drawable_interp) {
+    if (fg_disp_ready && made_target) {
         id<MTL4CommandAllocator> ialloc = (id<MTL4CommandAllocator>)mtl4_pres_alloc[disp_ip_slot];
         id<MTL4CommandBuffer> cb_i4 = (id<MTL4CommandBuffer>)mtl4_pres_cb[disp_ip_slot];
         id<MTLBuffer> iubuf = mtl4_pres_ubuf[disp_ip_slot];
@@ -1112,7 +1115,7 @@ static BOOL present_mtl4_body_impl(
         [cb_i4 beginCommandBufferWithAllocator:ialloc];
         if (residency && detach_on()) [cb_i4 useResidencySet:residency];
 
-        id<MTLTexture> itarget = drawable_interp.texture;
+        id<MTLTexture> itarget = made_target;
         MTLViewport iviewport = picture_viewport(itarget.width, itarget.height, fit, disp_out_c.width, disp_out_c.height);
         id<MTLTexture> iscaled = (filter == 2)
             ? mtl4_fx4_prepare(disp_out_c, itarget.pixelFormat, (NSUInteger)iviewport.width, (NSUInteger)iviewport.height, &disp_i_retain)
@@ -1213,7 +1216,13 @@ static BOOL present_mtl4_body_impl(
 
         dispatch_semaphore_t isem = mtl4_pres_sem[disp_ip_slot];
         uint32_t idisp_gen = atomic_load_explicit(&mtl4_disp_gen, memory_order_relaxed);
+        dispatch_semaphore_t made_done = slot ? dispatch_semaphore_create(0) : nil;
+        __block BOOL made_ok = NO;
         MTL4CommitOptions *iopts = [MTL4CommitOptions new];
+        if (made_done) made_ready = ^{
+            dispatch_semaphore_wait(made_done, DISPATCH_TIME_FOREVER);
+            return made_ok;
+        };
         u64 interp_commit_ns = now_ns();
         [iopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
             (void)disp_i_retain;
@@ -1224,6 +1233,10 @@ static BOOL present_mtl4_body_impl(
                 mtl4_note_fault_gen("present_fg_disp", frame_id, idisp_gen, fb.error);
             }
             dispatch_semaphore_signal(isem);
+            if (made_done) {
+                made_ok = !fb.error;
+                dispatch_semaphore_signal(made_done);
+            }
         }];
         if (!disp_bail_hold && spacing_enabled()) {
             int was_slow = spacing_slow;
@@ -1234,13 +1247,17 @@ static BOOL present_mtl4_body_impl(
                 fg_pace_dt = disp_half_dt;
             }
         }
-        if (before_fg) pace_display(drawable_interp, frame_id, 1);
-        [dq4 waitForDrawable:drawable_interp];
+        if (!slot) {
+            if (before_fg) pace_display(drawable_interp, frame_id, 1);
+            [dq4 waitForDrawable:drawable_interp];
+        }
         [dq4 commit:&cb_i4 count:1 options:iopts];
-        [dq4 signalDrawable:drawable_interp];
-        [drawable_interp present];
-        fg_note_shown();
-        drawable_interp = nil;
+        if (!slot) {
+            [dq4 signalDrawable:drawable_interp];
+            [drawable_interp present];
+            fg_note_shown();
+        }
+        made_target = nil; drawable_interp = nil;
     } else if (fg_disp_ready) {
         dispatch_semaphore_signal(mtl4_pres_sem[disp_ip_slot]);
     }
@@ -1248,6 +1265,7 @@ static BOOL present_mtl4_body_impl(
     // Stage 3b: real frame drawable blit on dedicated display queue dq4.
     int rp_slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
     if (!mtl4_wait_sem(mtl4_pres_sem[rp_slot], "present_real")) {
+        if (slot) presenter_send(slot, made_ready, nil, copy, 0, 0);
         pthread_mutex_unlock(&submit_lock);
         a->width = target.width; a->height = target.height;
         a->cpu_ns = now_ns() - start; a->ok = 1;
@@ -1361,6 +1379,8 @@ static BOOL present_mtl4_body_impl(
     dispatch_semaphore_t rsem = mtl4_pres_sem[rp_slot];
     uint32_t rdisp_gen = atomic_load_explicit(&mtl4_disp_gen, memory_order_relaxed);
     NSMutableArray<id<MTLAllocation>> *real_defer_unres = defer_unresident_take();
+    dispatch_semaphore_t real_done = slot ? dispatch_semaphore_create(0) : nil;
+    __block BOOL real_ok = NO;
     MTL4CommitOptions *ropts = [MTL4CommitOptions new];
     u64 real_commit_ns = now_ns();
     [ropts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
@@ -1373,6 +1393,10 @@ static BOOL present_mtl4_body_impl(
             mtl4_note_fault_gen("present_real", frame_id, rdisp_gen, fb.error);
         }
         dispatch_semaphore_signal(rsem);
+        if (real_done) {
+            real_ok = !fb.error;
+            dispatch_semaphore_signal(real_done);
+        }
     }];
 
     if (!fg_paced_real && spacing_slow) {
@@ -1382,14 +1406,23 @@ static BOOL present_mtl4_body_impl(
         spacing_delay(&spacing, 0, 1);
         os_unfair_lock_unlock(&spacing_lock);
     }
-    if (before_fg) pace_display(drawable, frame_id, 0);
-    [dq4 waitForDrawable:drawable];
+    if (!slot) {
+        if (before_fg) pace_display(drawable, frame_id, 0);
+        [dq4 waitForDrawable:drawable];
+    }
     [dq4 commit:&cb_r4 count:1 options:ropts];
-    [dq4 signalDrawable:drawable];
+    if (!slot) [dq4 signalDrawable:drawable];
     u64 disp_done = ++mtl4_xval;
     [dq4 signalEvent:mtl4_xev value:disp_done];
     mtl4_disp_done_val = disp_done;
-    if (fg_paced_real) [drawable presentAfterMinimumDuration:fg_pace_dt];
+    if (slot) {
+        PresenterReady real_ready = ^{
+            dispatch_semaphore_wait(real_done, DISPATCH_TIME_FOREVER);
+            return real_ok;
+        };
+        presenter_send(slot, made_ready, real_ready, copy, fg_paced_real ? fg_pace_dt : 0,
+                       before_fg ? frame_id : 0);
+    } else if (fg_paced_real) [drawable presentAfterMinimumDuration:fg_pace_dt];
     else [drawable present];
 
     pthread_mutex_unlock(&submit_lock);
@@ -1404,11 +1437,12 @@ static BOOL present_mtl4_body_impl(
 static BOOL present_mtl4_body(
     struct present_args *a, id<CAMetalDrawable> drawable, id<CAMetalDrawable> drawable_interp,
     id<MTLTexture> target, BOOL fit, MTLViewport viewport, id<MTLRenderPipelineState> pipeline,
-    u64 start, u64 before_fg, u64 before_real, u64 real_ns)
+    u64 start, u64 before_fg, u64 before_real, u64 real_ns, PresenterFrame *slot,
+    id<MTLRenderPipelineState> copy, id<MTLTexture> made_target)
 {
     if (@available(macOS 26.0, *)) {
         return present_mtl4_body_impl(a, drawable, drawable_interp, target, fit, viewport,
-                                      pipeline, start, before_fg, before_real, real_ns);
+                                      pipeline, start, before_fg, before_real, real_ns, slot, copy, made_target);
     }
     return NO;
 }
@@ -1421,10 +1455,11 @@ static void mtl4_fg_project_release(void) {}
 static BOOL present_mtl4_body(
     struct present_args *a, id<CAMetalDrawable> drawable, id<CAMetalDrawable> drawable_interp,
     id<MTLTexture> target, BOOL fit, MTLViewport viewport, id<MTLRenderPipelineState> pipeline,
-    u64 start, u64 before_fg, u64 before_real, u64 real_ns)
+    u64 start, u64 before_fg, u64 before_real, u64 real_ns, PresenterFrame *slot,
+    id<MTLRenderPipelineState> copy, id<MTLTexture> made_target)
 {
     (void)a; (void)drawable; (void)drawable_interp; (void)target; (void)fit; (void)viewport;
-    (void)pipeline; (void)start; (void)before_fg; (void)before_real; (void)real_ns;
+    (void)slot; (void)copy; (void)made_target; (void)pipeline; (void)start; (void)before_fg; (void)before_real; (void)real_ns;
     return NO;
 }
 

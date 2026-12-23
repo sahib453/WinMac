@@ -669,10 +669,12 @@ static void mtl4_fg_project_release(void);
 static void mtl4_sync_to_m3(id<MTLCommandBuffer> m3_cb);
 static void mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb);
 struct present_args;
+typedef struct PresenterFrame PresenterFrame;
 static BOOL present_mtl4_body(
     struct present_args *a, id<CAMetalDrawable> drawable, id<CAMetalDrawable> drawable_interp,
     id<MTLTexture> target, BOOL fit, MTLViewport viewport, id<MTLRenderPipelineState> pipeline,
-    u64 start, u64 before_fg, u64 before_real, u64 real_ns);
+    u64 start, u64 before_fg, u64 before_real, u64 real_ns, PresenterFrame *slot,
+    id<MTLRenderPipelineState> copy, id<MTLTexture> made_target);
 
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
@@ -775,72 +777,7 @@ static struct macdrv_functions *macdrv;
 static CAMetalLayer *layer;
 static void *metal_view;
 
-// WINMAC_METAL_RETINA=1 (off unless set). The backing scale of the screen the layer's window
-// is on (2 on Retina displays). winemac leaves the Metal layer at its default scale of 1, so on a 2x display the drawable
-// had half the window's pixels in each direction and the system scaled the presented picture up a second time, which
-// made it soft. On the main thread.
-static CGFloat window_scale(void)
-{
-    static int retina = -1;
-    if (retina < 0) {
-        const char *v = getenv("WINMAC_METAL_RETINA");
-        retina = v && *v && strcmp(v, "0");
-    }
-    if (!retina) return layer.contentsScale;
-    NSView *view = (__bridge NSView *)metal_view;
-    NSWindow *window = [view isKindOfClass:[NSView class]] ? view.window : nil;
-    CGFloat scale = window ? window.backingScaleFactor : NSScreen.mainScreen.backingScaleFactor;
-    return scale >= 1 ? scale : layer.contentsScale;
-}
-
-static CGSize hud_window_points;
-static _Atomic u64 picture_size; // the game's picture as last presented, width << 32 | height
-#if defined(__aarch64__)
-static void sync_arm64_metal_view(void *mv_ptr);
-#endif
-
-// The layer's size in pixels from its bounds and its window's scale, on the main thread; set as its drawable size when
-// it differs (the window was resized, or moved to a screen of another scale).
-static CGSize fit_layer_main(void)
-{
-    // Frame interpolation holds two drawables at a time.
-    if (mfx_fg_enabled && layer.maximumDrawableCount < 3)
-        layer.maximumDrawableCount = 3;
-#if defined(__aarch64__)
-    sync_arm64_metal_view(metal_view);
-#endif
-    CGSize points = layer.bounds.size;
-    hud_window_points = points;
-    CGFloat scale = window_scale();
-    if (layer.contentsScale != scale) layer.contentsScale = scale;
-    CGSize pixels = CGSizeMake(points.width * scale, points.height * scale);
-    // WINMAC_METAL_DRAWABLE=<W>x<H>: a probe that forces the drawable size (the window system scales it to the window), to
-    // measure the cost of the present filters at the size of a bigger display.
-    static int forced_w = -1, forced_h;
-    if (forced_w < 0) { forced_w = 0; const char *e = getenv("WINMAC_METAL_DRAWABLE"); int w, h; if (e && sscanf(e, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) { forced_w = w; forced_h = h; } }
-    if (forced_w > 0) pixels = CGSizeMake(forced_w, forced_h);
-    // WINMAC_METAL_DRAWABLE=game: no more pixels than the game's own picture, in the window's shape. A full-screen window
-    // on a 4K display otherwise has 3840x2160 drawables for a 1920x1080 picture (#453).
-    static int game = -1;
-    if (game < 0) { const char *e = getenv("WINMAC_METAL_DRAWABLE"); game = e && !strcmp(e, "game"); }
-    u64 shown = game ? atomic_load_explicit(&picture_size, memory_order_relaxed) : 0;
-    if (shown && pixels.width >= 1 && pixels.height >= 1) {
-        double k = fmax((double)(shown >> 32) / pixels.width, (double)(uint32_t)shown / pixels.height);
-        if (k < 1) pixels = CGSizeMake(round(pixels.width * k), round(pixels.height * k));
-    }
-    if (pixels.width >= 1 && pixels.height >= 1 && !CGSizeEqualToSize(pixels, layer.drawableSize))
-        layer.drawableSize = pixels;
-    return layer.drawableSize;
-}
-
-static CGSize fit_layer(void)
-{
-    __block CGSize size;
-    macdrv->on_main_thread(^{
-        size = fit_layer_main();
-    });
-    return size;
-}
+#include "layer-fit.h"
 
 // Mouse look through AppKit (`WINMAC_MOUSE_PAD`, on unless 0): clicking inside the game window hides the cursor and
 // frees it from the pointer
@@ -2339,6 +2276,7 @@ static BOOL fg_drawable_fallback(void)
     return enabled;
 }
 
+#include "fg-presenter.h"
 static void mfx_prewarm(void);
 static NTSTATUS present(void *p)
 {
@@ -2362,16 +2300,38 @@ static NTSTATUS present(void *p)
                            || atomic_load_explicit(&fg_pass_ready, memory_order_acquire))
                        && atomic_load_explicit(&fg_prev_ready, memory_order_acquire));
         u64 before_fg = pace_on() ? now_ns() : 0;
-        id<CAMetalDrawable> drawable_interp = want_fg ? [layer nextDrawable] : nil;
-        u64 before_real = before_fg && want_fg ? now_ns() : before_fg;
-        id<CAMetalDrawable> drawable = [layer nextDrawable];
-        a->waited_ns = now_ns() - asked;
-        u64 real_ns = asked + a->waited_ns - before_real;
-        if (!drawable && drawable_interp && fg_drawable_fallback()) {
-            drawable = drawable_interp;
-            drawable_interp = nil;
+        PresenterFrame *slot = NULL;
+        id<MTLRenderPipelineState> copy = nil;
+        if (presenter_wanted(presenter_on(), atomic_load(&presenter_fixed_display),
+                             mfx_fg_enabled && mfx_fg_ok, spacing_enabled())) {
+            // Copy already composed pixels, including PQ-encoded HDR pixels when HDR is active.
+            make_present_pipeline(a->pq);
+            copy = hdr_on() ? hdr_present_pq[0] : present_pipeline;
+            if (copy) slot = presenter_acquire(want_fg);
         }
-        if (!drawable) {
+        id<CAMetalDrawable> real_drawable = nil, made_drawable = nil;
+        u64 before_real = before_fg;
+        if (!slot) {
+            presenter_drain();
+            id<CAMetalDrawable> drawable_interp = want_fg ? [layer nextDrawable] : nil;
+            before_real = before_fg && want_fg ? now_ns() : before_fg;
+            id<CAMetalDrawable> drawable = [layer nextDrawable];
+            a->waited_ns = now_ns() - asked;
+            if (!drawable && drawable_interp && fg_drawable_fallback()) {
+                drawable = drawable_interp;
+                drawable_interp = nil;
+            }
+            real_drawable = drawable;
+            made_drawable = drawable_interp;
+        } else {
+            a->waited_ns = now_ns() - asked;
+        }
+        u64 real_ns = before_real ? asked + a->waited_ns - before_real : 0;
+        id<CAMetalDrawable> drawable = real_drawable, drawable_interp = made_drawable;
+        id<MTLTexture> made_target = slot ? (want_fg ? slot->made : nil) : drawable_interp.texture;
+        id<MTLTexture> target = slot ? slot->real : drawable.texture;
+        id<MTLCommandBuffer> made_cb = nil;
+        if (!target) {
             if (before_fg) pace_frame(a->frame, a->pipes_left, before_real-before_fg, real_ns, 0);
             if (fg_project_enabled || fg_ui_split_enabled || fg_pass_capture_enabled()) {
                 pthread_mutex_lock(&submit_lock);
@@ -2390,7 +2350,6 @@ static NTSTATUS present(void *p)
             a->cpu_ns = now_ns() - start;
             return 0;
         }
-        id<MTLTexture> target = drawable.texture;
         BOOL fit = picture_fit_enabled();
         id<MTLTexture> picture = a->texture ? OBJ(a->texture) : nil;
         if (picture) atomic_store_explicit(&picture_size, (u64)picture.width << 32 | picture.height, memory_order_relaxed);
@@ -2419,7 +2378,7 @@ static NTSTATUS present(void *p)
         if (mtl4_cmd_active() && mtl4_fx_enabled()
             && !replay_request(a->frame) && !frame_levels_on()) {
             if (present_mtl4_body(a, drawable, drawable_interp, target, fit, viewport,
-                                  pipeline, start, before_fg, before_real, real_ns)) {
+                                  pipeline, start, before_fg, before_real, real_ns, slot, copy, made_target)) {
                 return 0;
             }
         }
@@ -2507,7 +2466,7 @@ static NTSTATUS present(void *p)
                             && fg_prev_fmt == (u64)src.pixelFormat
                             && (fg_prev_usage & (u64)col_u) == (u64)col_u;
                         fg_prev_split = split;
-                        if (!prev_matches || !drawable_interp) {
+                        if (!prev_matches || !made_target) {
                             fg_project_ready = fg_was_projected = NO;
                             id<MTLTexture> seed = mfx_ensure_private_tex(
                                 &fg_prev_color, &fg_prev_w, &fg_prev_h, &fg_prev_fmt, &fg_prev_usage,
@@ -2522,7 +2481,7 @@ static NTSTATUS present(void *p)
                                 atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
                                 fg_need_reset = 1;
                             }
-                            drawable_interp = nil;
+                            made_target = nil; drawable_interp = nil;
                         } else {
                             u64 now_fg = now_ns();
                             double elapsed_s = (fg_prev_time_ns > 0 && now_fg > fg_prev_time_ns)
@@ -2545,7 +2504,7 @@ static NTSTATUS present(void *p)
                                 fg_seed_dst = fg_prev_color;
                                 fg_seeded_this_frame = 1;
                                 fg_need_reset = 1;
-                                drawable_interp = nil;
+                                made_target = nil; drawable_interp = nil;
                             } else {
                             NSMutableArray *fg_retain = [NSMutableArray new];
                             id<MTLTexture> cur_c = mfx_ensure_private_tex(
@@ -2655,7 +2614,7 @@ static NTSTATUS present(void *p)
                                             (unsigned long)out_w, (unsigned long)out_h, (unsigned long)src.pixelFormat,
                                             (unsigned long)in_w, (unsigned long)in_h, mv_sx, mv_sy,
                                             near_p, far_p, fov_d, dt, (int)split,
-                                            (unsigned long)drawable_interp.texture.width, (unsigned long)drawable_interp.texture.height);
+                                            (unsigned long)made_target.width, (unsigned long)made_target.height);
                                 }
                                 if (split && !projected) {
                                     static dispatch_once_t m3_ui_split_once;
@@ -2665,7 +2624,7 @@ static NTSTATUS present(void *p)
                                     });
                                 }
 
-                                id<MTLTexture> itarget = drawable_interp.texture;
+                                id<MTLTexture> itarget = made_target;
                                 MTLRenderPassDescriptor *ipass = [MTLRenderPassDescriptor renderPassDescriptor];
                                 ipass.colorAttachments[0].texture = itarget;
                                 ipass.colorAttachments[0].storeAction = MTLStoreActionStore;
@@ -2766,10 +2725,13 @@ static NTSTATUS present(void *p)
                                         half_dt = spacing_pair(drawable_interp, drawable, a->frame, fg_ema_dt,
                                                                reset_fg || !was_slow);
                                 }
-                                if (before_fg) pace_display(drawable_interp, a->frame, 1);
-                                [cb_interp presentDrawable:drawable_interp];
+                                if (slot) made_cb = cb_interp;
+                                else {
+                                    if (before_fg) pace_display(drawable_interp, a->frame, 1);
+                                    [cb_interp presentDrawable:drawable_interp];
+                                    fg_note_shown();
+                                }
                                 commit_timed(cb_interp);
-                                fg_note_shown();
 
                                 // Swap fg_prev_color <-> fg_curr_color for O(1) history handoff
                                 // and keep the original composite for the paced real frame.
@@ -2788,30 +2750,30 @@ static NTSTATUS present(void *p)
                                     fg_paced_real = 1;
                                     fg_pace_dt = half_dt;
                                 }
-                                drawable_interp = nil;
+                                made_target = nil; drawable_interp = nil;
                             } else {
                                 fg_idle(6, "no texture for the frames it works on");
-                                drawable_interp = nil;
+                                made_target = nil; drawable_interp = nil;
                             }
                             }
                         }
                     } else {
                         fg_idle(7, fg ? "the snapshot textures lack a usage the interpolator needs"
                                       : "the interpolator was not made for these sizes (see the creation failed line)");
-                        drawable_interp = nil;
+                        made_target = nil; drawable_interp = nil;
                     }
                 } else {
-                    drawable_interp = nil;
+                    made_target = nil; drawable_interp = nil;
                 }
 #else
                 (void)snap_w; (void)snap_h;
-                drawable_interp = nil;
+                made_target = nil; drawable_interp = nil;
 #endif
             } else {
                 // Frames without a temporal depth/MV snapshot (e.g. menus): reset history.
                 atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
                 fg_need_reset = 1;
-                drawable_interp = nil;
+                made_target = nil; drawable_interp = nil;
                 // A minute of pictures and never a snapshot: the world is not upscaled by MetalFX temporal.
                 static u64 fg_bare;
                 if (src && !fg_interp_count && ++fg_bare == 1800)
@@ -2927,11 +2889,16 @@ static NTSTATUS present(void *p)
             spacing_delay(&spacing, 0, 1);
             os_unfair_lock_unlock(&spacing_lock);
         }
-        if (before_fg) pace_display(drawable, a->frame, 0);
-        if (fg_paced_real) [commands presentDrawable:drawable afterMinimumDuration:fg_pace_dt];
-        else [commands presentDrawable:drawable];
+        if (!slot) {
+            if (before_fg) pace_display(drawable, a->frame, 0);
+            if (fg_paced_real) [commands presentDrawable:drawable afterMinimumDuration:fg_pace_dt];
+            else [commands presentDrawable:drawable];
+        }
         mtl4_sync_from_m3(commands);
         commit_timed(commands);
+        if (slot)
+            presenter_send(slot, presenter_m3_ready(made_cb), presenter_m3_ready(commands), copy,
+                           fg_paced_real ? fg_pace_dt : 0, before_fg ? a->frame : 0);
         if (lv_frame) cap_present(lv_next - 1);
         pthread_mutex_unlock(&submit_lock);
         a->width = target.width;
