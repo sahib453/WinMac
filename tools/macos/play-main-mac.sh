@@ -293,6 +293,21 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # saves: MetalFX upscaler, frame generation, window scaling, frame-rate counter and the title's own graphics settings,
   # changed while it runs. With nothing set in the file it changes nothing. 0 turns it off.
   d WINMAC_SETTINGS_MENU 1
+  # The window's display mode: windowed, borderless (a popup over its display, menu bar and Dock hidden while the title
+  # is the active app) or native (macOS's own full screen). Unset keeps the one chosen last in game (F10, Option-Enter;
+  # settings.ini), windowed at first. Only a caller-supplied value takes precedence over settings.ini.
+  export WINMAC_DISPLAY_MODE_EXPLICIT="${WINMAC_DISPLAY_MODE:+1}"
+  # The display the game goes on (crates/winmac-hle/src/display_target.rs): WINMAC_PREFERRED_DISPLAY is auto (an
+  # external display when there is one, else the built-in one), builtin, primary or a display's UUID; unset keeps the
+  # one chosen in game (F10, settings.ini), auto at first. With the follow switch the window starts there, moves to
+  # the built-in display when that one is unplugged and back when it returns, and follows rearrangements, resolution
+  # and refresh changes and wake, in every display mode, without a restart. 0 leaves the window where Wine puts it.
+  export WINMAC_PREFERRED_DISPLAY_EXPLICIT="${WINMAC_PREFERRED_DISPLAY:+1}"
+  d WINMAC_DISPLAY_FOLLOW 1
+  # Borderless hides the menu bar and Dock through the app's presentation options only with one display: with two,
+  # those options hid the other display's menu bar too. The game's window still covers its own display's (Wine raises
+  # a window covering a screen above both while the game is the active app). 0 hides them everywhere, as before.
+  d WINMAC_DISPLAY_KEEP_OTHER_BARS 1
   # A render target the title gave up at its frame reset is released once nothing has looked it up for 300 frames, no
   # texture of its size stands at its memory and nothing else holds it. Without it targets from before a reset (a
   # settings change that "resets") stay beside the new ones: render-target heaps 1.76 -> 3.1 GiB at each reset. 0 turns it off.

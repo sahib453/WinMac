@@ -409,6 +409,90 @@ pub fn metal_poll_mouse() -> Option<MetalMouse> {
     })
 }
 
+/// What AppKit says of the Metal layer's window, for the display mode (`winmac-hle`'s `display_mode`).
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MetalDisplay {
+    /// The main thread has looked at the window.
+    pub seen: bool,
+    /// The window is in macOS's full screen.
+    pub native: bool,
+    /// A full-screen transition is running.
+    pub busy: bool,
+    /// macOS offers the window full screen.
+    pub capable: bool,
+}
+
+/// Whether the native Metal backend is on (`WINMAC_GPU=metal`).
+#[cfg(windows)]
+pub fn metal_on() -> bool {
+    metal::on()
+}
+
+/// The display mode's AppKit side: `native` Some(true) enters macOS's full screen, Some(false) leaves it; `bars`
+/// Some(true) hides the menu bar and Dock while WinMac is the active app, Some(false) gives them back. Both are carried
+/// out on the main thread after the call (it never waits for them). `None` without a Metal backend made or until
+/// its layer is in.
+#[cfg(windows)]
+pub fn metal_display(native: Option<bool>, bars: Option<bool>) -> Option<MetalDisplay> {
+    let m = metal::made()?;
+    let a = m.display(native.map_or(0, |on| 1 + u64::from(on)), bars.map_or(0, |hide| 1 + u64::from(hide)))?;
+    Some(MetalDisplay {
+        seen: a.seen != 0,
+        native: a.native_now != 0,
+        busy: a.busy != 0,
+        capable: a.capable != 0,
+    })
+}
+
+/// One display as macOS has it now (`metal_screens`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MetalScreen {
+    /// CGDirectDisplayID: valid while the display stays connected.
+    pub display_id: u32,
+    /// CGDisplayCreateUUIDFromDisplayID: the same for the same monitor across reconnections and restarts.
+    pub uuid: String,
+    pub name: String,
+    pub builtin: bool,
+    /// The primary display (the menu bar's in the arrangement).
+    pub main: bool,
+    /// Wine's desktop coordinates: left, top, width, height.
+    pub rect: (i32, i32, i32, i32),
+    pub scale: f64,
+    pub hz: f64,
+    pub variable: bool,
+}
+
+/// The displays macOS has now and the count of display changes the Metal bridge has seen (plugged in or out,
+/// rearranged, a new resolution or refresh rate, a wake). Works before the backend is made. `None` without the
+/// native Metal backend.
+#[cfg(windows)]
+pub fn metal_screens() -> Option<(u64, Vec<MetalScreen>)> {
+    let a = metal::screens(true)?;
+    let n = (a.count as usize).min(a.screens.len());
+    let list = a.screens[..n]
+        .iter()
+        .map(|s| MetalScreen {
+            display_id: s.display_id as u32,
+            uuid: metal::bridge::text(&s.uuid),
+            name: metal::bridge::text(&s.name),
+            builtin: s.builtin != 0,
+            main: s.main != 0,
+            rect: (s.x as u32 as i32, s.y as u32 as i32, s.width as u32 as i32, s.height as u32 as i32),
+            scale: s.scale_milli as f64 / 1000.0,
+            hz: s.refresh_milli as f64 / 1000.0,
+            variable: s.variable != 0,
+        })
+        .collect();
+    Some((a.epoch, list))
+}
+
+/// The count of display changes only (`metal_screens`), cheap enough to ask twice a second.
+#[cfg(windows)]
+pub fn metal_display_epoch() -> Option<u64> {
+    metal::screens(false).map(|a| a.epoch)
+}
+
 /// Removes the direct-mapped Metal physical-page reservation starting at `base`.
 #[cfg(windows)]
 pub fn metal_physical_released(base: usize) {

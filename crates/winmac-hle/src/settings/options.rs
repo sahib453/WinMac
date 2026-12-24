@@ -4,7 +4,7 @@
 //! says, which the launcher sets (`WINMAC_FIDELITYFX_METALFX`,
 //! `WINMAC_METALFX_FG`, `WINMAC_METALFX_FG_CLEAN`,
 //! `WINMAC_METAL_PRESENT_FILTER`, `WINMAC_METAL_FPS_OVERLAY`,
-//! `WINMAC_MOUSE_SENS`). None of them is a setting of the title's.
+//! `WINMAC_DISPLAY_MODE`, `WINMAC_PREFERRED_DISPLAY`, `WINMAC_MOUSE_SENS`). None of them is a setting of the title's.
 
 use winmac_gpu::dualsense::Control as Feedback;
 
@@ -27,6 +27,14 @@ pub enum Target {
     /// The frame-rate counter in the window's corner (`winmac_gpu::live`):
     /// 0 off, 1 on.
     FrameCounter,
+    /// The window's display mode (`crate::display_mode`): 0 windowed,
+    /// 1 borderless fullscreen, 2 native (macOS) fullscreen. Option-Enter
+    /// toggles it.
+    DisplayMode,
+    /// The display the game goes on (`crate::display_target`): 0 automatic (an external display when there is one),
+    /// 1 the built-in display, 2 the primary display, from 3 one display by its UUID (the choices after the first
+    /// three are made at run time from the displays connected and the one saved, `crate::settings`).
+    PreferredDisplay,
     /// The title's own frame-rate limit (its settings block, `video.frameRateLimit`): frames a second,
     /// from which the title makes its frame interval and its game clock's least step.
     FrameRate,
@@ -117,6 +125,9 @@ pub enum Page {
     DualSense,
 }
 
+/// The preferred display's fixed choices; `crate::settings` adds one for each display by its UUID.
+pub const DISPLAY_CHOICES: &[Choice] = &[c("auto", 0.0), c("builtin", 1.0), c("primary", 2.0)];
+
 /// One value offered: its text in the file and the menu, and the number
 /// stored (as its [`Target`] says).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -181,6 +192,24 @@ pub const SETTINGS: &[Setting] = &[
         about: "Frame generation gets mended motion vectors and the title's real camera: meant to lessen the flicker around moving objects.",
         target: Target::FrameGenerationClean,
         choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "display_mode",
+        page: Page::Picture,
+        label: "Display mode",
+        about: "Windowed, borderless fullscreen (no title bar, menu bar or Dock, on the window's display) or macOS's own full screen. Option-Enter switches between windowed and the last fullscreen mode. The title's render and output sizes stay as they are.",
+        target: Target::DisplayMode,
+        choices: &[c("windowed", 0.0), c("borderless", 1.0), c("native", 2.0)],
+        when: When::Now,
+    },
+    Setting {
+        key: "preferred_display",
+        page: Page::Picture,
+        label: "Preferred display",
+        about: "Auto prefers an external display, moves to the built-in one when it is unplugged and back when it returns. A display is kept by its macOS ID.",
+        target: Target::PreferredDisplay,
+        choices: DISPLAY_CHOICES,
         when: When::Now,
     },
     Setting {

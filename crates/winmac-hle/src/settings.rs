@@ -24,6 +24,8 @@ fn launch_pick(target: Target, saved: Pick, explicit: impl Fn(&str) -> bool) -> 
     match target {
         Target::FrameGeneration if explicit("WINMAC_METALFX_FG_EXPLICIT") => None,
         Target::FrameGenerationClean if explicit("WINMAC_METALFX_FG_CLEAN_EXPLICIT") => None,
+        Target::DisplayMode if explicit("WINMAC_DISPLAY_MODE_EXPLICIT") => None,
+        Target::PreferredDisplay if explicit("WINMAC_PREFERRED_DISPLAY_EXPLICIT") => None,
         _ => saved,
     }
 }
@@ -43,6 +45,82 @@ fn explicit_frame_options_override_only_their_own_saved_choice() {
     }
 }
 
+#[test]
+fn display_mode_is_a_live_picture_option_the_launcher_can_override() {
+    use crate::display_mode::Mode;
+    let def = SETTINGS.iter().find(|s| s.key == "display_mode").expect("display_mode option");
+    assert_eq!(def.page, options::Page::Picture);
+    assert_eq!(def.when, options::When::Now, "switches without a restart");
+    let texts: Vec<_> = def.choices.iter().map(|c| c.text).collect();
+    assert_eq!(texts, ["windowed", "borderless", "native"]);
+    for c in def.choices {
+        let mode = Mode::from_value(c.value).expect("a mode");
+        assert_eq!(f64::from(mode as u8), c.value);
+        assert_eq!(Mode::parse(c.text), Some(mode), "the file's text is WINMAC_DISPLAY_MODE's");
+    }
+    assert_eq!(parse(def, "Borderless"), Some(Some(1)));
+    assert_eq!(parse(def, "default"), Some(None));
+    assert_eq!(parse(def, "exclusive"), None);
+    let explicit = |key: &str| key == "WINMAC_DISPLAY_MODE_EXPLICIT";
+    assert_eq!(launch_pick(Target::DisplayMode, Some(2), explicit), None);
+    assert_eq!(launch_pick(Target::DisplayMode, Some(2), |_| false), Some(2));
+    assert_eq!(launch_pick(Target::FrameGeneration, Some(1), explicit), Some(1));
+}
+
+#[test]
+fn preferred_display_is_kept_by_uuid_and_shown_by_name() {
+    use crate::display_target::{Preference, Rect, Screen};
+    let def = SETTINGS.iter().find(|s| s.key == "preferred_display").expect("preferred_display option");
+    assert_eq!(def.page, options::Page::Picture);
+    assert_eq!(def.when, options::When::Now, "moves without a restart");
+    let texts: Vec<_> = def.choices.iter().map(|c| c.text).collect();
+    assert_eq!(texts, ["auto", "builtin", "primary"]);
+    for c in def.choices {
+        assert_eq!(display_token(c.value).map(|p| p.token()).as_deref(), Some(c.text));
+    }
+    let explicit = |key: &str| key == "WINMAC_PREFERRED_DISPLAY_EXPLICIT";
+    assert_eq!(launch_pick(Target::PreferredDisplay, Some(1), explicit), None);
+    assert_eq!(launch_pick(Target::PreferredDisplay, Some(1), |_| false), Some(1));
+    assert_eq!(launch_pick(Target::DisplayMode, Some(1), explicit), Some(1), "only its own switch");
+
+    let screen = |id: &str, name: &str, builtin: bool| Screen {
+        id: id.into(),
+        name: name.into(),
+        builtin,
+        main: builtin,
+        rect: Rect { left: 0, top: 0, right: 1920, bottom: 1080 },
+        hz: 60.0,
+        variable: false,
+        scale: 1.0,
+    };
+    let hp = screen("4A1B2C3D-0000-1111-2222-333344445555", "HP 24es", false);
+    let inside = screen("10000000-0000-4000-8000-000000000001", "Built-in Liquid Retina XDR Display", true);
+    note_display_names(&[hp.clone(), inside.clone()]);
+    let def = display_setting(&[inside.clone(), hp.clone()], &[]);
+    // The file keeps the UUID, never a position.
+    let at = parse(def, &hp.id.to_ascii_lowercase()).expect("a value").expect("a choice");
+    assert_eq!(def.choices[at].text, hp.id);
+    assert_eq!(display_token(def.choices[at].value), Some(Preference::Display(hp.id.clone())));
+    let opt = Opt { def, wanted: Some(at) };
+    assert_eq!(opt.text(Some(at)), "HP 24es");
+    // The same display keeps its number when the displays are listed in another order or one goes.
+    let again = display_setting(&[hp.clone(), inside.clone()], &[]);
+    let at2 = parse(again, &hp.id).unwrap().unwrap();
+    assert_eq!(again.choices[at2].value, def.choices[at].value);
+    let alone = display_setting(&[inside.clone()], &[hp.id.clone()]);
+    let at3 = parse(alone, &hp.id).unwrap().unwrap();
+    assert_eq!(alone.choices[at3].value, def.choices[at].value, "a saved display stays a choice when unplugged");
+    // Every label fits the menu's column, with the edit marks.
+    for pick in std::iter::once(None).chain((0..alone.choices.len()).map(Some)) {
+        let text = Opt { def: alone, wanted: pick }.text(pick);
+        assert!(text.len() <= DISPLAY_LABEL_MAX, "{text}");
+        assert!(text.is_ascii());
+    }
+    assert_eq!(display_label(&inside.id), "Built-in Liquid Reti~");
+    assert_eq!(display_label("0E0E0E0E-AAAA-BBBB-CCCC-DDDDEEEEFFFF"), "Saved (unplugged)");
+    assert_eq!(display_label("auto"), "Auto (external)");
+}
+
 struct Opt {
     def: &'static Setting,
     /// The choice for this run. None uses the launcher's value.
@@ -58,6 +136,11 @@ impl Opt {
     fn text(&self, pick: Pick) -> String {
         match (pick, self.def.target) {
             (_, Target::TestSpeaker) => "Play chime".to_owned(),
+            (Some(i), Target::PreferredDisplay) => display_label(self.def.choices[i].text),
+            (None, Target::PreferredDisplay) => match launcher_value(self.def) {
+                Some(value) => format!("default ({})", display_label(&value)),
+                None => "default (auto)".to_owned(),
+            },
             (Some(i), _) => self.def.choices[i].text.to_owned(),
             (None, Target::DualSense(control)) => {
                 let value = f64::from(control.launch_value());
@@ -84,6 +167,11 @@ fn launcher_value(def: &options::Setting) -> Option<String> {
         Target::FrameGenerationClean => env("WINMAC_METALFX_FG_CLEAN")?,
         Target::PresentFilter => env("WINMAC_METAL_PRESENT_FILTER")?,
         Target::FrameCounter => env("WINMAC_METAL_FPS_OVERLAY")?,
+        Target::DisplayMode => env("WINMAC_DISPLAY_MODE")?,
+        Target::PreferredDisplay => {
+            let raw = env("WINMAC_PREFERRED_DISPLAY")?;
+            return crate::display_target::Preference::parse(&raw).map(|p| p.token());
+        }
         Target::FrameRate => env("WINMAC_FRAME_RATE")?,
         Target::FirstPerson => env("WINMAC_FIRST_PERSON")?,
         Target::FirstPersonFov => env("WINMAC_FIRST_PERSON_FOV")?,
@@ -183,6 +271,10 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGenerationClean => live::ask(Live::FrameGenerationClean, number),
         Target::PresentFilter => live::ask(Live::PresentFilter, number),
         Target::FrameCounter => live::ask(Live::FrameCounter, number),
+        Target::DisplayMode => crate::display_mode::request(
+            value.and_then(crate::display_mode::Mode::from_value).unwrap_or_else(crate::display_mode::launch_mode),
+        ),
+        Target::PreferredDisplay => crate::display_target::set_preference(value.and_then(display_token)),
         Target::FrameRate => {
             let fps = number.or_else(frame_rate_env).filter(|f| (10..=240).contains(f));
             FRAME_RATE.store(fps.unwrap_or(0), Ordering::Release);
@@ -347,7 +439,203 @@ fn ours_status(target: Target) -> String {
         }
         Target::DualSense(_) => String::new(),
         Target::FrameCounter => String::new(),
+        Target::PreferredDisplay => display_status(),
+        Target::DisplayMode => {
+            use crate::display_mode::{current, wanted};
+            let (now, asked) = (current(), wanted());
+            if now == asked {
+                format!("Now {}. Option-Enter toggles fullscreen.", now.name())
+            } else {
+                format!("Moving to {} (now {}).", asked.name(), now.name())
+            }
+        }
     }
+}
+
+/// The preferred display's choices after the fixed three: by value (3 and up), the display's UUID.
+static DISPLAY_IDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The names of displays seen in this run, by UUID, for the menu.
+static DISPLAY_NAMES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+/// The longest value the menu's column holds with the edit marks around it.
+const DISPLAY_LABEL_MAX: usize = 21;
+
+/// The preference a choice's number stands for.
+fn display_token(value: f64) -> Option<crate::display_target::Preference> {
+    use crate::display_target::Preference;
+    match value as usize {
+        0 => Some(Preference::Auto),
+        1 => Some(Preference::BuiltIn),
+        2 => Some(Preference::Primary),
+        n => DISPLAY_IDS.lock().unwrap_or_else(|e| e.into_inner()).get(n - 3).map(|id| Preference::Display(id.clone())),
+    }
+}
+
+/// What the menu shows for a preferred display's file text: a display's name for its UUID.
+fn display_label(text: &str) -> String {
+    use crate::display_target::Preference;
+    let label = match Preference::parse(text) {
+        Some(Preference::Auto) => "Auto (external)".to_owned(),
+        Some(Preference::BuiltIn) => "Built-in display".to_owned(),
+        Some(Preference::Primary) => "Primary display".to_owned(),
+        Some(Preference::Display(id)) => {
+            let names = DISPLAY_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+            match names.iter().find(|(uuid, _)| uuid.eq_ignore_ascii_case(&id)) {
+                Some((_, name)) => name.clone(),
+                None => std::env::var("WINMAC_PREFERRED_DISPLAY_NAME")
+                    .ok()
+                    .filter(|n| !n.trim().is_empty() && launcher_value_is(&id))
+                    .map_or_else(|| "Saved (unplugged)".to_owned(), |n| format!("{} (off)", n.trim())),
+            }
+        }
+        None => text.to_owned(),
+    };
+    fit_label(&label)
+}
+
+fn launcher_value_is(id: &str) -> bool {
+    std::env::var("WINMAC_PREFERRED_DISPLAY").is_ok_and(|v| v.trim().trim_start_matches("id:").eq_ignore_ascii_case(id))
+}
+
+/// `label` in the menu's value column: printable ASCII (the panel's font), cut short with `~`.
+fn fit_label(label: &str) -> String {
+    let ascii: String = label.chars().map(|c| if c == ' ' || c.is_ascii_graphic() { c } else { '?' }).collect();
+    if ascii.len() <= DISPLAY_LABEL_MAX {
+        return ascii;
+    }
+    let mut cut = ascii[..DISPLAY_LABEL_MAX - 1].trim_end().to_owned();
+    cut.push('~');
+    cut
+}
+
+/// The displays connected now, as `crate::display_target` takes them (none outside Wine or without the bridge).
+pub(crate) fn screens_now() -> Option<Vec<crate::display_target::Screen>> {
+    #[cfg(windows)]
+    {
+        let (_, list) = winmac_gpu::metal_screens()?;
+        let screens: Vec<_> = list.into_iter().map(crate::display_target::from_metal).collect();
+        note_display_names(&screens);
+        Some(screens)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn note_display_names(screens: &[crate::display_target::Screen]) {
+    let mut names = DISPLAY_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    for s in screens {
+        match names.iter_mut().find(|(id, _)| *id == s.id) {
+            Some(entry) => entry.1 = s.name.clone(),
+            None => names.push((s.id.clone(), s.name.clone())),
+        }
+    }
+}
+
+/// The preferred display option with a choice for each display of `screens` and each UUID of `saved` (the file's,
+/// the launcher's): made once per set of displays and kept for the run (`Setting` is `'static`).
+fn display_setting(screens: &[crate::display_target::Screen], saved: &[String]) -> &'static Setting {
+    let base = SETTINGS.iter().find(|s| s.target == Target::PreferredDisplay).expect("preferred_display option");
+    let mut ids = DISPLAY_IDS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut wanted: Vec<String> = Vec::new();
+    // External displays first, then the built-in one; each by its UUID, which is what the file keeps.
+    let mut sorted: Vec<&crate::display_target::Screen> = screens.iter().collect();
+    sorted.sort_by(|a, b| a.builtin.cmp(&b.builtin).then_with(|| a.name.cmp(&b.name)).then_with(|| a.id.cmp(&b.id)));
+    for id in sorted.iter().map(|s| s.id.to_ascii_uppercase()).chain(saved.iter().map(|s| s.to_ascii_uppercase())) {
+        if !wanted.contains(&id) {
+            wanted.push(id);
+        }
+    }
+    // Earlier numbers keep their display, so a choice made before stays the same display.
+    for id in wanted {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    static MADE: Mutex<Vec<(Vec<String>, &'static Setting)>> = Mutex::new(Vec::new());
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, def)) = made.iter().find(|(key, _)| *key == *ids) {
+        return def;
+    }
+    let mut choices: Vec<options::Choice> = base.choices.to_vec();
+    for (n, id) in ids.iter().enumerate() {
+        let text: &'static str = Box::leak(id.clone().into_boxed_str());
+        choices.push(options::Choice { text, value: (n + 3) as f64 });
+    }
+    let def: &'static Setting = Box::leak(Box::new(Setting { choices: Box::leak(choices.into_boxed_slice()), ..*base }));
+    made.push((ids.clone(), def));
+    def
+}
+
+/// The preferred display option's choices made again from the displays connected now (the menu, before the player
+/// picks one): the saved choice stays the same display.
+fn refresh_display_choices(s: &mut State, o: usize) {
+    let Some(screens) = screens_now() else {
+        return;
+    };
+    let opt = &s.opts[o];
+    let current = opt.wanted.map(|i| opt.def.choices[i].text.to_owned());
+    let saved: Vec<String> = current.iter().filter(|t| crate::display_target::is_uuid(t)).cloned().collect();
+    let def = display_setting(&screens, &saved);
+    let opt = &mut s.opts[o];
+    opt.wanted = current.and_then(|t| def.choices.iter().position(|c| c.text.eq_ignore_ascii_case(&t)));
+    opt.def = def;
+}
+
+/// Where the game is and where it is asked to be, for the menu.
+fn display_status() -> String {
+    let screens = screens_now().unwrap_or_default();
+    let preference = crate::display_target::preference();
+    let asked = preference.describe(&screens);
+    let on = crate::display_target::with_follower(|f| f.placed_id().map(str::to_owned))
+        .and_then(|id| screens.iter().find(|s| s.id == id).map(|s| s.name.clone()));
+    match on {
+        Some(name) if crate::display_target::enabled() => format!("On {name}. Asked: {asked}."),
+        _ if !crate::display_target::enabled() => "Off for this launch (WINMAC_DISPLAY_FOLLOW=0).".to_owned(),
+        _ => format!("Asked: {asked}."),
+    }
+}
+
+/// The mode Option-Enter asks for (`crate::modules::gameinput`): saved and in
+/// effect at once, as from the menu.
+pub fn toggle_display_mode() {
+    let mode = crate::display_mode::toggle_target();
+    set_display_mode(mode, true);
+    // Also where the option already says `mode` or there is no file.
+    crate::display_mode::request(mode);
+}
+
+/// The window went to `mode` by itself (macOS's own full-screen controls, or
+/// native fullscreen refused): the menu shows it and the file keeps it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn display_mode_changed(mode: crate::display_mode::Mode) {
+    set_display_mode(mode, false);
+}
+
+/// Sets the display mode option to `mode`, saved to the file; `apply` also
+/// asks for it. False if there is no settings file in this run.
+fn set_display_mode(mode: crate::display_mode::Mode, apply: bool) -> bool {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else {
+        return false;
+    };
+    let Some(o) = s.opts.iter().position(|o| o.def.target == Target::DisplayMode) else {
+        return false;
+    };
+    let Some(i) = s.opts[o].def.choices.iter().position(|c| c.value == f64::from(mode as u8)) else {
+        return false;
+    };
+    if apply {
+        menu::change(s, o, Some(i));
+    } else if s.opts[o].wanted != Some(i) {
+        let def = s.opts[o].def;
+        s.opts[o].wanted = Some(i);
+        if let Err(e) = save_choice(&s.path, &mut s.file, def, def.choices[i].text) {
+            tracing::warn!("settings: display mode not written to {} ({e})", s.path.display());
+        }
+    }
+    true
 }
 
 /// Moves option `key` `by` choices along, as the menu would (written to the file, in effect at once); from
@@ -439,6 +727,23 @@ pub fn load(path: PathBuf, drawn: bool) {
     };
     let file = file::File::parse(&text);
     let mut opts: Vec<Opt> = SETTINGS.iter().map(|def| Opt { def, wanted: None }).collect();
+    // The preferred display's choices: the display the file or the launcher names by its UUID, connected or not.
+    if let Some(o) = opts.iter_mut().find(|o| o.def.target == Target::PreferredDisplay) {
+        let launcher = std::env::var("WINMAC_PREFERRED_DISPLAY").ok();
+        let saved: Vec<String> = file
+            .entries()
+            .filter(|e| e.key == o.def.key)
+            .map(|e| e.value.to_owned())
+            .chain(launcher)
+            .filter_map(|v| match crate::display_target::Preference::parse(&v) {
+                Some(crate::display_target::Preference::Display(id)) => Some(id),
+                _ => None,
+            })
+            .collect();
+        if !saved.is_empty() {
+            o.def = display_setting(&[], &saved);
+        }
+    }
     for line in file.strays() {
         tracing::warn!("settings: {} line {line}: not a `key = value` line, ignored", path.display());
     }

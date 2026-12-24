@@ -478,6 +478,9 @@ fn act_on(s: &mut State, act: u32) {
                 s.menu.note = Some("Speaker busy. Wait a moment and try again.".into());
             }
         } else {
+            if s.opts[o].def.target == Target::PreferredDisplay {
+                super::refresh_display_choices(s, o);
+            }
             s.menu.edit = Some(index(s.opts[o].wanted));
         }
     } else if act & BACK != 0 {

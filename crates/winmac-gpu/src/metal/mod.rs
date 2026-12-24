@@ -1054,6 +1054,14 @@ impl Metal {
         unsafe { self.bridge.call(Call::DualSense, sample) == 0 }
     }
 
+    /// The display mode's AppKit side (`bridge::WindowDisplayArgs`); `None` until the layer is in.
+    pub(crate) fn display(&self, native: u64, bars: u64) -> Option<bridge::WindowDisplayArgs> {
+        let mut a = bridge::WindowDisplayArgs { native, bars, ..Default::default() };
+        // SAFETY: the entry's struct; the entry only reads and writes it before it returns.
+        unsafe { self.bridge.call(Call::Display, &mut a) };
+        (a.ok != 0).then_some(a)
+    }
+
     /// The mouse look's input since the last call (`bridge::PollMouseArgs`); `None` until the window's monitor
     /// is in.
     pub(crate) fn poll_mouse(&self) -> Option<bridge::PollMouseArgs> {
@@ -1454,6 +1462,20 @@ impl Metal {
         p.window = Some(hwnd.0 as usize);
         true
     }
+}
+
+/// `display` op 1 or 2 (`bridge::WindowDisplayArgs`): the displays macOS has now, or only the count of display changes.
+/// These need no device, so they run through the library loaded already or loaded now, before the backend is made.
+/// `None` if the library cannot be loaded or its ABI differs.
+pub(crate) fn screens(list: bool) -> Option<bridge::WindowDisplayArgs> {
+    if !on() {
+        return None;
+    }
+    let bridge = Bridge::shared_or_load().ok()?;
+    let mut a = Box::new(bridge::WindowDisplayArgs { op: if list { 1 } else { 2 }, ..Default::default() });
+    // SAFETY: the entry's struct; ops 1 and 2 need no layer and write only within it before returning.
+    unsafe { bridge.call(Call::Display, &mut *a) };
+    (a.ok != 0).then_some(*a)
 }
 
 #[cfg(test)]

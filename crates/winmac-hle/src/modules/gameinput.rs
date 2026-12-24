@@ -542,6 +542,14 @@ struct KeyState {
 
 const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28);
 
+/// Option (left or right) and Return held together: the fullscreen toggle
+/// (`crate::settings::toggle_display_mode`). F11 stays the Performance
+/// Advisor's, and macOS takes fn-F11 for Show Desktop.
+fn alt_enter(keys: &[KeyState]) -> bool {
+    let held = |vk: u8| keys.iter().any(|k| k.virtual_key == vk);
+    held(0x0D) && (held(0xA4) || held(0xA5))
+}
+
 /// The mouse's travel not yet given to the weapon wheel, in the host's counts.
 static MOTION_DX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static MOTION_DY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
@@ -994,6 +1002,17 @@ impl Hub {
             }
             if f11 {
                 keys.retain(|k| k.virtual_key != 0x7A);
+            }
+            // Option-Enter (Alt+Enter: VK_LMENU / VK_RMENU with VK_RETURN)
+            // toggles fullscreen; the title gets no Enter from it.
+            static ALT_ENTER_HELD: AtomicBool = AtomicBool::new(false);
+            if alt_enter(&keys) {
+                if !ALT_ENTER_HELD.swap(true, Ordering::AcqRel) {
+                    crate::settings::toggle_display_mode();
+                }
+                keys.retain(|k| k.virtual_key != 0x0D);
+            } else {
+                ALT_ENTER_HELD.store(false, Ordering::Release);
             }
             // F7 (VK_F7 = 0x76) toggles first-person camera view on press.
             static F7_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -3156,6 +3175,16 @@ mod tests {
             virtual_key,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn option_enter_is_the_fullscreen_toggle() {
+        assert!(alt_enter(&[key(0xA4), key(0x0D)]));
+        assert!(alt_enter(&[key(0x0D), key(0xA5)]));
+        assert!(!alt_enter(&[key(0x0D)]), "Enter alone stays the title's");
+        assert!(!alt_enter(&[key(0xA4)]), "Option alone stays the title's (look around)");
+        assert!(!alt_enter(&[key(0xA2), key(0x0D)]), "Control-Enter is not it");
+        assert!(!alt_enter(&[key(0x7A)]), "F11 stays the advisor's");
     }
 
     fn slot<F: Copy, T>(object: *const T, offset: usize) -> F {

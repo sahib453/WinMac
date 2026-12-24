@@ -750,10 +750,10 @@ static NTSTATUS init(void *p)
     return 0;
 }
 
-// 1: nothing; the cost of a call.
+// 1: timed no-op with a null argument, or ABI query with a u64 output.
 static NTSTATUS nop(void *p)
 {
-    (void)p;
+    if (p) *(u64 *)p = ABI;
     return 0;
 }
 
@@ -1154,6 +1154,7 @@ static void install_left_title(NSWindow *window)
 }
 
 #include "hdr.h"
+#include "display-control.h"
 #include "layer-hud.h"
 
 
@@ -2354,7 +2355,7 @@ static NTSTATUS present(void *p)
         static dispatch_once_t prewarm_once;
         dispatch_once(&prewarm_once, ^{ discord_rpc_start(); mfx_prewarm(); });
         u64 start = now_ns();
-        if (a->refit) fit_layer();
+        if (a->refit | atomic_exchange(&refit_now, 0)) fit_layer();
         u64 asked = now_ns();
         mfx_fg_init();
         int want_fg = (mfx_fg_enabled && mfx_fg_ok && a->texture
@@ -9406,6 +9407,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     vm_detach,
     host_memory,
     hdr_display,
+    display,
 };
 OBJC
 /usr/bin/clang -include "$out/winmac-family.h" -arch "$clang_arch" "$@" -O2 -g -fobjc-arc -fvisibility=hidden \

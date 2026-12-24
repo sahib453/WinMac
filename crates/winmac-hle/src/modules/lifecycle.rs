@@ -18,7 +18,7 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess}
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
 use windows_sys::core::{PCSTR, PCWSTR, w};
 
-use crate::{HleModule, hle_export};
+use crate::{HleModule, display_mode, display_target, hle_export};
 
 /// A suspend routine (`quiesced`) or a constrained-change routine
 /// (`constrained`): both take a flag and the title's context.
@@ -289,16 +289,33 @@ fn stand_in(title: HWND, ex_style: u32, style: u32, x: i32, y: i32, width: i32, 
             w,
             h,
         )
+    } else if let Some(placed) = preferred_placement(width, height) {
+        placed
     } else {
         fit(std::ptr::null_mut(), x, y, width, height)
     };
     // SAFETY: this thread just created the title window.
     let icon = unsafe { wm::GetClassLongPtrW(title, wm::GCLP_HICON) };
+    // macOS offers its own full screen only to a resizable window
+    // (`crate::display_mode`); the client area keeps the title's size.
+    let (style, (width, height)) = if display_mode::resizable() {
+        let capable = display_mode::native_capable_style(style);
+        (capable, grown_for(ex_style, style, capable, width, height))
+    } else {
+        (style, (width, height))
+    };
+    tracing::info!(
+        style = format_args!("{style:#x}"),
+        ex_style = format_args!("{ex_style:#x}"),
+        resizable = style & wm::WS_THICKFRAME != 0,
+        "stand-in window style"
+    );
     let (sender, receiver) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("winmac-window".into())
         .spawn(move || {
             let window = make_stand_in(ex_style, style, (x, y, width, height), icon);
+            STAND_IN_WINDOW.store(window as usize, Ordering::Release);
             let _ = sender.send(window as usize);
             if !window.is_null() {
                 pump();
@@ -314,6 +331,69 @@ fn stand_in(title: HWND, ex_style: u32, style: u32, x: i32, y: i32, width: i32, 
     }
     // SAFETY: the title's window, on the thread that made it.
     unsafe { wm::SetPropW(title, STAND_IN, window) };
+}
+
+/// The display the preference chooses now (`crate::display_target`), with its whole area and work area in desktop
+/// coordinates. The whole area is the bridge's (CoreGraphics' points are Wine's desktop coordinates); Wine's work area
+/// (without the menu bar and Dock) is used when Wine's monitor there has the same rectangle, which it may not yet
+/// while Wine is still taking a display change in.
+fn preferred_display() -> Option<(display_target::Screen, RECT, RECT)> {
+    if !display_target::enabled() {
+        return None;
+    }
+    let screens = crate::settings::screens_now()?;
+    let target = display_target::choose(&display_target::preference(), &screens)?.clone();
+    let (x, y) = target.rect.center();
+    let r = target.rect;
+    let whole = RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+    let work = match monitor_at(x, y) {
+        Some((monitor, work)) if same_rect(&monitor, &whole) => work,
+        _ => whole,
+    };
+    Some((target, whole, work))
+}
+
+fn same_rect(a: &RECT, b: &RECT) -> bool {
+    (a.left, a.top, a.right, a.bottom) == (b.left, b.top, b.right, b.bottom)
+}
+
+/// The game window's first place with `WINMAC_DISPLAY_FOLLOW=1`: centred on the preferred display's work area, the
+/// size fitted to it. A borderless start then covers that display.
+fn preferred_placement(width: i32, height: i32) -> Option<(i32, i32, i32, i32)> {
+    if width <= 0 || height <= 0 {
+        // CW_USEDEFAULT: the system places and sizes it; borderless covers the preferred display all the same.
+        return None;
+    }
+    let (target, _, area) = preferred_display()?;
+    let (w, h) = fit_with_limit(&area, width, height, window_limit());
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    display_target::with_follower(|f| f.settle(&target));
+    let _ = display_target::take_pending();
+    tracing::info!(
+        display = %target.describe(),
+        preference = %display_target::preference().token(),
+        "display: the game window starts on its preferred display"
+    );
+    Some((area.left + (area.right - area.left - w) / 2, area.top + (area.bottom - area.top - h) / 2, w, h))
+}
+
+/// Wine's monitor at a desktop point: its whole area and its work area.
+fn monitor_at(x: i32, y: i32) -> Option<(RECT, RECT)> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint,
+    };
+    // SAFETY: plain queries; the output struct is live.
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL);
+        if monitor.is_null() {
+            return None;
+        }
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        (GetMonitorInfoW(monitor, &mut info) != 0).then_some((info.rcMonitor, info.rcWork))
+    }
 }
 
 /// Whether `WINMAC_WINDOW_SECONDARY` asks for a display: `1` (the only
@@ -449,6 +529,315 @@ fn make_stand_in(
 /// Destroys a stand-in (posted when the title's window goes).
 const DESTROY_STAND_IN: u32 = wm::WM_APP + 0x7649;
 
+/// The stand-in shown (the process has one), for the display mode.
+static STAND_IN_WINDOW: AtomicUsize = AtomicUsize::new(0);
+
+/// `width` x `height` grown by what `to`'s frame takes beyond `from`'s, so
+/// the client area stays the size it would have had.
+fn grown_for(ex_style: u32, from: u32, to: u32, width: i32, height: i32) -> (i32, i32) {
+    if from == to || width <= 0 || height <= 0 {
+        return (width, height);
+    }
+    let frame = |style: u32| {
+        let mut rect = RECT::default();
+        // SAFETY: `rect` is a live in/out rectangle.
+        unsafe { wm::AdjustWindowRectEx(&mut rect, style, 0, ex_style) };
+        (rect.right - rect.left, rect.bottom - rect.top)
+    };
+    let (before, after) = (frame(from), frame(to));
+    (width + (after.0 - before.0).max(0), height + (after.1 - before.1).max(0))
+}
+
+/// Carries the display mode's steps out (`crate::display_mode`), posted
+/// to the stand-in so they run on its thread.
+const APPLY_DISPLAY: u32 = wm::WM_APP + 0x764A;
+/// The stand-in's timer for the display mode's next look.
+const DISPLAY_TIMER: usize = 0x764A;
+
+/// Wakes the stand-in's thread for the display mode (never waits).
+fn wake_display() {
+    let window = STAND_IN_WINDOW.load(Ordering::Acquire) as HWND;
+    if !window.is_null() {
+        // SAFETY: a post to our window; a destroyed one fails harmlessly.
+        unsafe { wm::PostMessageW(window, APPLY_DISPLAY, 0, 0) };
+    }
+}
+
+/// The windowed placement borderless keeps: style, extended style and the
+/// placement (size, position, maximized).
+static WINDOWED: Mutex<Option<(isize, isize, wm::WINDOWPLACEMENT)>> = Mutex::new(None);
+
+fn milliseconds() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+/// What AppKit says of the window, through the Metal bridge.
+fn display_host() -> display_mode::Host {
+    match winmac_gpu::metal_display(None, None) {
+        // No Metal backend (D3DMetal): nothing will answer.
+        None if !winmac_gpu::metal_on() => display_mode::Host { known: true, ..Default::default() },
+        None => display_mode::Host::default(),
+        Some(d) => display_mode::Host { known: d.seen, native: d.native, busy: d.busy, capable: d.capable },
+    }
+}
+
+/// The display mode's steps until one has to wait; on the stand-in's
+/// thread.
+fn run_display(hwnd: HWND) {
+    // SAFETY: our window, on its thread.
+    unsafe { wm::KillTimer(hwnd, DISPLAY_TIMER) };
+    if display_target::enabled() && !WATCHING.swap(true, Ordering::AcqRel) {
+        // SAFETY: our window, on its thread.
+        unsafe { wm::SetTimer(hwnd, DISPLAY_WATCH_TIMER, display_target::WATCH_MS, None) };
+        tracing::info!("display: following the preferred display ({})", display_target::preference().token());
+    }
+    for _ in 0..4 {
+        let host = display_host();
+        let (step, change) = display_mode::with(|c| (c.next(host, milliseconds()), c.take_change()));
+        if let Some(mode) = change {
+            tracing::info!("display: now {}", mode.name());
+            crate::settings::display_mode_changed(mode);
+        }
+        let wait = match step {
+            display_mode::Step::Idle => return,
+            display_mode::Step::Borderless => {
+                enter_borderless(hwnd);
+                continue;
+            }
+            display_mode::Step::Windowed => {
+                restore_windowed(hwnd);
+                continue;
+            }
+            display_mode::Step::Relocate => {
+                relocate(hwnd);
+                continue;
+            }
+            display_mode::Step::Native(enter) => {
+                tracing::info!("display: asking macOS to {} full screen", if enter { "enter" } else { "leave" });
+                winmac_gpu::metal_display(Some(enter), None);
+                display_mode::POLL_MS
+            }
+            display_mode::Step::Wait(ms) => ms,
+        };
+        // SAFETY: our window, on its thread.
+        unsafe { wm::SetTimer(hwnd, DISPLAY_TIMER, wait, None) };
+        return;
+    }
+    // SAFETY: our window, on its thread.
+    unsafe { wm::SetTimer(hwnd, DISPLAY_TIMER, display_mode::POLL_MS, None) };
+}
+
+/// The whole monitor `hwnd` is on (the menu bar's strip included).
+fn monitor_of(hwnd: HWND) -> Option<RECT> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    // SAFETY: plain queries; the output struct is live.
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_null() {
+            return None;
+        }
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        (GetMonitorInfoW(monitor, &mut info) != 0).then_some(info.rcMonitor)
+    }
+}
+
+/// Covers the monitor with the window, keeping the windowed placement;
+/// winemac.drv then treats it as fullscreen.
+fn enter_borderless(hwnd: HWND) {
+    // SAFETY: our window, on its thread; the structs are live.
+    unsafe {
+        let style = wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE);
+        let ex_style = wm::GetWindowLongPtrW(hwnd, wm::GWL_EXSTYLE);
+        {
+            let mut saved = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+            if saved.is_none() {
+                let mut placement: wm::WINDOWPLACEMENT = std::mem::zeroed();
+                placement.length = size_of::<wm::WINDOWPLACEMENT>() as u32;
+                if wm::GetWindowPlacement(hwnd, &mut placement) != 0 {
+                    *saved = Some((style, ex_style, placement));
+                }
+            }
+        }
+        cover(hwnd, style as u32, ex_style as u32);
+    }
+    winmac_gpu::metal_display(None, Some(true));
+}
+
+/// The borderless window on its monitor's whole area (again after a
+/// display change).
+fn cover(hwnd: HWND, style: u32, ex_style: u32) {
+    let followed = preferred_display();
+    let area = match &followed {
+        Some((target, whole, work)) => {
+            display_target::with_follower(|f| f.settle(target));
+            *COVERED.lock().unwrap_or_else(|e| e.into_inner()) = Some(*work);
+            tracing::info!(display = %target.describe(), "display: borderless on the preferred display");
+            Some(*whole)
+        }
+        None => monitor_of(hwnd),
+    };
+    let Some(area) = area else {
+        tracing::warn!("display: no monitor for the window; it stays as it is");
+        return;
+    };
+    // SAFETY: our window, on its thread.
+    unsafe {
+        wm::SetWindowLongPtrW(hwnd, wm::GWL_STYLE, display_mode::borderless_style(style) as isize);
+        wm::SetWindowLongPtrW(hwnd, wm::GWL_EXSTYLE, display_mode::borderless_ex_style(ex_style) as isize);
+        wm::SetWindowPos(
+            hwnd,
+            wm::HWND_TOP,
+            area.left,
+            area.top,
+            area.right - area.left,
+            area.bottom - area.top,
+            wm::SWP_FRAMECHANGED | wm::SWP_NOOWNERZORDER,
+        );
+    }
+    tracing::info!(left = area.left, top = area.top, right = area.right, bottom = area.bottom, "display: borderless over the monitor");
+}
+
+/// Puts the windowed style and placement back.
+fn restore_windowed(hwnd: HWND) {
+    let saved = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).take();
+    winmac_gpu::metal_display(None, Some(false));
+    let Some((style, ex_style, placement)) = saved else {
+        tracing::warn!("display: no windowed placement kept; the window stays as it is");
+        return;
+    };
+    // SAFETY: our window, on its thread; the placement is the one it had.
+    unsafe {
+        wm::SetWindowLongPtrW(hwnd, wm::GWL_STYLE, style);
+        wm::SetWindowLongPtrW(hwnd, wm::GWL_EXSTYLE, ex_style);
+        wm::SetWindowPlacement(hwnd, &placement);
+        wm::SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            wm::SWP_FRAMECHANGED | wm::SWP_NOMOVE | wm::SWP_NOSIZE | wm::SWP_NOZORDER | wm::SWP_NOOWNERZORDER,
+        );
+    }
+    // Borderless followed the displays (an unplugged display, a new preference): the window comes back on the
+    // display it covered, not where it was before.
+    if let Some(work) = COVERED.lock().unwrap_or_else(|e| e.into_inner()).take()
+        && !on_area(hwnd, &work)
+    {
+        move_into(hwnd, &work);
+    }
+    tracing::info!("display: windowed again");
+}
+
+/// The display borderless covered last (its work area), for the way back to windowed.
+static COVERED: Mutex<Option<RECT>> = Mutex::new(None);
+/// The display the follower chose ([`watch_displays`]) for the next [`display_mode::Step::Relocate`].
+static RELOCATE_TO: Mutex<Option<display_target::Screen>> = Mutex::new(None);
+/// The display watch's timer runs.
+static WATCHING: AtomicBool = AtomicBool::new(false);
+/// A change is settling, or Wine said the displays changed: look again at the next tick.
+static UNSETTLED: AtomicBool = AtomicBool::new(false);
+/// The stand-in's timer for the display watch.
+const DISPLAY_WATCH_TIMER: usize = 0x764B;
+
+/// Whether the window's centre is in `area`.
+fn on_area(hwnd: HWND, area: &RECT) -> bool {
+    let mut r = RECT::default();
+    // SAFETY: our window; `r` is live.
+    if unsafe { wm::GetWindowRect(hwnd, &mut r) } == 0 {
+        return false;
+    }
+    let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+    x >= area.left && x < area.right && y >= area.top && y < area.bottom
+}
+
+/// The window, at its size (shrunk to fit), centred in `area`.
+fn move_into(hwnd: HWND, area: &RECT) {
+    let mut r = RECT::default();
+    // SAFETY: our window; `r` is live.
+    if unsafe { wm::GetWindowRect(hwnd, &mut r) } == 0 {
+        return;
+    }
+    let (w, h) = fit_into(area, r.right - r.left, r.bottom - r.top);
+    let (x, y) = (area.left + (area.right - area.left - w) / 2, area.top + (area.bottom - area.top - h) / 2);
+    // SAFETY: our window, on its thread.
+    unsafe {
+        wm::SetWindowPos(hwnd, std::ptr::null_mut(), x, y, w, h, wm::SWP_NOZORDER | wm::SWP_NOOWNERZORDER | wm::SWP_NOACTIVATE)
+    };
+    tracing::info!(x, y, width = w, height = h, "display: window moved to another display");
+}
+
+/// [`display_mode::Step::Relocate`]: the window onto the display chosen, in the mode it is in.
+fn relocate(hwnd: HWND) {
+    let chosen = RELOCATE_TO.lock().unwrap_or_else(|e| e.into_inner()).take();
+    match display_mode::current() {
+        display_mode::Mode::Borderless => {
+            // SAFETY: our window, on its thread.
+            let (style, ex_style) = unsafe {
+                (wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE), wm::GetWindowLongPtrW(hwnd, wm::GWL_EXSTYLE))
+            };
+            cover(hwnd, style as u32, ex_style as u32);
+        }
+        _ => {
+            let Some((target, _, work)) = preferred_display() else { return };
+            if let Some(c) = &chosen
+                && c.id != target.id
+            {
+                tracing::info!(chosen = %c.name, now = %target.name, "display: the displays changed again; going by the latest");
+            }
+            display_target::with_follower(|f| f.settle(&target));
+            if !on_area(hwnd, &work) {
+                move_into(hwnd, &work);
+            }
+        }
+    }
+}
+
+/// The display watch (`WINMAC_DISPLAY_FOLLOW=1`), twice a second on the stand-in's thread: one cheap call for the
+/// bridge's count of display changes; the displays are listed only after a change, a new preference or while a
+/// change settles. A move goes through the display mode's steps ([`display_mode::Step::Relocate`]).
+fn watch_displays(hwnd: HWND) {
+    static LAST_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let epoch = winmac_gpu::metal_display_epoch();
+    let changed = epoch.is_some_and(|e| LAST_EPOCH.swap(e, Ordering::AcqRel) != e);
+    let pending = display_target::take_pending();
+    if !(changed || pending || UNSETTLED.load(Ordering::Acquire)) {
+        return;
+    }
+    let Some(screens) = crate::settings::screens_now() else {
+        return;
+    };
+    let preference = display_target::preference();
+    let was = display_target::with_follower(|f| f.placed_id().map(str::to_owned));
+    let step = display_target::with_follower(|f| f.look(&preference, &screens, milliseconds()));
+    match step {
+        display_target::Move::Stay => UNSETTLED.store(false, Ordering::Release),
+        display_target::Move::Wait(_) => UNSETTLED.store(true, Ordering::Release),
+        display_target::Move::To(target) => {
+            UNSETTLED.store(false, Ordering::Release);
+            match was.as_deref() {
+                Some(id) if id != target.id && !screens.iter().any(|s| s.id == id) => {
+                    tracing::warn!(to = %target.describe(), "display: the game's display was disconnected; moving the game")
+                }
+                Some(id) if id != target.id => {
+                    tracing::info!(to = %target.describe(), "display: moving the game to its preferred display")
+                }
+                _ => tracing::info!(to = %target.describe(), "display: the game's display changed; fitting the game to it"),
+            }
+            *RELOCATE_TO.lock().unwrap_or_else(|e| e.into_inner()) = Some(target);
+            display_mode::with(display_mode::Controller::relocate);
+            run_display(hwnd);
+        }
+    }
+}
+
 extern "system" fn stand_in_proc(
     hwnd: HWND,
     message: u32,
@@ -465,9 +854,32 @@ extern "system" fn stand_in_proc(
         // would stop only this thread, but it takes keys the title wants.
         wm::WM_SYSCOMMAND if wparam & 0xFFF0 == wm::SC_KEYMENU as usize => return 0,
         DESTROY_STAND_IN => {
+            let _ = STAND_IN_WINDOW.compare_exchange(hwnd as usize, 0, Ordering::AcqRel, Ordering::Relaxed);
             // SAFETY: our window, on its thread.
             unsafe { wm::DestroyWindow(hwnd) };
             return 0;
+        }
+        APPLY_DISPLAY => {
+            run_display(hwnd);
+            return 0;
+        }
+        wm::WM_TIMER if wparam == DISPLAY_TIMER => {
+            run_display(hwnd);
+            return 0;
+        }
+        wm::WM_TIMER if wparam == DISPLAY_WATCH_TIMER => {
+            watch_displays(hwnd);
+            return 0;
+        }
+        // Following the preferred display: the watch looks at the displays once they settle.
+        wm::WM_DISPLAYCHANGE if display_target::enabled() => UNSETTLED.store(true, Ordering::Release),
+        // A display came or went: borderless covers its monitor again.
+        wm::WM_DISPLAYCHANGE if display_mode::current() == display_mode::Mode::Borderless => {
+            // SAFETY: our window, on its thread.
+            let (style, ex_style) = unsafe {
+                (wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE), wm::GetWindowLongPtrW(hwnd, wm::GWL_EXSTYLE))
+            };
+            cover(hwnd, style as u32, ex_style as u32);
         }
         // SAFETY: ends `pump`, the loop of this window's thread.
         wm::WM_DESTROY => unsafe { wm::PostQuitMessage(0) },
@@ -502,7 +914,14 @@ pub extern "system" fn ShowWindow(hwnd: HWND, command: i32) -> i32 {
     let target = if window.is_null() { hwnd } else { window };
     // SAFETY: the title's window, or our stand-in for it, whose thread
     // always reads its messages, so this never waits long.
-    unsafe { wm::ShowWindow(target, command) }
+    let was = unsafe { wm::ShowWindow(target, command) };
+    // Shown: the display mode asked for (settings, `WINMAC_DISPLAY_MODE`)
+    // applies from now on.
+    static SHOWN: AtomicBool = AtomicBool::new(false);
+    if !window.is_null() && command != wm::SW_HIDE && !SHOWN.swap(true, Ordering::AcqRel) {
+        display_mode::set_wake(wake_display);
+    }
+    was
 }
 
 /// Puts our procedure in front of the title's.

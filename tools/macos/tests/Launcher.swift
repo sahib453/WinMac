@@ -360,7 +360,44 @@ struct LauncherTests {
         return bytes
     }
 
+    static func preferredDisplays() throws {
+        let hp = ConnectedDisplay(uuid: "4A1B2C3D-0000-1111-2222-333344445555", name: "HP 24es", builtin: false)
+        let inside = ConnectedDisplay(uuid: "10000000-0000-4000-8000-000000000001", name: "Built-in Retina Display", builtin: true)
+        var s = Settings()
+        // Default: automatic, and nothing passed, so the game's own default (automatic) applies.
+        precondition(preferredDisplay.defaultLabel == "Automatic — Prefer External (default)")
+        precondition(display.contains { $0.id == preferredDisplay.id })
+        precondition(s.environment[preferredDisplay.id] == nil)
+        let ids = s.displayChoices([inside, hp]).map(\.0)
+        precondition(ids == ["auto", "builtin", "primary", hp.uuid, inside.uuid], "\(ids)")
+        // A display is chosen by its UUID; its name travels with it for when it is unplugged.
+        s.selectDisplay(hp.uuid, connected: [inside, hp])
+        precondition(s.environment[preferredDisplay.id] == hp.uuid)
+        precondition(s.environment[preferredDisplayName] == "HP 24es")
+        let saved = try JSONDecoder().decode(Settings.self, from: JSONEncoder().encode(s))
+        precondition(saved.values[preferredDisplay.id] == hp.uuid)
+        // Unplugged: still offered, by its kept name, so the choice survives.
+        let offline = saved.displayChoices([inside])
+        precondition(offline.last! == (hp.uuid, "HP 24es (not connected)"), "\(offline)")
+        precondition(offline.filter { $0.0 == hp.uuid }.count == 1)
+        // Back to a fixed choice: the name goes.
+        s.selectDisplay("builtin", connected: [inside, hp])
+        precondition(s.environment[preferredDisplay.id] == "builtin" && s.environment[preferredDisplayName] == nil)
+        s.selectDisplay(nil, connected: [])
+        precondition(s.environment[preferredDisplay.id] == nil)
+        precondition(isDisplayUUID(hp.uuid) && isDisplayUUID(hp.uuid.lowercased()))
+        precondition(!isDisplayUUID("2") && !isDisplayUUID("HP 24es") && !isDisplayUUID("4A1B2C3D-0000-1111-2222-33334444555G"))
+        // The launch script turns a value from the launcher into an explicit choice that wins over settings.ini.
+        let script = try String(contentsOfFile: "tools/macos/play-main-mac.sh", encoding: .utf8)
+        precondition(script.contains("export WINMAC_PREFERRED_DISPLAY_EXPLICIT=\"${WINMAC_PREFERRED_DISPLAY:+1}\""))
+        for line in ["d WINMAC_DISPLAY_FOLLOW 1", "d WINMAC_DISPLAY_KEEP_OTHER_BARS 1"] {
+            precondition(script.contains(line), line)
+        }
+        print("Preferred display choices passed")
+    }
+
     static func main() throws {
+        try preferredDisplays()
         precondition(Settings.validCustomKey("WINMAC_OVERRIDE_2"))
         precondition(!Settings.validCustomKey("WINMAC_BAD; echo"))
         precondition(!Settings.validCustomKey("PATH"))
@@ -404,6 +441,16 @@ struct LauncherTests {
         settings.extra[aspect] = "1"
         settings.migrateAspectRatio()
         precondition(settings.extra[aspect] == nil && settings.environment[aspect] == nil)
+        let mode = "WINMAC_DISPLAY_MODE"
+        precondition(display.contains { $0.id == mode })
+        precondition(displayMode.choices.map(\.0) == ["windowed", "borderless", "native"])
+        precondition(settings.environment[mode] == nil, "unset keeps the mode chosen in game")
+        for choice in ["windowed", "borderless", "native"] {
+            settings.values[mode] = choice
+            precondition(settings.process(root: repo).environment?[mode] == choice)
+            precondition(settings.environment["WINMAC_OUTPUT"] == nil, "a display mode sets no output size")
+        }
+        settings.values[mode] = nil
         precondition(settings.problem(root: repo) == nil)
         var candidate = settings
         let link = temp.appendingPathComponent("Player's Game Link.EXE")

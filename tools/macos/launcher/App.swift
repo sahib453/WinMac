@@ -229,8 +229,13 @@ struct Launcher: View {
                         if !hint.isEmpty { Text(hint).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
                     }
                     Spacer()
+                    let connected = opt.id == preferredDisplay.id ? Displays.connected() : []
                     Picker(opt.name, selection: Binding<String?>(
                         get: { s.settings.values[opt.id] }, set: { selection in
+                            if opt.id == preferredDisplay.id {
+                                s.settings.selectDisplay(selection, connected: connected)
+                                return
+                            }
                             s.settings.values[opt.id] = selection
                             if let size = s.settings.values["WINMAC_OUTPUT"], !s.settings.supportsOutput(size) {
                                 s.settings.values["WINMAC_OUTPUT"] = nil
@@ -241,7 +246,7 @@ struct Launcher: View {
                         let grid = opt.id != upscaler.id || s.fsrReducedGrid
                         let label = opt.id == "WINMAC_PROMPTS" ? s.settings.padDefault(opt) : opt.defaultLabel
                         Text(opt.id == upscaler.id ? s.settings.upscalerDefault(fsrInstalled: fsr) : label).tag(nil as String?)
-                        ForEach(opt.id == upscaler.id ? s.settings.upscalerChoices : opt.choices, id: \.0) { value, label in
+                        ForEach(opt.id == upscaler.id ? s.settings.upscalerChoices : opt.id == preferredDisplay.id ? s.settings.displayChoices(connected) : opt.choices, id: \.0) { value, label in
                             let itemLabel = opt.id == wineRuntime.id
                                 ? s.settings.runtimeLabel(value, label, arm64Installed: s.arm64Installed, crossArch: s.arm64CrossArch)
                                 : s.settings.upscalerLabel(value, label, fsrInstalled: fsr, reducedGrid: grid)

@@ -10,6 +10,8 @@ struct Option: Identifiable {
         switch id {
         case "WINMAC_CONSOLE": "Series S (default)"
         case "WINMAC_METAL_ASPECT_16_9": "Fit 16:9 (default)"
+        case "WINMAC_DISPLAY_MODE": "Last used in game (default)"
+        case "WINMAC_PREFERRED_DISPLAY": "Automatic — Prefer External (default)"
         case "WINMAC_UPSCALER_MODE": "Balanced (58%)"
         case "WINMAC_FIDELITYFX_METALFX": "FSR 4 Lite (default)"
         case "WINMAC_OUTPUT": "Game default"
@@ -47,7 +49,67 @@ let renderQuality = Option("UPSCALER_MODE", "Render quality",
 let upscaler = Option("FIDELITYFX_METALFX", "Upscaler",
     "fsr4-lite:FSR 4 Lite|fsr4-lite-pixfix:FSR 4 Lite + pixel fix|fsr4-full:FSR 4.1.1 full model|fsr4-full-exact:FSR 4.1.1 full, exact math|fsr4-full-lossy:FSR 4.1.1 full, lossy|fsr4-lite-rg:FSR 4 Lite, reduced grid|fsr4-full-rg:FSR 4.1.1 full, reduced grid|temporal:MetalFX temporal|spatial:MetalFX spatial|bilinear:Bilinear|0:Game",
     "FSR 4 needs its optional component (System → FSR 4 upscaler → Install). Above 1920 × 1080 only FSR 4 Lite runs, and a component installed before 20 Dec 2026 must be installed again for it. Otherwise MetalFX temporal upscales. The full models cost more GPU time than Lite. The reduced-grid choices cost less and are lossy.")
+// The window's display mode (crates/winmac-hle/src/display_mode.rs). Unset keeps the one last chosen in game (F10 or
+// Option-Enter, saved in settings.ini); a choice here wins over it for each launch.
+let displayMode = Option("DISPLAY_MODE", "Display mode",
+    "windowed:Windowed|borderless:Borderless fullscreen|native:Native fullscreen (macOS)",
+    "Borderless covers the window's display and hides the menu bar and Dock. Option-Enter switches in game. The render and output sizes stay the same.")
+// The display the game goes on (crates/winmac-hle/src/display_target.rs). A display is saved by its macOS UUID, never
+// by its place in the list; its name is kept beside it for when it is not connected. Unset keeps the one chosen in game
+// (F10, settings.ini), automatic at first; a choice here wins over it for each launch.
+let preferredDisplay = Option("PREFERRED_DISPLAY", "Preferred display",
+    "auto:Automatic — prefer external|builtin:Built-in display|primary:Primary display",
+    "Automatic puts the game on an external display, moves it to the built-in one when that is unplugged and back when it returns.")
+let preferredDisplayName = "WINMAC_PREFERRED_DISPLAY_NAME"
+
+/// A display connected now, as WinMac.app lists it (Displays.swift): its macOS UUID, name and whether it is built in.
+struct ConnectedDisplay: Equatable {
+    let uuid: String
+    let name: String
+    let builtin: Bool
+}
+
+/// A CoreFoundation UUID string (8-4-4-4-12 hex digits), the form a display is saved in.
+func isDisplayUUID(_ text: String) -> Bool {
+    let groups = text.split(separator: "-", omittingEmptySubsequences: false)
+    return groups.count == 5 && zip(groups, [8, 4, 4, 4, 12]).allSatisfy { group, count in
+        group.count == count && group.allSatisfy(\.isHexDigit) && group.allSatisfy(\.isASCII)
+    }
+}
+
+extension Settings {
+    /// The Preferred display menu: the fixed choices, each display connected now by its UUID (external ones first),
+    /// and a saved display that is not connected, by the name kept with it.
+    func displayChoices(_ connected: [ConnectedDisplay]) -> [(String, String)] {
+        var list = preferredDisplay.choices
+        let sorted = connected.sorted { ($0.builtin ? 1 : 0, $0.name, $0.uuid) < ($1.builtin ? 1 : 0, $1.name, $1.uuid) }
+        for display in sorted where !list.contains(where: { $0.0 == display.uuid }) {
+            list.append((display.uuid, display.name))
+        }
+        if let saved = values[preferredDisplay.id], isDisplayUUID(saved),
+           !list.contains(where: { $0.0.caseInsensitiveCompare(saved) == .orderedSame }) {
+            let name = values[preferredDisplayName].flatMap { $0.isEmpty ? nil : $0 } ?? "Saved display"
+            list.append((saved, name + " (not connected)"))
+        }
+        return list
+    }
+
+    /// Chooses a preferred display, keeping a named display's name beside its UUID.
+    mutating func selectDisplay(_ value: String?, connected: [ConnectedDisplay]) {
+        values[preferredDisplay.id] = value
+        if let value, isDisplayUUID(value) {
+            if let display = connected.first(where: { $0.uuid.caseInsensitiveCompare(value) == .orderedSame }) {
+                values[preferredDisplayName] = display.name
+            }
+        } else {
+            values[preferredDisplayName] = nil
+        }
+    }
+}
+
 let display = [
+    displayMode,
+    preferredDisplay,
     renderQuality,
     upscaler,
     Option("METALFX_FG", "Frame generation", "1:On|0:Off", "Requires macOS 26 and MetalFX temporal."),
@@ -527,6 +589,9 @@ struct Settings: Codable {
         }
         result.removeValue(forKey: wineRuntime.id)
         if !profile.isEmpty { result["WINMAC_TITLE_PROFILE"] = profile }
+        if let id = result[preferredDisplay.id], isDisplayUUID(id), let name = values[preferredDisplayName], !name.isEmpty {
+            result[preferredDisplayName] = name
+        }
         if !folder.isEmpty { result["WINMAC_GAME_DIR"] = "Z:" + folder.replacingOccurrences(of: "/", with: "\\") }
         if keepLog { result["WINMAC_METAL_HITCH_MS"] = "100" }
         for (key, value) in extra where key == "WINEMSYNC" || Self.validCustomKey(key) {

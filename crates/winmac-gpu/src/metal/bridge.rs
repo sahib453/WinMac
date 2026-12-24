@@ -59,6 +59,7 @@ pub(crate) enum Call {
     VmDetach = 28,
     HostMemory = 29,
     HdrDisplay = 30,
+    Display = 31,
 }
 
 /// Entry 26 (`archive_stats`): binary archive and Metal 4 / Metal 3 compiler summary.
@@ -111,6 +112,96 @@ pub(crate) struct HostMemoryArgs {
     pub(crate) has_swap: u64,
     pub(crate) swap: u64,
 }
+
+/// `display`'s (`winmac-hle`'s `display_mode`): `native` 0 leaves AppKit's full screen as it is, 1 leaves it, 2
+/// enters it; `bars` 0 leaves the menu bar and Dock as they are, 1 gives them back, 2 hides them while WinMac is the
+/// active app. Both are done on the main thread after the call returns. Out: `seen` 1 once the main thread has looked
+/// at the layer's window, `native_now` 1 while it is in full screen, `busy` 1 during a transition, `capable` 1 when
+/// macOS offers it full screen (Wine gives a resizable window that); `ok` 0 until the layer is in.
+///
+/// `op` 0 is the above. `op` 1 lists the displays macOS has now in `screens` (at most [`SCREENS`], `count` of them)
+/// and needs no layer: it can be called before [`Call::Init`]. `op` 2 only reads `epoch`. `epoch` (every op) counts
+/// the display changes the library has seen (plugged in or out, rearranged, a new mode, a wake); `ok` is 1 for ops
+/// 1 and 2 even before the layer is in.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WindowDisplayArgs {
+    pub(crate) native: u64,
+    pub(crate) bars: u64,
+    pub(crate) seen: u64,
+    pub(crate) native_now: u64,
+    pub(crate) busy: u64,
+    pub(crate) capable: u64,
+    pub(crate) ok: u64,
+    pub(crate) op: u64,
+    pub(crate) epoch: u64,
+    pub(crate) count: u64,
+    pub(crate) screens: [ScreenInfo; SCREENS],
+}
+
+impl Default for WindowDisplayArgs {
+    fn default() -> Self {
+        WindowDisplayArgs {
+            native: 0,
+            bars: 0,
+            seen: 0,
+            native_now: 0,
+            busy: 0,
+            capable: 0,
+            ok: 0,
+            op: 0,
+            epoch: 0,
+            count: 0,
+            screens: [ScreenInfo::default(); SCREENS],
+        }
+    }
+}
+
+/// The most displays `display` op 1 lists.
+pub(crate) const SCREENS: usize = 8;
+
+/// One display of `display` op 1: its CGDirectDisplayID; built in; the primary one (the menu bar's); its rectangle in
+/// Wine's desktop coordinates (CGDisplayBounds: points, the primary display's top left at 0, 0, y down; signed values
+/// in the low 32 bits of each word); pixels per point and refresh rate in thousandths; `variable` 1 for a display
+/// whose refresh varies (ProMotion, adaptive sync); its UUID (CGDisplayCreateUUIDFromDisplayID) and name
+/// (NSScreen.localizedName), NUL-ended UTF-8.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScreenInfo {
+    pub(crate) display_id: u64,
+    pub(crate) builtin: u64,
+    pub(crate) main: u64,
+    pub(crate) x: u64,
+    pub(crate) y: u64,
+    pub(crate) width: u64,
+    pub(crate) height: u64,
+    pub(crate) scale_milli: u64,
+    pub(crate) refresh_milli: u64,
+    pub(crate) variable: u64,
+    pub(crate) uuid: [u8; 40],
+    pub(crate) name: [u8; 64],
+}
+
+impl Default for ScreenInfo {
+    fn default() -> Self {
+        ScreenInfo {
+            display_id: 0,
+            builtin: 0,
+            main: 0,
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+            scale_milli: 0,
+            refresh_milli: 0,
+            variable: 0,
+            uuid: [0; 40],
+            name: [0; 64],
+        }
+    }
+}
+
+const _: () = assert!(size_of::<ScreenInfo>() == 10 * 8 + 104 && size_of::<WindowDisplayArgs>() == 10 * 8 + SCREENS * 184);
 
 /// `poll_mouse`'s: the AppKit mouse look's input since the last call: relative motion
 /// and scroll summed, `buttons` held or pressed since (bit 0 left, 1 right, 2 middle), whether the cursor is captured;
@@ -656,6 +747,29 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+impl Bridge {
+    /// The library loaded already, else loaded now (without [`Call::Init`]: only entries that need no device may be
+    /// called through it before the backend is made).
+    pub(crate) fn shared_or_load() -> Result<Bridge, String> {
+        match SHARED.get() {
+            Some(b) => Ok(*b),
+            None => Bridge::load(),
+        }
+    }
+
+    /// Verify the table before a display query can run ahead of Init.
+    fn check_abi(self) -> Result<Self, String> {
+        let mut got = 0u64;
+        // SAFETY: Nop is entry 1 in both old and new bridges. Old bridges ignore its argument.
+        let status = unsafe { self.call(Call::Nop, &mut got) };
+        if status != 0 || got != ABI {
+            return Err(format!("Metal bridge ABI mismatch (expected {ABI}, got {got}): rebuild both"));
+        }
+        Ok(self)
+    }
+}
+
 #[cfg(windows)]
 impl Bridge {
     /// Loads the stub and finds its unix library.
@@ -711,6 +825,7 @@ impl Bridge {
                 ));
             }
             let bridge = Bridge { handle, unix_call };
+            let bridge = bridge.check_abi()?;
             let _ = SHARED.set(bridge);
             Ok(bridge)
         }
@@ -729,7 +844,7 @@ impl Bridge {
 
     /// Runs [`Call::Nop`]: the cost of a call.
     pub(crate) fn nop(&self) {
-        // SAFETY: the entry reads nothing.
+        // SAFETY: a null argument requests a timed no-op.
         unsafe { (self.unix_call)(self.handle, Call::Nop as u32, std::ptr::null_mut()) };
     }
 }
@@ -804,6 +919,7 @@ impl Bridge {
                 return Err(format!("{} does not export __wine_unix_call_funcs", path.display()));
             }
             let bridge = Bridge { funcs: sym.cast::<DirectCall>() };
+            let bridge = bridge.check_abi()?;
             let _ = SHARED.set(bridge);
             Ok(bridge)
         }

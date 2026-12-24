@@ -59,6 +59,11 @@ static NTSTATUS make_layer(void *p)
                 sync_arm64_metal_view(metal_view);
 #endif
                 install_mouse_monitor_main();
+                if ([metal isKindOfClass:[NSView class]] && metal.window) {
+                    disp_observe_main(metal.window);
+                    disp_look_main(metal.window);
+                }
+                disp_watch_main();
             });
         }
         CGSize size = fit_layer();
