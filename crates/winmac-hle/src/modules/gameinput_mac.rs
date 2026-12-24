@@ -988,6 +988,23 @@ impl Mac {
         self.latches.fill(Latch::default());
     }
 
+    pub(super) fn mask_latches(&mut self, buttons: u32, axes: u32) {
+        for latch in &mut self.latches {
+            latch.shown &= !buttons;
+            latch.seen &= !buttons;
+            latch.down &= !buttons;
+            latch.up &= !buttons;
+            latch.again &= !buttons;
+            latch.queued &= !buttons;
+            for (index, bit) in [4, 8].into_iter().enumerate() {
+                if axes & bit != 0 {
+                    latch.peak[index] = 0.;
+                    latch.triggers[index] = 0.;
+                }
+            }
+        }
+    }
+
     /// Device `index`'s gamepad state as its next reading shows it.
     pub(super) fn latch(
         &mut self,
@@ -1061,6 +1078,18 @@ pub(super) fn latch_for_tests(hold: u64) -> Mac {
 mod tests {
     use super::*;
 
+    #[test]
+    fn native_capture_preserves_other_latched_controls() {
+        let mut mac = latch_for_tests(LATCH_HOLD);
+        let state = PadState { buttons: super::super::A | super::super::X,
+            left_trigger: 0.8, right_trigger: 0.6, left_x: 0.7, ..PadState::default() };
+        mac.latch(0, Some(state), 100).unwrap();
+        mac.handed(0, 101);
+        mac.mask_latches(super::super::A, 4);
+        let out = mac.latch(0, Some(PadState { buttons: super::super::X, left_trigger: 0., ..state }), 102).unwrap();
+        assert_eq!(out.buttons, super::super::X);
+        assert_eq!((out.left_trigger, out.right_trigger, out.left_x), (0., 0.6, 0.7));
+    }
     const A: u32 = 4;
 
     #[test]

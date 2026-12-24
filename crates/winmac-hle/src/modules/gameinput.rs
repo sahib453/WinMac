@@ -256,6 +256,49 @@ impl HeldControls {
 }
 
 impl MenuRelease {
+    fn selective(&mut self, mask: &winmac_gpu::mod_ui::Capture, connection: u64,
+                 pads: &mut [Option<PadState>; PADS], keys: &mut Vec<KeyState>, mouse: &mut PadState) -> u32 {
+        if self.connection != connection {
+            self.connection = connection;
+            self.pads = Default::default();
+        }
+        self.keys.retain(|vk| keys.iter().any(|key| key.virtual_key == *vk));
+        for key in keys.iter() {
+            if mask.keys[key.virtual_key as usize] != 0 && !self.keys.contains(&key.virtual_key) {
+                self.keys.push(key.virtual_key);
+            }
+        }
+        keys.retain(|key| !self.keys.contains(&key.virtual_key));
+        let buttons = PAD_BUTTON_MAP.iter().filter(|(_, xi)| mask.pad_buttons & xi != 0)
+            .fold(0, |bits, (game, _)| bits | game);
+        let mut blocked = buttons;
+        for (held, slot) in self.pads.iter_mut().zip(pads) {
+            if let Some(pad) = slot {
+                held.buttons |= buttons;
+                for (index, bit) in [1, 2].into_iter().enumerate() {
+                    held.sticks[index] |= mask.pad_axes & bit != 0;
+                    held.triggers[index] |= mask.pad_axes & (bit << 2) != 0;
+                }
+                held.filter(false, pad);
+                blocked |= held.buttons;
+            } else {
+                *held = HeldControls::default();
+            }
+        }
+        MOUSE_HELD.fetch_and(!mask.mouse_buttons, Ordering::Relaxed);
+        if mask.mouse_motion != 0 {
+            *mouse = PadState::default();
+            let _ = take_motion();
+            #[cfg(windows)]
+            crate::modules::title_controls::drop_motion();
+        } else {
+            if mask.mouse_buttons & 1 != 0 { mouse.right_trigger = 0.; }
+            if mask.mouse_buttons & 2 != 0 { mouse.left_trigger = 0.; }
+            if mask.mouse_buttons & 4 != 0 { mouse.buttons &= !RIGHT_STICK; }
+        }
+        blocked
+    }
+
     fn filter(&mut self, taken: bool, connection: u64, pads: &mut [Option<PadState>; PADS],
               keys: &mut Vec<KeyState>, mouse: &mut PadState) {
         self.taken = taken;
@@ -328,6 +371,33 @@ fn menu_actions(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> u32 {
         }
     }
     held
+}
+
+/// Raw mod UI controls before gameplay mapping and capture.
+const PAD_BUTTON_MAP: [(u32, u32); 14] = [(UP, 1), (DOWN, 2), (LEFT, 4), (RIGHT, 8), (MENU, 0x10),
+    (VIEW, 0x20), (LEFT_STICK, 0x40), (RIGHT_STICK, 0x80), (LEFT_SHOULDER, 0x100),
+    (RIGHT_SHOULDER, 0x200), (A, 0x1000), (B, 0x2000), (X, 0x4000), (Y, 0x8000)];
+
+fn mod_ui_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> winmac_gpu::mod_ui::Input {
+    let mut input = winmac_gpu::mod_ui::Input::default();
+    for key in keys {
+        if let Some(value) = input.keys.get_mut(key.virtual_key as usize) { *value = 1; }
+    }
+    input.keys[0x10] |= input.keys[0xa0] | input.keys[0xa1];
+    input.keys[0x11] |= input.keys[0xa2] | input.keys[0xa3];
+    input.keys[0x12] |= input.keys[0xa4] | input.keys[0xa5];
+    for pad in pads.iter().flatten() {
+        // GameInput and XInput use different button bit positions.
+        for (game, xinput) in PAD_BUTTON_MAP {
+            if pad.buttons & game != 0 { input.pad_buttons |= xinput; }
+        }
+    }
+    if let Some(pad) = pads.iter().flatten().find(|p| off_rest(p)).or_else(|| pads.iter().flatten().next()) {
+        input.left_x = pad.left_x; input.left_y = pad.left_y;
+        input.right_x = pad.right_x; input.right_y = pad.right_y;
+        input.left_trigger = pad.left_trigger; input.right_trigger = pad.right_trigger;
+    }
+    input
 }
 
 /// The documented errors.
@@ -845,6 +915,7 @@ struct Slot {
 
 struct State {
     menu_release: MenuRelease,
+    mod_release: MenuRelease,
     prompts: prompts::Tracker,
     slots: [Slot; DEVICES],
     /// Host slots that have reported non-rest input on their current connection.
@@ -904,6 +975,7 @@ impl Hub {
             one_pad,
             state: Mutex::new(State {
                 menu_release: MenuRelease::default(),
+                mod_release: MenuRelease::default(),
                 prompts: prompts::Tracker::default(),
                 slots: Default::default(),
                 seen_input: [false; PADS],
@@ -961,7 +1033,7 @@ impl Hub {
     }
 
     fn poll_with_menu(&self, panel: impl FnOnce(u32) -> bool) {
-        let (mut pads, mut keys, script_keys, mut mouse, scripted, connection) = {
+        let (mut pads, mut keys, script_keys, mut mouse, mut scripted, connection) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             let keys = source.keys();
@@ -970,7 +1042,7 @@ impl Hub {
             #[cfg(any(test, feature = "diagnostics"))]
             let scripted = source.scripted_keys();
             #[cfg(not(any(test, feature = "diagnostics")))]
-            let scripted: [KeyState; 0] = [];
+            let scripted: Vec<KeyState> = Vec::new();
             (pads, keys, script_keys, mouse, scripted, source.native_connection())
         };
         // The settings menu's key editor reads the keys and mouse buttons themselves.
@@ -983,6 +1055,9 @@ impl Hub {
         crate::settings::raw_keys(&raw);
         // While the panel takes the input the title gets pads at rest and no keys.
         let taken = panel(menu_actions(&pads, &keys));
+        let (taken, mask) = if crate::mod_ui::registered() {
+            crate::mod_ui::input(mod_ui_input(&pads, &keys), taken)
+        } else { (taken, winmac_gpu::mod_ui::Capture::default()) };
         if !taken {
             // F11 (VK_F11 = 0x7A) toggles the Metal Performance Advisor panel.
             static F11_HELD: AtomicBool = AtomicBool::new(false);
@@ -1016,6 +1091,10 @@ impl Hub {
         }
         let events = {
             let mut state = self.state();
+            let blocked = state.mod_release.selective(&mask, connection, &mut pads, &mut keys, &mut mouse);
+            state.mac.mask_latches(blocked, mask.pad_axes);
+            scripted.retain(|key| mask.keys[key.virtual_key as usize] == 0 &&
+                !state.mod_release.keys.contains(&key.virtual_key));
             // Keep Wine's original all-controls-at-rest barrier. A device
             // switch must never transfer that barrier to a replacement pad.
             let release = &state.menu_release;
@@ -2999,6 +3078,36 @@ mod tests {
     use winmac_loader::Provenance;
     use winmac_pe::ImportSymbol;
 
+    #[test]
+    fn native_capture_filters_only_owned_controls_until_their_release() {
+        let mut release = MenuRelease::default();
+        let mut mask = winmac_gpu::mod_ui::Capture { pad_buttons: 0x1001, ..Default::default() };
+        mask.keys[0x0d] = 1;
+        let raw = PadState { buttons: UP | A | X, left_x: 0.7, right_y: -0.8,
+            right_trigger: 0.9, ..Default::default() };
+        let mut pads = [None; PADS];
+        pads[0] = Some(raw);
+        let mut keys = vec![KeyState { virtual_key: 0x0d, ..Default::default() },
+            KeyState { virtual_key: b'W', ..Default::default() }];
+        let mut mouse = PadState { right_x: 0.4, right_trigger: 1., ..Default::default() };
+        release.selective(&mask, 1, &mut pads, &mut keys, &mut mouse);
+        assert_eq!(pads[0], Some(PadState { buttons: X, ..raw }));
+        assert_eq!(keys.iter().map(|key| key.virtual_key).collect::<Vec<_>>(), [b'W']);
+        assert_eq!((mouse.right_x, mouse.right_trigger), (0.4, 1.));
+        pads[0] = Some(raw);
+        release.selective(&Default::default(), 1, &mut pads, &mut keys, &mut mouse);
+        assert_eq!(pads[0].unwrap().buttons, X);
+        pads[0] = Some(PadState::default());
+        release.selective(&Default::default(), 1, &mut pads, &mut keys, &mut mouse);
+        pads[0] = Some(raw);
+        release.selective(&Default::default(), 1, &mut pads, &mut keys, &mut mouse);
+        assert_eq!(pads[0], Some(raw));
+        release.selective(&mask, 1, &mut pads, &mut keys, &mut mouse);
+        pads[0] = Some(raw);
+        release.selective(&Default::default(), 2, &mut pads, &mut keys, &mut mouse);
+        assert_eq!(pads[0], Some(raw), "a replacement controller inherits no held-button barrier");
+    }
+
     #[derive(Default)]
     struct FakeHost {
         trigger_motors: bool,
@@ -3098,6 +3207,7 @@ mod tests {
                 let p = pads[0].unwrap();
                 assert_eq!((p.left_x, p.left_trigger, p.right_trigger, p.buttons), (0., 0.8, 0., A));
             }
+
             pads[0] = Some(PadState::default());
             recovery.filter(false, 0, &mut pads, &mut keys, &mut mouse);
             pads[0] = Some(pad);
@@ -3112,6 +3222,17 @@ mod tests {
             recovery.filter(false, 0, &mut pads, &mut keys, &mut mouse);
             assert_eq!(pads[0], Some(pad));
         }
+    }
+
+    #[test]
+    fn mod_ui_maps_chords_modifiers_and_an_active_secondary_pad() {
+        let pad = PadState { buttons: RIGHT_SHOULDER | X, left_x: 0.6, right_trigger: 0.8, ..PadState::default() };
+        let pads = [Some(PadState::default()), Some(pad), None, None];
+        let input = mod_ui_input(&pads, &[key(0xa1), key(0xa2), key(0xa5), key(b'N')]);
+        assert_eq!(input.pad_buttons, 0x4200);
+        assert_eq!((input.left_x, input.right_trigger), (0.6, 0.8));
+        assert_eq!([input.keys[0x10], input.keys[0x11], input.keys[0x12], input.keys[b'N' as usize]], [1; 4]);
+        assert_eq!(mod_ui_input(&[None; PADS], &[key(0x11)]).keys[0x11], 1);
     }
 
     #[test]

@@ -78,6 +78,44 @@ Using an AI agent? Point it at [AGENTS.md](AGENTS.md): it has the setup, the run
 
 ---
 
+## Native plugins
+
+Set `WINMAC_MODS_DIR` to a Wine path such as `Z:/path/to/mods` to load trusted Windows x64 `.asi` and `.dll`
+plugins directly from that folder. `WINMAC_MODS=1` instead uses `mods` beside **winmac.exe**, not the title.
+Plugins execute native code with your permissions. Direct Windows D3D12 hooks do not work with native Metal.
+
+From the WinMac source directory, with your existing graphics settings:
+
+```bash
+WINMAC_MODS_DIR='Z:/path/to/mods' tools/macos/repro-native.sh "/path/to/game.exe"
+```
+
+Restart after replacing a plugin. A `loaded` message alone does not verify its intended effect; check the
+plugin's own initialization diagnostic. Installing or removing a plugin does not require deleting shader caches.
+
+The title is already mapped when plugins load. A plugin that needs synchronous, pre-execution access can export
+`BOOL WINAPI WinMacModInitialize(HMODULE title)`. WinMac calls it once after `LoadLibraryW` returns, outside
+`DllMain`, before starting title code. It must return nonzero on success; zero stops startup and reports
+`GetLastError()` (or `ERROR_DLL_INIT_FAILED` if unset). Plugins without this export keep their existing behavior.
+An ASI delegated to a plugin host is initialized by that host, not by WinMac.
+Do not rely on a later title-image load notification: the main image was mapped before this call.
+
+A plugin needing the title's relocated static TLS may instead export
+`BOOL WINAPI WinMacModInitializeV2(HMODULE title, DWORD title_tls_index)`.
+WinMac prefers V2, calling V1 only when V2 is absent. The index is the real OS-assigned slot,
+not the zero written to the title's redirected `_tls_index`; `UINT32_MAX` means unavailable.
+The same success/failure rules apply. A plugin requiring TLS must reject an unavailable index.
+
+This loader interface is GPU-independent; validated under Wine on **Apple family 10 (M5 Pro) only**.
+
+An optional native UI interface lets one compatible plugin draw through Metal without DXGI.
+It is opt-in through `WINMAC_MODS=1` or `WINMAC_MODS_DIR` and the plugin's versioned exports.
+The plugin owns its keyboard/controller bindings and selectively captures the controls it uses;
+unrelated gameplay controls pass through. F10 still opens host settings and takes priority.
+See [native mod UI](docs/native-mod-ui.md) for the ABI and limitations.
+Applies to native Metal on all Apple families; development validation is on **M5 Pro only**, not a
+claim of in-game validation on other chips. Installing it never requires deleting shader caches.
+
 ## Shader preparation
 
 The launcher’s **Shader cache** setting defaults to **Automatic**. WinMac reads

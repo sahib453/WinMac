@@ -865,7 +865,7 @@ pub fn run(
             println!("parachute guard not applied (unexpected build or bytes)");
         }
     }
-    crate::mods::load_mods();
+    crate::mods::load_mods(image.base())?;
     winmac_loader::report_crashes();
     winmac_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     winmac_hle::runtime::use_console_timers();

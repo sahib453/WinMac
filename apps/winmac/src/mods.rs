@@ -13,6 +13,13 @@ use std::path::{Path, PathBuf};
 /// Plugin hosts that load the `.asi` files beside them themselves.
 const ASI_HOSTS: &[&str] = &["vicehook.dll"];
 
+#[derive(Debug)]
+enum ModLoadError {
+    Library(u32),
+    Initialization(&'static str, u32),
+    Ui(&'static str),
+}
+
 /// What happened to one mod file in [`load_folders`].
 #[derive(Debug, PartialEq, Eq)]
 enum ModEvent {
@@ -25,27 +32,73 @@ enum ModEvent {
 }
 
 #[cfg(windows)]
-fn load_library(path: &Path) -> Result<(), u32> {
+fn load_library(path: &Path, title_base: usize) -> Result<(), ModLoadError> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn LoadLibraryW(name: *const u16) -> *mut std::ffi::c_void;
+        fn GetProcAddress(module: *mut std::ffi::c_void, name: *const u8) -> *mut std::ffi::c_void;
         fn GetLastError() -> u32;
+        fn SetLastError(error: u32);
     }
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     // SAFETY: a NUL-terminated UTF-16 path; the module stays loaded for the process.
     let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
     if handle.is_null() {
         // SAFETY: plain query of this thread's last error.
-        Err(unsafe { GetLastError() })
-    } else {
-        Ok(())
+        return Err(ModLoadError::Library(unsafe { GetLastError() }));
     }
+    // The title is already mapped. Run opt-in initialization outside DllMain,
+    // before any title thread starts; older plugins need no new export.
+    // SAFETY: a live module handle and a NUL-terminated export name.
+    let v2 = unsafe { GetProcAddress(handle, c"WinMacModInitializeV2".as_ptr().cast()) };
+    let (init, export) = if v2.is_null() {
+        // SAFETY: the same live module and a NUL-terminated fallback export name.
+        (unsafe { GetProcAddress(handle, c"WinMacModInitialize".as_ptr().cast()) }, "WinMacModInitialize")
+    } else {
+        (v2, "WinMacModInitializeV2")
+    };
+    if !init.is_null() {
+        // SAFETY: the selected named export determines its ABI; the title remains mapped.
+        let ok = unsafe {
+            SetLastError(0);
+            if v2.is_null() {
+                let initialize: unsafe extern "system" fn(*mut std::ffi::c_void) -> i32 =
+                    std::mem::transmute(init);
+                initialize(title_base as *mut std::ffi::c_void)
+            } else {
+                let initialize: unsafe extern "system" fn(*mut std::ffi::c_void, u32) -> i32 =
+                    std::mem::transmute(init);
+                initialize(title_base as *mut std::ffi::c_void,
+                    winmac_loader::title_tls_index().unwrap_or(u32::MAX))
+            }
+        };
+        if ok == 0 {
+            // SAFETY: query immediately after the failed initializer.
+            let code = unsafe { GetLastError() };
+            return Err(ModLoadError::Initialization(export, if code == 0 { 1114 } else { code }));
+        }
+    }
+    // SAFETY: optional versioned export from a module kept loaded until exit.
+    let ui = unsafe { GetProcAddress(handle, c"WinMacModUiV1".as_ptr().cast()) };
+    if !ui.is_null() {
+        // SAFETY: this named export has the versioned draw/input callback ABI.
+        let callback: winmac_hle::mod_ui::Callback = unsafe { std::mem::transmute(ui) };
+        // SAFETY: the optional export is resolved from the same live module.
+        let capture = unsafe { GetProcAddress(handle, c"WinMacModCaptureV1".as_ptr().cast()) };
+        let capture = if capture.is_null() { None } else {
+            // SAFETY: the versioned export specifies its ABI and remains loaded.
+            Some(unsafe { std::mem::transmute::<*mut std::ffi::c_void, winmac_hle::mod_ui::CaptureCallback>(capture) })
+        };
+        // SAFETY: the trusted module stays loaded until process exit and exports the versioned ABI.
+        unsafe { winmac_hle::mod_ui::register(callback, capture) }.map_err(ModLoadError::Ui)?;
+    }
+    Ok(())
 }
 
 #[cfg(not(windows))]
-fn load_library(_path: &Path) -> Result<(), u32> {
-    Err(0)
+fn load_library(_path: &Path, _title_base: usize) -> Result<(), ModLoadError> {
+    Err(ModLoadError::Library(0))
 }
 
 fn has_ext(path: &Path, ext: &str) -> bool {
@@ -54,21 +107,29 @@ fn has_ext(path: &Path, ext: &str) -> bool {
 
 fn load_folders(
     folders: Vec<Vec<PathBuf>>,
-    mut load: impl FnMut(&Path) -> Result<(), u32>,
+    mut load: impl FnMut(&Path) -> Result<(), ModLoadError>,
     mut event: impl FnMut(ModEvent),
-) {
+) -> anyhow::Result<()> {
     let lower = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase());
     let mut seen: HashSet<String> = HashSet::new();
-    let mut load_one = |path: PathBuf, event: &mut dyn FnMut(ModEvent)| -> bool {
+    let mut load_one = |path: PathBuf, event: &mut dyn FnMut(ModEvent)| -> anyhow::Result<bool> {
         match load(&path) {
             Ok(()) => {
                 event(ModEvent::Loaded(path));
-                true
+                Ok(true)
             }
-            Err(code) => {
+            Err(ModLoadError::Library(code)) => {
                 event(ModEvent::Failed(path, code));
-                false
+                Ok(false)
             }
+            Err(ModLoadError::Initialization(export, code)) => anyhow::bail!(
+                "mod {}: {export} failed (Windows error {code}); title startup stopped",
+                path.display()
+            ),
+            Err(ModLoadError::Ui(reason)) => anyhow::bail!(
+                "mod {}: native UI registration failed: {reason}; title startup stopped",
+                path.display()
+            ),
         }
     };
     for mut files in folders {
@@ -87,20 +148,21 @@ fn load_folders(
             if host.is_some() && has_ext(&path, "asi") {
                 waiting.push(path);
             } else if host.as_ref() == Some(&path) {
-                host_loaded = load_one(path, &mut event);
+                host_loaded = load_one(path, &mut event)?;
             } else {
-                load_one(path, &mut event);
+                load_one(path, &mut event)?;
             }
         }
         for asi in waiting {
             match &host {
                 Some(host) if host_loaded => event(ModEvent::LeftToHost { asi, host: host.clone() }),
                 _ => {
-                    load_one(asi, &mut event);
+                    load_one(asi, &mut event)?;
                 }
             }
         }
     }
+    Ok(())
 }
 
 fn mod_dirs() -> Vec<PathBuf> {
@@ -118,10 +180,10 @@ fn mod_dirs() -> Vec<PathBuf> {
 }
 
 /// Loads `.dll` and `.asi` plugins when `WINMAC_MODS=1` or `WINMAC_MODS_DIR` is set.
-pub fn load_mods() {
+pub fn load_mods(title_base: usize) -> anyhow::Result<()> {
     let dirs = mod_dirs();
     if dirs.is_empty() {
-        return;
+        return Ok(());
     }
     let folders: Vec<Vec<PathBuf>> = dirs
         .iter()
@@ -137,7 +199,7 @@ pub fn load_mods() {
             Some(files)
         })
         .collect();
-    load_folders(folders, load_library, |ev| match ev {
+    load_folders(folders, |path| load_library(path, title_base), |ev| match ev {
         ModEvent::Loaded(path) => {
             println!("mod            loaded {}", path.display());
             tracing::info!(path = %path.display(), "mods: loaded");
@@ -152,7 +214,7 @@ pub fn load_mods() {
                 "mods: deferred .asi to plugin host"
             );
         }
-    });
+    })
 }
 
 #[cfg(test)]
@@ -168,7 +230,7 @@ mod tests {
         ];
         let f2 = vec![PathBuf::from("/b/helper.dll"), PathBuf::from("/b/extra.asi")];
         let mut events = Vec::new();
-        load_folders(vec![f1, f2], |_| Ok(()), |e| events.push(e));
+        load_folders(vec![f1, f2], |_| Ok(()), |e| events.push(e)).unwrap();
         assert_eq!(
             events,
             vec![
@@ -189,9 +251,9 @@ mod tests {
         let mut events = Vec::new();
         load_folders(
             vec![f1],
-            |p| if p.ends_with("vicehook.dll") { Err(126) } else { Ok(()) },
+            |p| if p.ends_with("vicehook.dll") { Err(ModLoadError::Library(126)) } else { Ok(()) },
             |e| events.push(e),
-        );
+        ).unwrap();
         assert_eq!(
             events,
             vec![
@@ -199,5 +261,38 @@ mod tests {
                 ModEvent::Loaded(PathBuf::from("/a/alpha.asi")),
             ]
         );
+    }
+
+    #[test]
+    fn failed_ui_registration_stops_startup_without_a_loaded_event() {
+        let files = vec![PathBuf::from("/a/trainer.asi"), PathBuf::from("/a/other.dll")];
+        let mut events = Vec::new();
+        let error = load_folders(
+            vec![files],
+            |_| Err(ModLoadError::Ui("only one native mod UI is supported")),
+            |event| events.push(event),
+        ).unwrap_err();
+        assert!(events.is_empty());
+        assert!(error.to_string().contains("native UI registration failed"));
+        assert!(error.to_string().contains("only one native mod UI is supported"));
+    }
+
+    #[test]
+    fn failed_initialization_stops_loading_without_reporting_success() {
+        let files = vec![PathBuf::from("/a/alpha.asi"), PathBuf::from("/a/later.dll")];
+        let mut loaded = Vec::new();
+        let mut events = Vec::new();
+        let error = load_folders(
+            vec![files],
+            |path| {
+                loaded.push(path.to_owned());
+                Err(ModLoadError::Initialization("WinMacModInitialize", 1114))
+            },
+            |event| events.push(event),
+        ).unwrap_err();
+        assert_eq!(loaded, [PathBuf::from("/a/alpha.asi")]);
+        assert!(events.is_empty());
+        assert!(error.to_string().contains("alpha.asi"));
+        assert!(error.to_string().contains("1114"));
     }
 }

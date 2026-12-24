@@ -1063,6 +1063,11 @@ impl Metal {
         (a.ok != 0).then_some(a)
     }
 
+    pub(crate) fn mod_ui(&self, args: &mut crate::mod_ui::Args) {
+        // SAFETY: entry 31 consumes the versioned UI structs synchronously.
+        unsafe { self.bridge.call(Call::ModUi, args) };
+    }
+
     /// The device's memory now (`governor`): `target` is what the layer
     /// aims to stay under, 0 for none; with `detail` the pools are counted.
     pub(crate) fn memory(&self, target: u64, detail: bool) -> bridge::MemoryArgs {

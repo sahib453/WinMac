@@ -388,6 +388,7 @@ pub fn metal_poll_mouse() -> Option<MetalMouse> {
         if SAID.fetch_or(bit, std::sync::atomic::Ordering::Relaxed) & bit == 0 {
             tracing::info!("mouse look: {what}");
         }
+
     };
     let Some(m) = metal::made() else {
         say(1, "no Metal backend made yet");
@@ -408,6 +409,8 @@ pub fn metal_poll_mouse() -> Option<MetalMouse> {
         pressure_device: a.pressure_capable != 0,
     })
 }
+
+pub mod mod_ui;
 
 /// Removes the direct-mapped Metal physical-page reservation starting at `base`.
 #[cfg(windows)]
