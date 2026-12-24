@@ -145,6 +145,8 @@ mod host;
 #[cfg(windows)]
 mod indirect;
 pub mod dualsense;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod lead;
 pub mod list;
 #[cfg(all(windows, test))]
 mod list_bench;

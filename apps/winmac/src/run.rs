@@ -436,6 +436,10 @@ pub fn run(
             Err(why) => println!("time step      not applied: {why}"),
         }
     }
+    // macOS port: how long before its present a frame begins (`WINMAC_FRAME_LEAD`); nothing without the switch.
+    // SAFETY: the image is mapped, whole, at its base, and none of its threads runs yet.
+    #[cfg(windows)]
+    unsafe { winmac_gpu::lead::find(image.base() as usize) };
     // The title's output size: standard 16:9 display modes use winmac_loader::resolution
     // (unless WINMAC_ULTRAWIDE is set); arbitrary 16:10 / ultrawide / non-standard sizes
     // (or WINMAC_ULTRAWIDE=1) use winmac_ultrawide instead so their code caves at 0x05F4_0966

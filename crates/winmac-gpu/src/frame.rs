@@ -20,6 +20,8 @@ use crate::object::{HRESULT, S_FALSE, S_OK, This};
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.
 const ORIGIN: u32 = 0;
+/// The event a present waits for.
+const FLIP: u32 = 2;
 /// Make the frame's token even if the wait times out (the title starts the
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
@@ -206,6 +208,21 @@ fn next_tick(kind: u32, limit: Duration) -> (u64, Duration) {
     (tick, wait)
 }
 
+/// The interval between two ticks now.
+pub(crate) fn interval() -> Duration {
+    clock().as_ref().map_or(SIXTIETH, |c| c.interval)
+}
+
+/// How long until the flip's tick `more` after the next one that can be taken when `last` was taken last, in ms.
+#[cfg(windows)]
+pub(crate) fn flip_in_ms(last: u64, more: u64) -> f64 {
+    let clock = clock();
+    let Some(c) = clock.as_ref() else { return 0.0 };
+    let (passed, interval) = (c.start.elapsed().as_secs_f64(), c.interval.as_secs_f64().max(1e-6));
+    let tick = (c.first + (passed / interval) as u64).max(last + 1) + more;
+    (tick.saturating_sub(c.first) as f64 * interval - passed) * 1e3
+}
+
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
 /// The title passes. Ticks are absolute (start plus whole intervals), so
@@ -220,9 +237,13 @@ pub(crate) extern "system" fn wait(
 ) -> HRESULT {
     let origin = kind == ORIGIN;
     let limit = Duration::from_millis(u64::from(timeout_ms));
-    // The tick is only logged (diagnostics); taking it is what counts.
-    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+    // Taking the tick is what counts; it is logged (diagnostics) and `WINMAC_FRAME_LEAD` goes by it.
+    #[cfg_attr(not(any(windows, feature = "diagnostics")), allow(unused_variables))]
     let (tick, wait) = next_tick(kind, limit);
+    #[cfg(windows)]
+    if kind == FLIP && wait <= limit {
+        crate::lead::takes(tick);
+    }
     let hr = if wait > limit {
         std::thread::sleep(limit);
         TIMEOUT
@@ -230,6 +251,10 @@ pub(crate) extern "system" fn wait(
         std::thread::sleep(wait);
         S_OK
     };
+    #[cfg(windows)]
+    if kind == FLIP && hr == S_OK {
+        crate::lead::goes();
+    }
     #[cfg(feature = "diagnostics")]
     {
         WAITS[0].fetch_add(1, Ordering::Relaxed);
