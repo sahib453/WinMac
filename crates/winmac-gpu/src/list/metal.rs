@@ -1450,7 +1450,7 @@ impl Recording {
     }
 
     /// Opens the render pass the targets need, unless it is open.
-    fn pass(&mut self) -> bool {
+    fn pass(&mut self, video: bool) -> Result<Option<crate::video_aspect::Region>, ()> {
         let mut no_target_size = (0, 0);
         if self.colors.iter().all(|c| c.is_none()) && self.depth.is_none() {
             no_target_size = self
@@ -1475,7 +1475,7 @@ impl Recording {
             self.apply_pending_twin_uses();
             // A twin sync can end the open pass.
             if self.pass == Some(key) {
-                return true;
+                return Ok(None);
             }
         }
         self.end_pass();
@@ -1517,7 +1517,7 @@ impl Recording {
                     tracing::warn!(expected, found, "metal: a draw with mixed attachment sample counts was dropped");
                 }
                 self.pending_twin_uses.clear();
-                return false;
+                return Err(());
             }
         };
         self.apply_pending_twin_uses();
@@ -1625,11 +1625,23 @@ impl Recording {
         }
         if colors.iter().all(|(a, _)| a.texture == 0) && depth.is_none() {
             if no_target_size == (0, 0) {
-                return false;
+                return Err(());
             }
             size = no_target_size;
             colors.clear();
             layers = 1;
+        }
+        // The movie opens a pass on the UI plane. Clear its background
+        // to opaque black so the uncovered strips cannot show earlier UI.
+        let mut region = None;
+        if video && samples == 1 && layers == 1 && depth.is_some()
+            && let [(target, clear)] = colors.as_mut_slice()
+            && target.texture != 0 && target.level == 0 && target.slice == 0
+            && let Some(fit) = crate::video_aspect::fit([size.0, size.1], &self.viewports, &self.scissors)
+        {
+            target.load = 1;
+            *clear = [0.0, 0.0, 0.0, 1.0];
+            region = Some(fit);
         }
         self.current.stream.pass(
             &colors,
@@ -1648,12 +1660,12 @@ impl Recording {
             stencil: depth.as_ref().and_then(|&(_, _, s)| s).map(|(s, _)| Attachment { load: 0, ..s }),
         };
         self.reset_pass_state();
-        true
+        Ok(region)
     }
 
     /// Records the draw's state and arguments; false if it cannot draw.
     fn bind_draw(&mut self) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
-        self.bind_draw_rects(None)
+        self.bind_draw_rects(None, false)
     }
 
     /// `WINMAC_WIRE_OVERLAY`: keeps a wire draw of `p` (its non-fragment arguments as just bound, and the draw
@@ -1685,7 +1697,7 @@ impl Recording {
     /// Records the draw's state and arguments; when `expand` is `Some((rects, first))`,
     /// expands per-vertex input-layout rectangle buffers (`p.rect_inputs`) into shared
     /// Metal staging buffers for a triangle-list draw of `rects * 6` vertices from 0.
-    fn bind_draw_rects(&mut self, expand: Option<(u32, u32)>) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
+    fn bind_draw_rects(&mut self, expand: Option<(u32, u32)>, quad: bool) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
         let p = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| !p.compute)?;
         self.pending_twin_uses.clear();
         let heaps = self.heap_handles();
@@ -1718,10 +1730,12 @@ impl Recording {
             self.stage_args = stages;
             return None;
         }
-        if !self.pass() {
+        let video = quad && matches!(p.stages.as_slice(), [(vs, _), (ps, Visibility::Pixel)]
+            if crate::video_aspect::video_program(&vs.hash, &ps.hash) && crate::video_aspect::enabled());
+        let Ok(region) = self.pass(video) else {
             self.stage_args = stages;
             return None;
-        }
+        };
         self.pass_writes |= p.writes;
         // Prepare any expanded rectangle vertex buffers before writing into stream.
         let mut expanded_slots: Vec<(u32, Handle, u64, u32)> = Vec::new();
@@ -1772,13 +1786,21 @@ impl Recording {
             s.raster(r.cull, r.winding, r.fill, r.bias, r.clip);
             self.pass_raster = Some(rkey);
         }
-        if self.pass_vp_dirty && !self.viewports.is_empty() {
-            s.viewports(&self.viewports);
-            self.pass_vp_dirty = false;
-        }
-        if self.pass_sc_dirty && !self.scissors.is_empty() {
-            s.scissors(&self.scissors);
-            self.pass_sc_dirty = false;
+        if let Some((viewport, scissor)) = region {
+            s.viewports(&[viewport]);
+            s.scissors(&[scissor]);
+            // Rebind the title's state on the next draw, even in this pass.
+            self.pass_vp_dirty = true;
+            self.pass_sc_dirty = true;
+        } else {
+            if self.pass_vp_dirty && !self.viewports.is_empty() {
+                s.viewports(&self.viewports);
+                self.pass_vp_dirty = false;
+            }
+            if self.pass_sc_dirty && !self.scissors.is_empty() {
+                s.scissors(&self.scissors);
+                self.pass_sc_dirty = false;
+            }
         }
         if self.pass_blend_dirty {
             s.blend_color(self.blend);
@@ -2378,7 +2400,7 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
             && crate::pipeline::metal_pipeline(r.pipeline as This).is_some_and(|p| !p.rect_inputs.is_empty())
         {
             let rects = vertices / 3;
-            if rects > 0 && instances > 0 && r.bind_draw_rects(Some((rects, first))).is_some() {
+            if rects > 0 && instances > 0 && r.bind_draw_rects(Some((rects, first)), false).is_some() {
                 r.current.stream.draw(3, 0, rects * 6, instances, first_instance);
             }
             return;
@@ -2389,7 +2411,8 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
         let Some(kind) = primitive(r.topology).or(geometry.map(|_| 3)) else {
             return;
         };
-        if let Some(p) = r.bind_draw() {
+        let quad = r.topology == 5 && (vertices, instances, first, first_instance) == (4, 1, 0, 0);
+        if let Some(p) = r.bind_draw_rects(None, quad) {
             match geometry {
                 Some(sizes) => r.current.stream.draw_geometry(sizes, None, vertices, instances, first, 0, first_instance),
                 None => {

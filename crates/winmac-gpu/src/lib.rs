@@ -166,6 +166,8 @@ pub(crate) mod metal;
 pub use metal::use_cache as use_metal_cache;
 #[cfg(any(windows, test))]
 mod metal_pass_samples;
+#[cfg(any(windows, test))]
+mod video_aspect;
 // Native non-macOS builds still exercise mip handles and their layouts, without the bridge.
 #[cfg(not(any(windows, target_os = "macos")))]
 mod metal {
