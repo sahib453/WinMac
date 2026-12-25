@@ -364,6 +364,7 @@ struct LauncherTests {
         precondition(Settings.validCustomKey("WINMAC_OVERRIDE_2"))
         precondition(!Settings.validCustomKey("WINMAC_BAD; echo"))
         precondition(!Settings.validCustomKey("PATH"))
+        try memoryTests()
         let fm = FileManager.default
         let temp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let repo = temp.appendingPathComponent("Test repo")
@@ -815,6 +816,40 @@ struct LauncherTests {
         let badProblem = Settings.arm64LoaderProblem(root: repo, loader: badLoader)
         precondition(badProblem?.contains("macOS SDK 12.0 (< 13.0)") == true, badProblem ?? "nil")
         print("Launcher tests passed with \(given.count) replacements of a folder given")
+    }
+
+    static func memoryTests() throws {
+        let gib: UInt64 = 1 << 30
+        precondition(MemoryCheck.holderName(path: "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Renderer).app/Contents/MacOS/Code Helper (Renderer)") == "Visual Studio Code")
+        precondition(MemoryCheck.holderName(path: "/Users/me/.cache/ms-playwright/chromium_headless_shell-1/chrome-headless-shell") == "chrome-headless-shell")
+        precondition(MemoryCheck.holderName(path: "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder") == nil)
+        precondition(MemoryCheck.holderName(path: "/usr/libexec/trustd") == nil)
+        precondition(MemoryCheck.holderName(path: "/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent") == "Web pages (Safari or other apps)")
+        // Apps run from a quarantine copy are still the user's.
+        precondition(MemoryCheck.holderName(path: "/private/var/folders/x/T/AppTranslocation/1/d/Game Tool.app/Contents/MacOS/Game Tool") == "Game Tool")
+        let vm = "/System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine"
+        let docker = "/Applications/Docker.app/Contents/MacOS/com.docker.backend"
+        let code = "/Applications/Visual Studio Code.app/Contents/MacOS/Electron"
+        let helper = "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper.app/Contents/MacOS/Code Helper"
+        let holders = MemoryCheck.holders(of: [(vm, 6 * gib), (docker, gib / 2), (code, gib), (helper, 2 * gib), ("/usr/sbin/cfprefsd", 9 * gib)])
+        precondition(holders == [.init(name: "Docker", bytes: 6 * gib + gib / 2), .init(name: "Visual Studio Code", bytes: 3 * gib)], "\(holders)")
+        // Without exactly one app that runs virtual machines, they are not put on any one app.
+        precondition(MemoryCheck.holders(of: [(vm, gib), (code, gib / 4)]).first == .init(name: "Virtual machines", bytes: gib))
+        let utm = "/Applications/UTM.app/Contents/MacOS/UTM"
+        precondition(MemoryCheck.holders(of: [(vm, gib), (docker, gib / 4), (utm, gib / 4)]).first == .init(name: "Virtual machines", bytes: gib))
+
+        let busy = MemoryCheck(physical: 16 * gib, available: 4 * gib + gib / 4, holders: holders)
+        precondition(busy.warning == "Only 4.2 GB of 16 GB memory is free, and the game uses about 12.0 GB. Using the most: Docker 6.5 GB, Visual Studio Code 3.0 GB. Quit what you can before playing: short of memory, macOS swaps and the game freezes for seconds at a time.", busy.warning ?? "nil")
+        // Enough free, or nothing large to quit: no warning.
+        precondition(MemoryCheck(physical: 16 * gib, available: 11 * gib, holders: holders).warning == nil)
+        precondition(MemoryCheck(physical: 16 * gib, available: 9 * gib, holders: [.init(name: "Notes", bytes: gib / 4)]).warning == nil)
+        // At most three are named.
+        let many = (1...5).map { MemoryCheck.Holder(name: "App \($0)", bytes: UInt64(6 - $0) * gib) }
+        precondition(MemoryCheck(physical: 16 * gib, available: 2 * gib, holders: many).warning?.contains("App 3 3.0 GB. Quit") == true)
+        // The live figures: available within physical, holders largest first.
+        let now = MemoryCheck.now()
+        precondition(now.physical > 0 && now.available <= now.physical)
+        precondition(zip(now.holders, now.holders.dropFirst()).allSatisfy { $0.bytes >= $1.bytes })
     }
 }
 
