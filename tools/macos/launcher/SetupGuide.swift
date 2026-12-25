@@ -166,7 +166,7 @@ private struct Prerequisites: Sendable {
                     rosetta: succeeds("/usr/bin/arch", ["-x86_64", "/usr/bin/true"]),
                     brew: Settings.baseEnvironment["PATH"]!.split(separator: ":").contains {
                         fm.isExecutableFile(atPath: String($0) + "/brew")
-                    }, metal: succeeds("/usr/bin/xcrun", ["-f", "metal"]), freeGB: bytes.map { $0 >> 30 },
+                    }, metal: succeeds("/usr/bin/xcrun", ["metal", "--version"]), freeGB: bytes.map { $0 >> 30 },
                     mscArm64: mscArm64, mscInstaller: mscInstaller, autoLoader: autoLoader,
                     signingMatch: signingMatch, udid: udid, autoGptk: autoGptk)
     }
