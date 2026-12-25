@@ -63,4 +63,42 @@ multi="$("$SCORE" "$TMP/empty.log" "$TMP/sample.log")"
 assert_contains "$multi" "empty.log: no data" "multi empty"
 assert_contains "$multi" "sample.log: n=2" "multi sample"
 
+# Invalid inputs must not emit a score or suppress later results.
+check_failure() {
+  expected=$1
+  failed=$2
+  shift 2
+  if "$SCORE" "$@" > "$TMP/out" 2> "$TMP/err"; then
+    fail "unexpected success for $failed"
+  fi
+  [ "$(cat "$TMP/out")" = "$expected" ] || fail "unexpected output for $failed"
+  grep -Fq -- "$failed" "$TMP/err" || fail "missing diagnostic for $failed"
+}
+
+mkdir "$TMP/log directory"
+check_failure '' "$TMP/log directory" "$TMP/log directory"
+check_failure '' "$TMP/missing" "$TMP/missing"
+check_failure "$d_flag" "$TMP/missing" --detail "$TMP/missing" "$TMP/sample.log"
+check_failure "$def_out
+empty.log: no data" "$TMP/log directory" "$TMP/sample.log" "$TMP/log directory" "$TMP/empty.log"
+echo 'other fps=40 frame_ms=25 gpu_ms=10' > "$TMP/unrelated.log"
+[ "$("$SCORE" "$TMP/unrelated.log")" = "unrelated.log: no data" ] || fail "unrelated log"
+chmod 000 "$TMP/unrelated.log"
+if [ ! -r "$TMP/unrelated.log" ]; then
+  check_failure "$def_out" "$TMP/unrelated.log" "$TMP/unrelated.log" "$TMP/sample.log"
+fi
+
+# A failed awk may already have printed a partial score.
+cat > "$TMP/awk" <<'STUB'
+#!/bin/sh
+if [ ! -e "$MARKER" ]; then
+  : > "$MARKER"
+  echo 'partial score'
+  exit 7
+fi
+exec /usr/bin/awk "$@"
+STUB
+chmod +x "$TMP/awk"
+MARKER="$TMP/failed" PATH="$TMP:$PATH" check_failure "$b_flag" "$TMP/empty.log" --buckets "$TMP/empty.log" "$TMP/sample.log"
+
 echo "score-bench.sh tests: ok"
