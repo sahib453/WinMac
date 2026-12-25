@@ -37,28 +37,39 @@ Rosetta and a finished `./setup.sh`. It
    `WINMAC_FSR4_ROOT` names. That release carries the model data;
 2. compiles the graphs and native weights for every mode below with the
    port's own tools, inside that folder (about a minute);
-3. runs `smoke.sh` for each mode on this Mac's GPU;
-4. builds the bridge with the adapter into `target/metal-fsr4`
+3. runs `smoke.sh` for each mode on this Mac's GPU, with one log per mode at
+   `target/fsr4-smoke-<arch>-<mode>.log`;
+4. if a mode passed, builds the bridge with the adapter into `target/metal-fsr4`
    (`WINMAC_BUILD_FSR4=1 tools/macos/metal-bridge.sh`). The regular bridge in
    `target/metal` is not touched and needs none of this.
 
-If every model fails its check the script stops with the reason and builds
-no bridge, so what was installed before stays as it was.
+After the bridge builds, the installer records which modes passed in
+`target/metal-fsr4/validated-modes`, alongside the runtime folder they were
+tested against. Native ARM64 uses its own checks and record under
+`target/metal-arm64-fsr4`. Each bridge only uses modes verified for its
+architecture. The installer reports ready when every mode offered by that runtime
+passes. A partial install makes only passing modes available. If all checks fail for an
+architecture, the installer still checks the other architecture when configured
+and exits with an error. A bridge build failure also stops the install. Starting
+revalidation clears the previous result and keeps the model data on disk.
 
-### An install from before (the port's v3.2)
+### Validate an existing installation
 
-The script downloaded the port's v3.2 release until WinMac moved to v4.7, at
-first into `~/Library/Application Support/fsr4-native-macos`, which is where
-the port's own app (FSR 4 for CrossOver) keeps its files too. Such an install
-keeps working with nothing to do: the adapter still builds against v3.2, an
-update of WinMac builds the bridge again against the same folder, and the five
-modes it had are the ones it has. Only the two reduced-grid modes need v4.7.
+On the first WinMac update that requires this record, existing installations
+without one use MetalFX temporal. Run **System → FSR 4 upscaler → Install FSR 4**
+(or **Reinstall**, if shown) to validate the install. From the WinMac folder
+you can run `sh tools/macos/fsr4/install.sh` instead. This uses WinMac's v4.7
+runtime by default and reuses it if already present.
 
-Running the script again (or **Reinstall** in WinMac.app) is the whole move to
-v4.7: it downloads the release into WinMac's own folder above and builds the
-bridge against it. The older folder is left where it is, since it may be the
-port's app's. `WINMAC_FSR4_PORT=3.2 sh tools/macos/fsr4/install.sh` installs
-or keeps v3.2 instead, which is the way back.
+To keep the port's v3.2 release, use
+`WINMAC_FSR4_PORT=3.2 sh tools/macos/fsr4/install.sh`. With a custom runtime
+folder, also set `WINMAC_FSR4_ROOT` to its absolute path so the installer
+validates that copy. The v3.2 release offers the original five modes. The two
+reduced-grid modes require v4.7 or a compatible newer port.
+
+Run the installer again if an update rebuilds the FSR 4 bridge, if you switch
+runtime folders, or if the record is missing, damaged, or older than the
+bridge. Launching the game does not rerun the GPU checks.
 
 Keep the runtime folder where it is: the graphs name it by its full path, and
 the bridge reads its `src` and `build` at run time. The script notes the folder
@@ -73,18 +84,14 @@ WINMAC_FSR4=1 tools/macos/repro-native.sh "/path/to/<the game's executable>.exe"
 ```
 
 `repro-native.sh` picks `target/metal-fsr4` when `WINMAC_FSR4` is `1` or `412`
-and that bridge is built. Frame generation keeps its usual setting: it takes
-the same depth and motion as before and FSR 4's picture, and has been played
-that way on a 24 GB M5 Pro. Without
-the bridge it says so and MetalFX temporal upscales as before. An explicit
-`BRIDGE_DIR` or `WINMAC_METAL_DLL` still wins.
+and the requested mode has a current validation record for the selected runtime
+and bridge. An unavailable mode falls back to MetalFX temporal with frame
+generation still following its usual setting. Explicit custom `BRIDGE_DIR`
+and `WINMAC_METAL_DLL` overrides still work.
 
-WinMac.app asks for FSR 4 Lite by default on every Apple Silicon Mac, so it is
-used as soon as it is installed; **Graphics → Upscaler** lists the modes below
-and the MetalFX choices. M1 to M4 run it on the port's slower kernels, so it
-costs more GPU time there than on M5, and the launcher says so: choose MetalFX
-temporal on that menu if the frame rate matters more. If FSR 4 cannot start,
-MetalFX temporal upscales.
+WinMac.app defaults to FSR 4 Lite when that mode passed validation and to
+MetalFX temporal otherwise. **Graphics → Upscaler** offers the validated FSR 4
+modes and the MetalFX choices. M1 to M4 run FSR 4 on the port's slower kernels.
 
 FSR 4 takes MetalFX temporal's place on the title's own FidelityFX upscale,
 with the same color, depth, motion and jitter, at whatever render size is set

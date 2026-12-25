@@ -359,7 +359,9 @@ struct SetupGuide: View {
 
     /// The optional FSR 4 upscaler: offered once WinMac itself is set up, and skippable.
     @ViewBuilder var fsr: some View {
-        let installed = s.fsrInstalled
+        let modes = s.fsrModes
+        let installed = !modes.isEmpty
+        let grid = s.fsrReducedGrid
         let recent = ProcessInfo.processInfo.isOperatingSystemAtLeast(.init(majorVersion: 26, minorVersion: 0, patchVersion: 0))
         Panel {
             HStack {
@@ -370,9 +372,16 @@ struct SetupGuide: View {
                 else if fsrSkipped { Button("Install") { confirmFSR = true }.disabled(s.running || !recent || prerequisites?.metal != true) }
             }
             if installed {
-                row("Installed. Graphics → Upscaler uses FSR 4 Lite unless you choose another."
-                    + (Settings.fsrNative ? "" : " It costs more GPU time on M1 to M4 than on M5; MetalFX temporal is on the same menu."), true)
-                if !s.fsrReducedGrid {
+                let total = upscaler.choices.filter { $0.0.hasPrefix("fsr4-") && (grid || !Settings.needsReducedGrid($0.0)) }.count
+                if modes.count == total {
+                    row("Installed. Graphics → Upscaler uses FSR 4 Lite unless you choose another."
+                        + (Settings.fsrNative ? "" : " It costs more GPU time on M1 to M4 than on M5; MetalFX temporal is on the same menu."), true)
+                } else {
+                    let defaultMode = modes.contains("lite") ? "FSR 4 Lite" : "MetalFX temporal"
+                    Text("\(modes.count) FSR 4 modes passed validation. \(defaultMode) is the default. Choose a validated mode in Graphics → Upscaler.")
+                        .foregroundStyle(.secondary)
+                }
+                if !grid {
                     Text("This is the port’s v3.2 release and it keeps working as it is. Reinstall downloads v4.7 (31 MB), which adds the two reduced-grid choices on Graphics → Upscaler.")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }

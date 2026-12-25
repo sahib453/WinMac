@@ -216,6 +216,7 @@ struct Launcher: View {
 
     func options(_ list: [Option]) -> some View {
         let active = Set(s.settings.active.map(\.id))
+        let fsrModes = list.contains { $0.id == upscaler.id } ? s.fsrModes : []
         return Panel {
             ForEach(list) { opt in
                 if opt.id != list.first?.id { Divider() }
@@ -223,7 +224,7 @@ struct Launcher: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(opt.name).fontWeight(.medium)
                         let hint = opt.id == "RAYS" ? s.settings.lightingHint
-                            : opt.id == upscaler.id ? s.settings.upscalerHint(fsrInstalled: s.fsrInstalled)
+                            : opt.id == upscaler.id ? s.settings.upscalerHint(fsrModes: fsrModes)
                             : opt.id == wineRuntime.id ? s.settings.runtimeHint(arm64Installed: s.arm64Installed, crossArch: s.arm64CrossArch)
                             : opt.hint
                         if !hint.isEmpty { Text(hint).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
@@ -237,20 +238,19 @@ struct Launcher: View {
                             }
                         }
                     )) {
-                        let fsr = opt.id != upscaler.id || s.fsrInstalled
                         let grid = opt.id != upscaler.id || s.fsrReducedGrid
                         let label = opt.id == "WINMAC_PROMPTS" ? s.settings.padDefault(opt) : opt.defaultLabel
-                        Text(opt.id == upscaler.id ? s.settings.upscalerDefault(fsrInstalled: fsr) : label).tag(nil as String?)
+                        Text(opt.id == upscaler.id ? s.settings.upscalerDefault(fsrModes: fsrModes) : label).tag(nil as String?)
                         ForEach(opt.id == upscaler.id ? s.settings.upscalerChoices : opt.choices, id: \.0) { value, label in
                             let itemLabel = opt.id == wineRuntime.id
                                 ? s.settings.runtimeLabel(value, label, arm64Installed: s.arm64Installed, crossArch: s.arm64CrossArch)
-                                : s.settings.upscalerLabel(value, label, fsrInstalled: fsr, reducedGrid: grid)
+                                : s.settings.upscalerLabel(value, label, fsrModes: fsrModes, reducedGrid: grid)
                             let runtimeDisabled = opt.id == wineRuntime.id && (
                                 (value == "arm64-crossarch" && (!s.arm64Installed || !s.arm64CrossArch))
                                 || (value == "arm64-fex" && !s.arm64Installed))
                             Text(itemLabel).tag(Optional(value))
                                 .disabled((opt.id == "WINMAC_OUTPUT" && !s.settings.supportsOutput(value))
-                                          || (!fsr && value.hasPrefix("fsr4-"))
+                                          || (value.hasPrefix("fsr4-") && !fsrModes.contains(String(value.dropFirst(5))))
                                           || (!grid && Settings.needsReducedGrid(value))
                                           || runtimeDisabled)
                         }

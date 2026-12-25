@@ -8,6 +8,7 @@ trap 'rm -rf "$tmp"' EXIT
 noted=$(cat "$here/../../../target/metal-fsr4/fsr4-root" 2>/dev/null || true)
 export WINMAC_FSR4_ROOT="${WINMAC_FSR4_ROOT:-${noted:-$HOME/Library/Application Support/fsr4-native-macos}}"
 export WINMAC_FSR4="${WINMAC_FSR4:-1}"
+export WINMAC_FSR4_MODE="${WINMAC_FSR4_MODE:-lite}"
 arch="${WINMAC_BRIDGE_ARCH:-x86_64}"
 case "$arch" in
     arm64|aarch64) arch=arm64 ;;
@@ -42,9 +43,9 @@ int main() {
         id<MTLCommandQueue> q = [d newCommandQueue];
         CHECK(q);
         constexpr int W=1280, H=720, OW=1920, OH=1080;
-        const std::string mode = getenv("WINMAC_FSR4");
-        const char *fsr_mode = getenv("WINMAC_FSR4_MODE");
-        fprintf(stderr, "Testing %s on %s\n", (fsr_mode && *fsr_mode) ? fsr_mode : mode.c_str(), d.name.UTF8String);
+        const std::string enabled = getenv("WINMAC_FSR4");
+        const char *mode = getenv("WINMAC_FSR4_MODE");
+        fprintf(stderr, "Testing %s on %s\n", mode, d.name.UTF8String);
         id<MTLTexture> color = tex(d, MTLPixelFormatRGBA16Float, W, H);
         id<MTLTexture> depth = tex(d, MTLPixelFormatR32Float, W, H);
         id<MTLTexture> motion = tex(d, MTLPixelFormatRG16Float, W, H);
@@ -73,7 +74,7 @@ int main() {
 
         setenv("WINMAC_FSR4", "0", 1);
         CHECK(!winmac_fsr4_encode_frame([q commandBuffer], &f));
-        setenv("WINMAC_FSR4", mode.c_str(), 1);
+        setenv("WINMAC_FSR4", enabled.c_str(), 1);
         WinMacFSR4Frame bad = f;
         bad.inWidth = 0;
         CHECK(!winmac_fsr4_encode_frame([q commandBuffer], &bad));

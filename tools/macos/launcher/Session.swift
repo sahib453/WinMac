@@ -146,8 +146,8 @@ final class Session: ObservableObject {
         run(Settings.setupProcess(root: root, dmg: dmg), setup: true)
     }
 
-    var fsrInstalled: Bool { Settings.fsrInstalled(root: root, arm64: settings.wineArm64) }
-    var fsrReducedGrid: Bool { Settings.fsrReducedGrid(root: root) }
+    var fsrModes: Set<String> { Settings.fsrModes(root: root, arm64: settings.wineArm64) }
+    var fsrReducedGrid: Bool { Settings.fsrReducedGrid(root: root, runtime: Settings.fsrRuntime(root: root, arm64: settings.wineArm64)) }
 
     /// The optional FSR 4 upscaler, from the System page. Its log is kept in bench-logs like setup's.
     func installFSR() {

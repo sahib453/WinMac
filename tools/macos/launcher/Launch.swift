@@ -395,14 +395,14 @@ struct Settings: Codable {
 
     /// The Upscaler menu says what will run: without the optional FSR 4 component, MetalFX temporal upscales
     /// whatever FSR 4 choice is saved, so the default is named for it and the FSR 4 choices cannot be picked.
-    func upscalerDefault(fsrInstalled: Bool) -> String {
-        fsrInstalled ? upscaler.defaultLabel : "MetalFX temporal (default)"
+    func upscalerDefault(fsrModes: Set<String>) -> String {
+        fsrModes.contains("lite") ? upscaler.defaultLabel : "MetalFX temporal (default)"
     }
 
-    func upscalerLabel(_ value: String, _ label: String, fsrInstalled: Bool, reducedGrid: Bool = true) -> String {
+    func upscalerLabel(_ value: String, _ label: String, fsrModes: Set<String>, reducedGrid: Bool) -> String {
         guard value.hasPrefix("fsr4-") else { return label }
-        if fsrInstalled && !reducedGrid && Self.needsReducedGrid(value) { return label + " (reinstall FSR 4)" }
-        return fsrInstalled ? label : label + " (not installed)"
+        if !fsrModes.isEmpty && !reducedGrid && Self.needsReducedGrid(value) { return label + " (reinstall FSR 4)" }
+        return fsrModes.contains(String(value.dropFirst(5))) ? label : label + " (unvalidated)"
     }
 
     /// The reduced-grid choices came with the port's v4.7 release: an install of v3.2 from before keeps its own
@@ -414,11 +414,11 @@ struct Settings: Codable {
             .appendingPathComponent("src/fsr41x/fsr41x_reduced_grid.h").path)
     }
 
-    func upscalerHint(fsrInstalled: Bool) -> String {
-        let saved = values[upscaler.id]?.hasPrefix("fsr4-") == true
-        if fsrInstalled { return upscaler.hint + (Self.fsrNative ? "" : Self.fsrSlowerHint) }
-        return (saved ? "FSR 4 is not installed, so MetalFX temporal upscales instead of this choice. " : "MetalFX temporal upscales. ")
-            + "To use FSR 4, which keeps thin details steady in motion, install it on System → FSR 4 upscaler."
+    func upscalerHint(fsrModes: Set<String>) -> String {
+        if let mode = fsrMode, !fsrModes.contains(mode) {
+            return "MetalFX temporal upscales until this FSR 4 mode passes validation. Run Install or Reinstall on System → FSR 4 upscaler."
+        }
+        return upscaler.hint + (Self.fsrNative ? "" : Self.fsrSlowerHint)
     }
 
     /// Said on M1 to M4, where FSR 4 is the default as on M5 and costs more.
@@ -685,29 +685,48 @@ struct Settings: Codable {
 
     /// The runtime folder the FSR 4 bridge was built against: install.sh notes it beside the bridge. An install
     /// from before that used the port's folder.
-    static func fsrRuntime(root: URL) -> URL {
+    static func fsrRuntime(root: URL, arm64: Bool = false) -> URL {
+        if arm64, let note = try? String(contentsOf: root.appendingPathComponent("target/metal-arm64-fsr4/fsr4-root"), encoding: .utf8),
+           let path = note.split(separator: "\n").first, path.hasPrefix("/") {
+            return URL(fileURLWithPath: String(path))
+        }
         let noted = (try? String(contentsOf: root.appendingPathComponent("target/metal-fsr4/fsr4-root"), encoding: .utf8))?
             .split(separator: "\n").first.map(String.init) ?? ""
         return noted.hasPrefix("/") ? URL(fileURLWithPath: noted)
             : URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support/fsr4-native-macos")
     }
 
-    /// Whether the optional FSR 4 upscaler is ready: its bridge in the checkout and its runtime folder.
-    static func fsrInstalled(root: URL, runtime: URL? = nil, arm64: Bool = false) -> Bool {
+    /// Modes verified for the runtime folder and the current build of the optional bridge.
+    static func fsrModes(root: URL, runtime: URL? = nil, arm64: Bool = false) -> Set<String> {
         let fm = FileManager.default
-        let runtime = runtime ?? fsrRuntime(root: root)
-        let dir = arm64 ? "target/metal-arm64-fsr4" : "target/metal-fsr4"
-        let win = arm64 ? "aarch64-windows" : "x86_64-windows"
-        let unix = arm64 ? "aarch64-unix" : "x86_64-unix"
-        // A bridge older than its sources is refused by repro-native.sh, so it does not count as installed.
-        func modified(_ url: URL) -> Date? { (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date }
-        guard let dll = modified(root.appendingPathComponent("\(dir)/\(win)/winmac_metal.dll")),
-              let so = modified(root.appendingPathComponent("\(dir)/\(unix)/winmac_metal.so")),
-              fm.fileExists(atPath: runtime.appendingPathComponent("build/fsr412_native_1080").path) else { return false }
+        let runtime = runtime ?? fsrRuntime(root: root, arm64: arm64)
+        let bridge = root.appendingPathComponent(arm64 ? "target/metal-arm64-fsr4" : "target/metal-fsr4")
+        let arch = arm64 ? "aarch64" : "x86_64"
+        let validation = bridge.appendingPathComponent("validated-modes")
+        func modified(_ url: URL, nonempty: Bool = false) -> Date? {
+            guard let attributes = try? fm.attributesOfItem(atPath: url.path),
+                  !nonempty || ((attributes[.size] as? NSNumber)?.int64Value ?? 0) > 0 else { return nil }
+            return attributes[.modificationDate] as? Date
+        }
+        var directory: ObjCBool = false
+        guard fm.fileExists(atPath: runtime.appendingPathComponent("build").path, isDirectory: &directory),
+              directory.boolValue,
+              let text = try? String(contentsOf: validation, encoding: .utf8),
+              let checked = modified(validation),
+              let dll = modified(bridge.appendingPathComponent("\(arch)-windows/winmac_metal.dll"), nonempty: true),
+              let so = modified(bridge.appendingPathComponent("\(arch)-unix/winmac_metal.so"), nonempty: true),
+              checked >= max(dll, so) else { return [] }
+        let lines = text.components(separatedBy: "\n")
+        guard let noted = lines.first, noted.hasPrefix("/"), URL(fileURLWithPath: noted).path == runtime.path,
+              lines.last == "" else { return [] }
+        let list = lines.dropFirst().dropLast()
+        let modes = Set(list)
+        let known = Set(upscaler.choices.map(\.0).filter { $0.hasPrefix("fsr4-") }.map { String($0.dropFirst(5)) })
+        guard modes.count == list.count, modes.isSubset(of: known) else { return [] }
         let built = min(dll, so)
         for source in ["tools/macos/metal-bridge.sh", "tools/macos/fsr4/build.sh",
                        "tools/metal/fg-projection/projected.h"] {
-            if let changed = modified(root.appendingPathComponent(source)), changed > built { return false }
+            if let changed = modified(root.appendingPathComponent(source)), changed > built { return [] }
         }
         for folder in ["bridge", "frame-replay"] {
             let dir = root.appendingPathComponent("tools/metal/" + folder)
@@ -715,10 +734,10 @@ struct Settings: Codable {
                 let input = folder == "bridge"
                     ? file.hasSuffix(".h") || file == "msc-worker.c" || (file.hasPrefix("dualsense") && file.hasSuffix(".m"))
                     : file.hasSuffix("capture.h")
-                if input, let changed = modified(dir.appendingPathComponent(file)), changed > built { return false }
+                if input, let changed = modified(dir.appendingPathComponent(file)), changed > built { return [] }
             }
         }
-        return true
+        return modes
     }
 
     /// The optional FSR 4 install (System page): downloads the port's release, compiles its graphs, builds its bridge.
