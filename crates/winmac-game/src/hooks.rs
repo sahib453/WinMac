@@ -134,6 +134,10 @@ pub struct SettingsManager {
     pub current_at: usize,
     pub pending_flag_at: usize,
     pub set_slot: usize,
+    /// Data: where the title notes the function that takes its HDR sliders over (0 until its graphics start), and the
+    /// paper white its tone curve runs at (i32, nits).
+    pub hdr_listener: usize,
+    pub hdr_paper_white: usize,
 }
 
 /// Bounded append guard for the 47,500-entry instance array (`WINMAC_INSTANCE_LIST_GUARD=1`).
@@ -408,6 +412,8 @@ const HOOKS: Hooks = Hooks {
         current_at: 0x848,
         pending_flag_at: 0x2488,
         set_slot: 0x40,
+        hdr_listener: 0x765_A650,
+        hdr_paper_white: 0x916_2C5C,
     }),
     instance_list: Some(InstanceList {
         add: Function {

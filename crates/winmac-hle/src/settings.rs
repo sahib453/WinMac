@@ -521,6 +521,87 @@ mod persist_tests {
     }
 
     #[test]
+    fn hdr_sliders_are_three_numbers_in_the_guides_order() {
+        assert_eq!(hdr_sliders("1300/15/45"), Some([1300, 15, 45]));
+        assert_eq!(hdr_sliders(" 600 / 50 / 50 "), Some([600, 50, 50]));
+        for wrong in ["", "1300", "1300/15", "1300/15/45/1", "0/15/45", "20000/15/45", "1300/101/45", "1300/15/-1", "a/b/c"] {
+            assert_eq!(hdr_sliders(wrong), None, "{wrong}");
+        }
+    }
+
+    #[test]
+    fn hdr_sliders_go_where_the_title_keeps_them() {
+        // The order written is the order asked for, each at its own place.
+        assert_eq!(HDR_SLIDERS_AT, [0x484, 0x488, 0x474]);
+        assert!(HDR_SLIDERS_AT.iter().all(|at| at + 4 <= 0x6F8));
+    }
+
+    /// The title's part: an apply compares the current block with the one it is given and then copies that over it; a change
+    /// of a slider is heard only once its graphics have started.
+    #[test]
+    fn the_title_takes_the_hdr_sliders_over_once_it_listens() {
+        const CURRENT: usize = 0x848;
+        let listener = std::sync::atomic::AtomicU64::new(0);
+        let white = std::sync::atomic::AtomicI32::new(300);
+        let heard = std::cell::RefCell::new(Vec::new());
+        let mut manager = vec![0u8; CURRENT + 0x6F8];
+        let at = manager.as_mut_ptr() as usize;
+        let sliders = HdrTaking {
+            asked: [1300, 15, 45],
+            current_at: CURRENT,
+            listener: &raw const listener as usize,
+            paper_white: &raw const white as usize,
+        };
+        let put = |block: *mut u8, values: [u32; 3]| {
+            for (at, value) in HDR_SLIDERS_AT.into_iter().zip(values) {
+                // SAFETY: inside a block of 0x6F8 bytes.
+                unsafe { block.add(at).cast::<u32>().write_unaligned(value) };
+            }
+        };
+        let apply = |given: &[u8]| {
+            let current = (at + CURRENT) as *mut u8;
+            // SAFETY: both blocks are 0x6F8 bytes.
+            unsafe {
+                let (old, new) = (hdr_sliders_of(current), hdr_sliders_of(given.as_ptr()));
+                std::ptr::copy_nonoverlapping(given.as_ptr(), current, given.len());
+                if listener.load(Ordering::Relaxed) != 0 && old != new {
+                    heard.borrow_mut().push(new);
+                }
+            }
+        };
+        let mut given = vec![0u8; 0x6F8];
+        put(given.as_mut_ptr(), [1300, 15, 45]);
+        // The first apply: nobody listens yet, and the block is left as it is.
+        // SAFETY: the blocks above.
+        assert!(!unsafe { sliders.differ(at, given.as_ptr()) });
+        apply(&given);
+        // Then the title listens. By itself it would hear nothing: the values are there already.
+        listener.store(0x25f_3140, Ordering::Relaxed);
+        apply(&given);
+        assert!(heard.borrow().is_empty() && sliders.heard());
+        // SAFETY: as above.
+        assert!(unsafe { sliders.differ(at, given.as_ptr()) });
+        apply(&given);
+        assert_eq!(*heard.borrow(), [[1300, 15, 45]], "with the values asked for, all three");
+        // SAFETY: as above.
+        assert_eq!(unsafe { hdr_sliders_of((at + CURRENT) as *const u8) }, [1300, 15, 45], "and nothing else stays");
+        assert_eq!(sliders.paper_white(), 300);
+        // The current block itself, or one without the values asked for (another layout): hands off.
+        // SAFETY: as above.
+        assert!(!unsafe { sliders.differ(at, (at + CURRENT) as *const u8) });
+        put(given.as_mut_ptr(), [1000, 50, 50]);
+        // SAFETY: as above.
+        assert!(!unsafe { sliders.differ(at, given.as_ptr()) });
+        assert_eq!(unsafe { hdr_sliders_of((at + CURRENT) as *const u8) }, [1300, 15, 45]);
+        // No black level asked for: the other one is still one a slider can hold.
+        put(given.as_mut_ptr(), [600, 0, 100]);
+        let none = HdrTaking { asked: [600, 0, 100], ..sliders };
+        // SAFETY: as above.
+        assert!(unsafe { none.differ(at, given.as_ptr()) });
+        assert_eq!(unsafe { hdr_sliders_of((at + CURRENT) as *const u8) }, [1300, 1, 45]);
+    }
+
+    #[test]
     fn save_choice_preserves_concurrent_disk_edits() {
         let path = temp_settings_path("merge");
         let initial = file::default_text();
@@ -657,6 +738,149 @@ unsafe fn apply_frame_rate(settings: *mut u8) {
         }
     }
 }
+
+/// Offsets of the title's three HDR sliders (u32) in its settings block: most brightness in nits, black levels and paper
+/// white (0 to 100 both).
+const HDR_SLIDERS_AT: [usize; 3] = [0x484, 0x488, 0x474];
+/// The most each of them can hold.
+const HDR_SLIDERS_MOST: [u32; 3] = [10_000, 100, 100];
+
+/// `WINMAC_HDR_SLIDERS=<most brightness>/<black levels>/<paper white>`, in the order the guides give them.
+fn hdr_sliders(asked: &str) -> Option<[u32; 3]> {
+    let mut values = [0; 3];
+    let mut parts = asked.split('/');
+    for (value, most) in values.iter_mut().zip(HDR_SLIDERS_MOST) {
+        *value = parts.next()?.trim().parse().ok().filter(|v| *v <= most)?;
+    }
+    (parts.next().is_none() && values[0] > 0).then_some(values)
+}
+
+/// The HDR sliders asked for.
+fn hdr_sliders_asked() -> Option<[u32; 3]> {
+    static ASKED: std::sync::OnceLock<Option<[u32; 3]>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let text = std::env::var("WINMAC_HDR_SLIDERS").ok().filter(|v| !v.trim().is_empty())?;
+        let values = hdr_sliders(&text);
+        if values.is_none() {
+            tracing::warn!(text, "WINMAC_HDR_SLIDERS: not <1 to 10000>/<0 to 100>/<0 to 100>; the title's own stay");
+        }
+        values
+    })
+}
+
+/// The three sliders a settings block holds.
+///
+/// # Safety
+/// `settings` must point to a settings block of the title's.
+unsafe fn hdr_sliders_of(settings: *const u8) -> [u32; 3] {
+    // SAFETY: the caller's block; the three lie inside its 0x6F8 bytes.
+    HDR_SLIDERS_AT.map(|at| unsafe { settings.add(at).cast::<u32>().read_unaligned() })
+}
+
+/// Writes the HDR sliders asked for into the title's settings block ([`HdrTaking`] sees to it that the title uses them).
+///
+/// # Safety
+/// `settings` must point to the title's writable settings block.
+unsafe fn apply_hdr_sliders(settings: *mut u8) {
+    let Some(asked) = hdr_sliders_asked() else { return };
+    // SAFETY: the caller's block.
+    let held = unsafe { hdr_sliders_of(settings) };
+    // Anything a slider cannot hold means another layout.
+    if held.iter().zip(HDR_SLIDERS_MOST).any(|(held, most)| *held > most) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!(?held, "WINMAC_HDR_SLIDERS: the settings block does not hold the sliders where expected; left alone"));
+        return;
+    }
+    if held != asked {
+        for (at, value) in HDR_SLIDERS_AT.iter().zip(asked) {
+            // SAFETY: as above.
+            unsafe { settings.add(*at).cast::<u32>().write_unaligned(value) };
+        }
+        tracing::info!(?asked, was = ?held, "WINMAC_HDR_SLIDERS: most brightness, black levels, paper white given to the title's settings");
+    }
+}
+
+/// How the title comes to use its HDR sliders. Its tone curve starts at 1000 nits, 300 nits of paper white and no black
+/// level, whatever its menu shows. A function of its own changes that, and an apply calls it when the sliders in the block
+/// it is given differ from those in the current one. The title puts that function in its place only when its graphics
+/// start, after the first apply, so sliders that are there from the beginning never differ from then on.
+///
+/// So once the function is there, the current block gets another black level just before an apply: it is only compared, and
+/// overwritten in the same apply. And one apply is asked for, in case the title makes none of its own.
+#[derive(Debug, Clone, Copy)]
+struct HdrTaking {
+    asked: [u32; 3],
+    /// Of the current block in the manager.
+    current_at: usize,
+    /// Addresses: where that function is noted (0 before), and the paper white in use, in nits.
+    listener: usize,
+    paper_white: usize,
+}
+
+impl HdrTaking {
+    fn new() -> Option<Self> {
+        let (asked, &(current_at, _), &[listener, paper_white]) = (hdr_sliders_asked()?, SETTINGS_MGR.get()?, HDR_PLACES.get()?);
+        Some(Self { asked, current_at, listener, paper_white })
+    }
+
+    /// Whether the title would hear of a change.
+    fn heard(&self) -> bool {
+        // SAFETY: a word of the title's data (`hook_hdr_sliders`), written by its other threads.
+        unsafe { (*(self.listener as *const std::sync::atomic::AtomicU64)).load(Ordering::Acquire) != 0 }
+    }
+
+    /// `settings`, with the sliders asked for in it, is about to be applied to `manager`: whether the title will take them.
+    ///
+    /// # Safety
+    /// As for [`applying`]; `manager` is the title's settings manager.
+    unsafe fn differ(&self, manager: usize, settings: *const u8) -> bool {
+        let current = (manager + self.current_at) as *mut u8;
+        // SAFETY: the caller's.
+        if !self.heard() || settings == current || unsafe { hdr_sliders_of(settings) } != self.asked {
+            return false;
+        }
+        let other = if self.asked[1] == 0 { 1 } else { self.asked[1] - 1 };
+        // SAFETY: the current block, on the thread that is about to overwrite it.
+        unsafe { current.add(HDR_SLIDERS_AT[1]).cast::<u32>().write_unaligned(other) };
+        true
+    }
+
+    fn paper_white(&self) -> i32 {
+        // SAFETY: a word of the title's data (`hook_hdr_sliders`).
+        unsafe { (*(self.paper_white as *const std::sync::atomic::AtomicI32)).load(Ordering::Relaxed) }
+    }
+}
+
+/// Where the title keeps what [`HdrTaking`] looks at.
+static HDR_PLACES: std::sync::OnceLock<[usize; 2]> = std::sync::OnceLock::new();
+/// The title has taken the sliders asked for.
+static HDR_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Records where the title notes the function that takes its HDR sliders over, and the paper white in use (addresses).
+pub fn hook_hdr_sliders(listener: usize, paper_white: usize) {
+    let _ = HDR_PLACES.set([listener, paper_white]);
+}
+
+/// The title applies `settings` to `manager` with `apply`: what it is given is ours first ([`applying`]), and the HDR sliders
+/// asked for are taken over with it.
+///
+/// # Safety
+/// `manager` is the title's settings manager and `settings` a writable settings block, on the applying thread.
+pub unsafe fn applied(manager: usize, settings: *mut u8, apply: impl FnOnce() -> u64) -> u64 {
+    // SAFETY: the caller's.
+    unsafe { applying(settings) };
+    let sliders = HdrTaking::new().filter(|_| manager != 0 && !settings.is_null());
+    // SAFETY: the caller's.
+    let takes = sliders.filter(|s| unsafe { s.differ(manager, settings) });
+    let result = apply();
+    if let Some(sliders) = takes
+        && !HDR_TAKEN.swap(true, Ordering::AcqRel)
+    {
+        tracing::info!(asked = ?sliders.asked, paper_white_nits = sliders.paper_white(), "WINMAC_HDR_SLIDERS: the title has taken them over");
+    }
+    result
+}
+
 static SETTINGS_MGR: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
 
 fn publish_postfx_strips() {
@@ -686,7 +910,7 @@ pub fn hook_manager(current_at: usize, pending_flag_at: usize) {
     let _ = SETTINGS_MGR.set((current_at, pending_flag_at));
 }
 
-/// Applies configured motion blur and frame-rate limit overrides into the title's 0x6F8-byte settings block.
+/// Applies configured motion blur, frame-rate limit and HDR slider overrides into the title's 0x6F8-byte settings block.
 ///
 /// # Safety
 /// `settings` must point to the title's writable settings block on the applying thread.
@@ -696,6 +920,8 @@ pub unsafe fn applying(settings: *mut u8) {
     }
     // SAFETY: the caller's block.
     unsafe { apply_frame_rate(settings) };
+    // SAFETY: the caller's block.
+    unsafe { apply_hdr_sliders(settings) };
     // SAFETY: the caller's block.
     unsafe { crate::title_fields::applying(settings) };
     let enabled = match MOTION_BLUR_ENABLED.load(Ordering::Acquire) {
@@ -730,13 +956,14 @@ pub unsafe fn applying(settings: *mut u8) {
 }
 
 /// Called from `frame_settings_mgr_needs_update(manager)`: if live motion blur or
-/// frame-rate limit settings changed, writes them into the manager's current block and marks an
-/// update pending.
+/// frame-rate limit settings changed, or the title can take the HDR sliders asked for now, writes
+/// them into the manager's current block and marks an update pending.
 ///
 /// # Safety
 /// `manager` must be a valid pointer to the title's frame settings manager.
 pub unsafe fn asking(manager: usize) {
-    if manager == 0 || !TITLE_DIRTY.swap(false, Ordering::AcqRel) {
+    let sliders = !HDR_TAKEN.load(Ordering::Acquire) && HdrTaking::new().is_some_and(|s| s.heard());
+    if manager == 0 || !(TITLE_DIRTY.swap(false, Ordering::AcqRel) | sliders) {
         return;
     }
     let Some(&(current_at, pending_flag_at)) = SETTINGS_MGR.get() else {
