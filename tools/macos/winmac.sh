@@ -449,6 +449,21 @@ if [ "${1:-}" = run ] && [ "${2:-}" = --execute ] && [ "${WINMAC_GPU:-}" = metal
                     echo "Shader preparation failed. Continuing with in-game translation." >&2
                 fi
             fi
+            # Available on all Apple families; measured on Apple M4 only.
+            if [ "$mode" = auto ]; then
+                mkdir -p "$ROOT/target"
+                prebuild_log=$(mktemp "$ROOT/target/prebuild.XXXXXXXX")
+                echo "Recent Metal pipeline preparation log: $prebuild_log" >&2
+                printf 'WINMAC_STEPS 1\nWINMAC_STAGE pipelines\n' >> "$prebuild_log"
+                start_prewarm_window "$prebuild_log"
+                ensure_native_prebuilder || true
+                _rc=0
+                run_pack_pipelines_step "$prebuild_log" recent "$jobs" || _rc=$?
+                printf '\nWINMAC_END %s\n' "$_rc" >> "$prebuild_log"
+                if [ "$_rc" -ne 0 ]; then
+                    echo "Recent Metal pipeline preparation failed. Continuing with in-game pipeline compilation." >&2
+                fi
+            fi
             ;;
         *) echo "Expected WINMAC_PREWARM=auto, 0, 1, only, recent, pipelines or full" >&2; exit 2 ;;
     esac

@@ -60,6 +60,29 @@ pub fn use_pipeline_cache(dir: PathBuf) {
     let _ = DIR.set(dir);
 }
 
+/// Whether a previous run left pipeline keys that can be prebuilt now.
+pub fn has_early_history() -> bool {
+    DIR.get()
+        .and_then(|dir| crate::read_file(&dir.join(EARLY_FILE)).ok())
+        .is_some_and(|bytes| early_history_exists(&bytes))
+}
+
+fn early_history_exists(bytes: &[u8]) -> bool {
+    bytes.iter().any(|byte| !byte.is_ascii_whitespace())
+}
+
+#[cfg(test)]
+mod early_history_tests {
+    use super::early_history_exists;
+
+    #[test]
+    fn early_history_needs_at_least_one_pipeline_key() {
+        assert!(!early_history_exists(b""));
+        assert!(!early_history_exists(b"\n \t\n"));
+        assert!(early_history_exists(b"pipeline-key\n"));
+    }
+}
+
 /// Host pipelines created, loaded from the library, and title pipelines
 /// started at creation, since the start.
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);

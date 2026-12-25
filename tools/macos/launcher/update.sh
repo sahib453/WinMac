@@ -74,17 +74,19 @@ fi
 retire=()
 stage_bridge() {
     local bridge=$1 arch helper="$1/x86_64-unix/dualsense-volume"
-    for arch in x86_64-unix x86_64-windows; do
+    for arch in x86_64-unix x86_64-windows arm64-unix; do
         mkdir -p "$backup/$bridge/$arch" "$bridge/$arch"
     done
-    paths+=("$bridge/gpu-family" "$bridge/x86_64-unix/winmac_metal.so" "$bridge/x86_64-windows/winmac_metal.dll")
+    # arm64-unix/winmac_metal.dylib is the native prewarm bridge; keep it in step with the x86_64 halves.
+    paths+=("$bridge/gpu-family" "$bridge/x86_64-unix/winmac_metal.so"
+            "$bridge/x86_64-windows/winmac_metal.dll" "$bridge/arm64-unix/winmac_metal.dylib")
     if [[ -x $stage/$helper ]]; then paths+=("$helper"); else retire+=("$helper"); fi
 }
 if [[ -d target/metal ]]; then
     [[ ! -L target && ! -L target/metal ]] || fail "Update the linked Metal bridge manually."
     mkdir "$stage/target"
     for bridge in target/metal target/metal-speaker-trial; do
-        if [[ -L $bridge || -L $bridge/x86_64-unix || -L $bridge/x86_64-windows ]]; then
+        if [[ -L $bridge || -L $bridge/x86_64-unix || -L $bridge/x86_64-windows || -L $bridge/arm64-unix ]]; then
             [[ $bridge != target/metal ]] || fail "Update the linked Metal bridge manually."
             echo "Update the linked DualSense speaker bridge manually." >&2
             continue

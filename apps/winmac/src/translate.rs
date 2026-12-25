@@ -436,6 +436,12 @@ pub fn run(
 
 /// The cache folder already identifies the translator. Include the pack
 /// revision and runtime variants so switching settings can warm another set.
+const WARM_STAMP_VALUE: &[u8] = b"winmac-warm-v2";
+
+fn warm_stamp_is_current(bytes: &[u8]) -> bool {
+    bytes == WARM_STAMP_VALUE
+}
+
 #[cfg(any(windows, target_os = "macos"))]
 fn warm_stamp(dir: &Path, pack: &Path) -> Option<PathBuf> {
     let meta = pack.metadata().ok()?;
@@ -487,6 +493,15 @@ fn warm_stamp(dir: &Path, pack: &Path) -> Option<PathBuf> {
     Some(dir.join(format!("warm-{}.done", key.finalize().to_hex())))
 }
 
+fn metal_warmup_succeeded(
+    ir_warmed: usize,
+    cs_built: usize,
+    cs_cached: usize,
+    metal_failed: usize,
+) -> bool {
+    metal_failed == 0 || ir_warmed + cs_built + cs_cached > 0
+}
+
 /// The warm-up (`--cache`): every distinct container found goes through
 /// the shader cache `run` reads (`<cache>/shaders`, decision 0003), by the
 /// same code, so a run finds it translated or refused. With `pipelines`,
@@ -515,7 +530,11 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
         }
         _ => None,
     };
-    if mode == "auto" && stamp.as_ref().is_some_and(|p| std::fs::read(p).as_deref().ok() == Some(b"ok")) {
+    if mode == "auto"
+        && stamp
+            .as_ref()
+            .is_some_and(|p| std::fs::read(p).is_ok_and(|bytes| warm_stamp_is_current(&bytes)))
+    {
         println!("Shader pack scan skipped (previously processed). Metal pipelines are built during play.");
         return Ok(());
     }
@@ -703,23 +722,48 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
             println!("  skipped    {count:>5}  {reason} (e.g. {sample})");
         }
     }
+    let mut stamp_metal_ok = true;
     if warm_metal {
         winmac_gpu::pipeline::save_pipeline_cache();
         let [ir_warmed, cs_built, cs_cached, metal_failed] = metal_counts.map(AtomicUsize::into_inner);
         println!(
             "metal        {ir_warmed} graphics IR warmed, {cs_built} compute PSOs built, {cs_cached} compute cached, {metal_failed} failed"
         );
+        // A failed Metal warm-up must not mark the pack complete.
+        stamp_metal_ok = metal_warmup_succeeded(ir_warmed, cs_built, cs_cached, metal_failed);
         if let Some(summary) = winmac_gpu::pipeline::metal_archive_summary() {
             println!("metal_archive {summary}");
         }
     }
-    if let Some(path) = stamp.filter(|_| cached + translated > 0 && bytes > 0) {
-        std::fs::write(path, b"ok")?;
+    if let Some(path) = stamp.filter(|_| cached + translated > 0 && bytes > 0 && stamp_metal_ok) {
+        std::fs::write(path, WARM_STAMP_VALUE)?;
     }
     if pipelines {
         crate::prebuild::run(&paths, threads, false)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod warm_tests {
+    use super::{WARM_STAMP_VALUE, metal_warmup_succeeded, warm_stamp_is_current};
+
+    #[test]
+    fn metal_warmup_rejects_a_backend_failure_with_no_successes() {
+        assert!(!metal_warmup_succeeded(0, 0, 0, 25_693));
+    }
+
+    #[test]
+    fn metal_warmup_accepts_partial_success_and_clean_success() {
+        assert!(metal_warmup_succeeded(1, 0, 0, 2));
+        assert!(metal_warmup_succeeded(23_012, 2_681, 0, 0));
+    }
+
+    #[test]
+    fn legacy_warm_stamp_is_invalidated_after_metal_preparation_changes() {
+        assert!(!warm_stamp_is_current(b"ok"));
+        assert!(warm_stamp_is_current(WARM_STAMP_VALUE));
+    }
 }
 
 /// Shows on stderr how far `workers` are through `file`'s `jobs` (`next`

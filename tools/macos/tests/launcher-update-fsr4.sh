@@ -51,6 +51,7 @@ if [ "$1" = target/metal-fsr4 ]; then
     if [ "$UPDATE_CASE" = build-failure ]; then exit 1; fi
 fi
 mkdir -p "$1/x86_64-unix" "$1/x86_64-windows"
+mkdir -p "$1/arm64-unix"
 echo new-family > "$1/gpu-family"
 case "$UPDATE_CASE/$1" in
     metal-failure/target/metal|speaker-failure/target/metal-speaker-trial|optional-rollback/target/metal-speaker-trial) exit 1 ;;
@@ -60,14 +61,16 @@ case "$UPDATE_CASE/$1" in
 esac
 echo new-so > "$1/x86_64-unix/winmac_metal.so"
 echo new-dll > "$1/x86_64-windows/winmac_metal.dll"
+echo new-dylib > "$1/arm64-unix/winmac_metal.dylib"
 BUILD
 
 seed_bridge() {
-    mkdir -p "$1/x86_64-unix" "$1/x86_64-windows"
+    mkdir -p "$1/x86_64-unix" "$1/x86_64-windows" "$1/arm64-unix"
     echo old-family > "$1/gpu-family"
     echo old-volume > "$1/x86_64-unix/dualsense-volume"
     echo old-so > "$1/x86_64-unix/winmac_metal.so"
     echo old-dll > "$1/x86_64-windows/winmac_metal.dll"
+    echo old-dylib > "$1/arm64-unix/winmac_metal.dylib"
 }
 
 run_case() {
@@ -150,6 +153,7 @@ run_case() {
     if [[ $name != guard-failure ]]; then test "$(cat "$bridge/x86_64-unix/dualsense-volume")" = "$expected_file-volume"; fi
     test "$(cat "$bridge/x86_64-unix/winmac_metal.so")" = "$expected_file-so"
     test "$(cat "$bridge/x86_64-windows/winmac_metal.dll")" = "$expected_file-dll"
+    test "$(cat "$bridge/arm64-unix/winmac_metal.dylib")" = "$expected_file-dylib"
     if [[ $expected_status == 0 ]]; then
         test -f "$live/WinMac.app/new"
     else

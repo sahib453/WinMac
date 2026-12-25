@@ -85,6 +85,10 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
         winmac_gpu::use_metal_cache(cfg.cache_subdir("metal")?);
     }
     pipeline::use_pipeline_cache(cfg.cache_subdir("pipelines")?);
+    if recent && !pipeline::has_early_pipeline_history() {
+        println!("No matching history. Play once with this cache before preparing recent pipelines.");
+        return Ok(());
+    }
     eprintln!(
         "{}",
         if recent {

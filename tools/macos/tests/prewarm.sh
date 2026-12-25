@@ -64,6 +64,9 @@ case "$RESULT" in
     metal_cold)
         echo "test: 4 of 10 containers (40%), 2 s; all files so far: 4 cached, 0 translated, 0 refused; metal: 2 IR, 2 compute"
         echo 'containers   10 in 2.5 s: 10 already cached, 0 translated, 0 refused' ;;
+    metal_failed)
+        echo 'containers   10 in 0.5 s: 10 already cached, 0 translated, 0 refused'
+        echo 'metal        0 graphics IR warmed, 0 compute PSOs built, 0 compute cached, 1 failed' ;;
 esac
 NATIVE
 chmod +x fake-native
@@ -76,3 +79,8 @@ for i in {1..30}; do
     sleep 0.1
 done
 [[ $(cat target/shown) == metal_cold ]]
+if RESULT=metal_failed WINMAC_PREWARM=auto bash tools/macos/prewarm-metal.sh "" ./fake-native "Test Pack" 4; then
+    echo "failed Metal warm-up was accepted" >&2
+    exit 1
+fi
+grep -q '^WINMAC_END 1' target/prewarm.*

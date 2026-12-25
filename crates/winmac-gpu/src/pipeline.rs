@@ -1538,6 +1538,12 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     library::use_pipeline_cache(dir);
 }
 
+/// Whether a previous run saved title pipelines that can be prebuilt now.
+#[cfg(any(windows, target_os = "macos"))]
+pub fn has_early_pipeline_history() -> bool {
+    library::has_early_history()
+}
+
 /// Saves the pipeline cache now if anything was added (at the end of a run).
 #[cfg(any(windows, target_os = "macos"))]
 pub fn save_pipeline_cache() {

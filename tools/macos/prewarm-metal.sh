@@ -41,6 +41,15 @@ else
     WINMAC_PREWARM="${WINMAC_PREWARM:-auto}" "$exe" translate --cache --jobs "$jobs" "$pack" 2>&1 |
         tee -a "$log" | progress
 fi
-grep -Fq 'Shader pack scan skipped (previously processed).' "$log" && exit 0
+if grep -Fq 'Shader pack scan skipped (previously processed).' "$log"; then
+    exit 0
+fi
 grep -Eq '^containers +[1-9][0-9]* in .*: ([1-9][0-9]* already cached|[0-9]+ already cached, [1-9][0-9]* translated)' "$log" ||
     { echo "No usable shader entries reported for $pack" >&2; exit 1; }
+# A Metal stage with no successful work and at least one failure (for example a bridge ABI
+# mismatch) is a failed preparation, not a success: retry it on the next launch.
+if grep -Eq '^metal +0 graphics IR warmed, 0 compute PSOs built, 0 compute cached, [1-9][0-9]* failed' "$log"; then
+    echo "Metal preparation failed for $pack" >&2
+    exit 1
+fi
+exit 0
