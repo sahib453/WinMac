@@ -72,7 +72,7 @@ fn load_folders(
         }
     };
     for mut files in folders {
-        files.sort();
+        files.sort_by(|a, b| lower(a).cmp(&lower(b)).then_with(|| a.cmp(b)));
         let host = files
             .iter()
             .find(|p| lower(p).is_some_and(|n| ASI_HOSTS.contains(&n.as_str()) && !seen.contains(&n)))
@@ -117,26 +117,25 @@ fn mod_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+fn discover_dir(dir: &Path) -> Option<Vec<PathBuf>> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() && (has_ext(&path, "dll") || has_ext(&path, "asi")) {
+            files.push(path);
+        }
+    }
+    Some(files)
+}
+
 /// Loads `.dll` and `.asi` plugins when `WINMAC_MODS=1` or `WINMAC_MODS_DIR` is set.
 pub fn load_mods() {
     let dirs = mod_dirs();
     if dirs.is_empty() {
         return;
     }
-    let folders: Vec<Vec<PathBuf>> = dirs
-        .iter()
-        .filter_map(|dir| {
-            let entries = std::fs::read_dir(dir).ok()?;
-            let mut files = Vec::new();
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file() && (has_ext(&path, "dll") || has_ext(&path, "asi")) {
-                    files.push(path);
-                }
-            }
-            Some(files)
-        })
-        .collect();
+    let folders: Vec<Vec<PathBuf>> = dirs.iter().filter_map(|dir| discover_dir(dir)).collect();
     load_folders(folders, load_library, |ev| match ev {
         ModEvent::Loaded(path) => {
             println!("mod            loaded {}", path.display());
@@ -199,5 +198,70 @@ mod tests {
                 ModEvent::Loaded(PathBuf::from("/a/alpha.asi")),
             ]
         );
+    }
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "winmac-mods-test-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn discovers_mixed_case_plugins_and_sorts_case_insensitively() {
+        let dir = unique_temp_dir("discover");
+        std::fs::write(dir.join("z_second.asi"), b"").unwrap();
+        std::fs::write(dir.join("A_first.DLL"), b"").unwrap();
+        std::fs::write(dir.join("m_middle.Asi"), b"").unwrap();
+        std::fs::write(dir.join("notes.txt"), b"").unwrap();
+        std::fs::write(dir.join("no_ext"), b"").unwrap();
+        std::fs::create_dir(dir.join("nested")).unwrap();
+        std::fs::write(dir.join("nested").join("ignored.asi"), b"").unwrap();
+
+        let files = discover_dir(&dir).expect("existing directory");
+        let mut loaded = Vec::new();
+        load_folders(vec![files], |_| Ok(()), |ev| {
+            if let ModEvent::Loaded(path) = ev {
+                loaded.push(path.file_name().unwrap().to_string_lossy().into_owned());
+            }
+        });
+        assert_eq!(loaded, vec!["A_first.DLL", "m_middle.Asi", "z_second.asi"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn defers_mixed_case_asi_to_mixed_case_host() {
+        let dir = unique_temp_dir("mixed-host");
+        std::fs::write(dir.join("Alpha.ASI"), b"").unwrap();
+        std::fs::write(dir.join("ViceHook.DLL"), b"").unwrap();
+
+        let files = discover_dir(&dir).expect("existing directory");
+        let mut events = Vec::new();
+        load_folders(vec![files], |_| Ok(()), |ev| events.push(ev));
+        assert_eq!(
+            events,
+            vec![
+                ModEvent::Loaded(dir.join("ViceHook.DLL")),
+                ModEvent::LeftToHost {
+                    asi: dir.join("Alpha.ASI"),
+                    host: dir.join("ViceHook.DLL"),
+                },
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discover_dir_returns_none_for_missing_directory() {
+        let missing = std::env::temp_dir().join("winmac-mods-definitely-missing-dir");
+        assert_eq!(discover_dir(&missing), None);
     }
 }

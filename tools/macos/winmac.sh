@@ -344,8 +344,10 @@ fi
 # Save the raw POSIX exe path (for native ARM64 prewarm) before Wine Z:\ rewriting.
 raw_exe="${3:-}"
 # A macOS path is turned into the Wine one (Z: is the Mac's /): the title profile
-# (WINMAC_TITLE_PROFILE), and any argument that names an existing file or folder.
+# (WINMAC_TITLE_PROFILE), the mods folder (WINMAC_MODS_DIR), and any argument that
+# names an existing file or folder.
 case "${WINMAC_TITLE_PROFILE:-}" in /*) WINMAC_TITLE_PROFILE="Z:$(printf '%s' "$WINMAC_TITLE_PROFILE" | tr '/' '\\')"; export WINMAC_TITLE_PROFILE ;; esac
+case "${WINMAC_MODS_DIR:-}" in /*) WINMAC_MODS_DIR="Z:$(printf '%s' "$WINMAC_MODS_DIR" | tr '/' '\\')"; export WINMAC_MODS_DIR ;; esac
 for arg in "$@"; do
     case "$arg" in
         /*) [ -e "$arg" ] && arg="Z:$(printf '%s' "$arg" | tr '/' '\\')" ;;
