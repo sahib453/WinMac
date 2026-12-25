@@ -33,6 +33,7 @@ if [ "${3:-}" = --test-dualsense ]; then
     [ "$out" = target/metal-dualsense-test ] || exit 2
     controller="$bridge/test-dualsense-wine.m"
 fi
+usb_flags="$usb_flags -DWM_WIRED_GIP"
 bridge_arch="${WINMAC_BRIDGE_ARCH:-x86_64}"
 case "$bridge_arch" in
     arm64|aarch64)

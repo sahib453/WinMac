@@ -642,6 +642,44 @@ The icon renderer, format readers and loader helpers are from
 earlier GPL-3.0-or-later projects (see [NOTICE](../NOTICE)) (commit `a16f0bf` of the WinMac port).
 Automatic prompts follow the active input and use the PC key bindings.
 
+#### Wired Xbox input
+
+Use this if the Mac lists a wired Xbox One or Series controller on USB but the game receives no input.
+Native Metal can read one Xbox Game Input Protocol (GIP) pad directly. The option defaults to off.
+Applies to Apple family 9, tested on M3 Max only. The only model verified in play is the HyperX
+Clutch Gladiate (`03f0:08b6`). This route does not cover Bluetooth, Xbox 360 or generic USB HID pads.
+
+1. Plug in the controller and leave **Controls → Game controllers** on. The USB indicator checks
+   for a GIP device or interface. Detection alone does not guarantee a supported controller.
+2. Select **Controls → Wired Xbox input → Known vendors** (`WINMAC_WIRED_GIP=1`). This tries pads
+   from vendors including HyperX, Microsoft, 8BitDo, PowerA and GameSir. Models may need different
+   startup commands or report layouts.
+3. For an unlisted vendor, **Experimental** (`WINMAC_WIRED_GIP=experimental`) also tries devices
+   with the same GIP data interface from other manufacturers. It sends USB startup commands.
+   Disconnect unrelated GIP accessories before testing.
+4. Connect only the pad you want to use. Start the game and press A when the log says
+   `waiting for input`. Look for `wired GIP` followed by the USB ID and `active`. If there is no
+   response, close other apps using the pad and reconnect it. Select **Off** (`WINMAC_WIRED_GIP=0`)
+   to stop using the reader on the next launch.
+
+The reader checks interface zero for USB class, subclass and protocol `ff:47:d0` and a pair of
+interrupt endpoints. If macOS exposes a GIP device without interfaces, the game can activate its
+single USB configuration after checking the gamepad interface and endpoint descriptors. It leaves
+active configurations alone. Both modes skip known receivers and some devices that require a separate
+handshake or a motor pulse at startup. The Xbox One S and Elite Series 2 get an additional startup
+command. These model-specific paths have only been tested with simulated input.
+
+A valid report selects the wired pad for slot zero. Keyboard and mouse remain available.
+A native DualSense takes priority. Wine resumes when neither native pad supplies input.
+Button mappings and stick dead zones still apply. Vibration, headset audio, guide and extra
+buttons are unsupported.
+
+Run `sh tools/metal/bridge/test-wired-gip.sh` for offline tests on Apple Silicon and Rosetta.
+For a hardware check, rebuild the standard Metal bridge and add `--live` to the test command.
+The test uses Known vendors unless you set `WINMAC_WIRED_GIP=experimental`. Press A, move both
+sticks and squeeze both triggers within 60 seconds. This uses the production bridge under Wine
+without starting the game.
+
 #### Wine controllers
 
 Connect the pad to macOS before play. **Controls → View and edit… → Controller** maps each physical button to a game button across all pads. For example, `pad_a = B` and `pad_b = A` swap Cross and Circle on DualSense. Analog triggers and stick axes keep their original functions. The launcher combines pads with keyboard and mouse by default. Set `WINMAC_ONE_PAD=0` for separate slots, or `WINMAC_HOST_PADS=0` for keyboard and mouse only.
