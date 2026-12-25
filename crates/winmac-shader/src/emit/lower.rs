@@ -40,6 +40,7 @@ mod native16;
 mod known;
 pub(crate) mod lds_order;
 pub(crate) mod lds_rounds;
+mod loops;
 mod mac;
 mod mesh;
 mod quad_swap;
@@ -568,6 +569,10 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// Compute: by block, the headers of the loops its branch can leave, and whether by `taken`, for loops with an
+    /// unconditional back edge. Past [`LOOP_LIMIT`] they are left there: a lane that ended would leave the rest of
+    /// its group at the next group barrier for good.
+    loop_exits: HashMap<usize, Vec<(usize, bool)>>,
     /// The 16/64-bit round mode (MODE bits 3:2) each block starts with, and
     /// the one in force at the instruction being lowered (see [`round16`]).
     round16: Vec<Option<u8>>,
@@ -1188,6 +1193,7 @@ impl<'a> Lower<'a> {
             memory_null: None,
             pages: Default::default(),
             counters: HashMap::new(),
+            loop_exits: HashMap::new(),
             abort: None,
             round16: round16(p),
             mode16: Some(0),
@@ -1892,6 +1898,9 @@ impl<'a> Lower<'a> {
                 let phi = self.s.m.phi(blk, self.s.t.i32);
                 self.counters.insert(b, (phi, Vec::new()));
             }
+        }
+        if self.x.native.stage == HwStage::Cs {
+            self.find_loop_exits(&order);
         }
         self.cur = self.s.entry;
         self.level = self.s.entry;
@@ -11262,7 +11271,9 @@ impl<'a> Lower<'a> {
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
-                let ok = self.count_iteration(t, pred::IULT);
+                // Compute leaves at its exits from the limit on ([`Lower::loop_exits`]); this ends what has none in reach.
+                let times = if self.x.native.stage == HwStage::Cs { 2 } else { 1 };
+                let ok = self.count_iteration(t, pred::IULT, times);
                 let abort = self.abort_block();
                 Term::CondBr(ok, self.block[t].expect("reachable"), abort)
             }
@@ -11275,6 +11286,7 @@ impl<'a> Lower<'a> {
                 taken,
                 not_taken,
             } => {
+                let first = taken;
                 // A negated condition branches the other way round.
                 let (cond, taken, not_taken) =
                     if let Some(&gb) = self.lockstep.and_then(|l| l.branches.get(&b)) {
@@ -11303,11 +11315,22 @@ impl<'a> Lower<'a> {
                     |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
                 // (No `xor` of a compare: a loop exit testing one hung the
                 // AMD driver.)
+                let same = taken == first;
+                let mut cond = cond;
+                for (header, by_taken) in self.loop_exits.get(&b).cloned().unwrap_or_default() {
+                    // The branch may have been turned round above.
+                    let outside = if by_taken == same { taken } else { not_taken };
+                    let count = self.counters[&header].0;
+                    let limit = self.s.m.i32(super::loop_limit());
+                    let (p, join) = if outside == taken { (pred::IUGE, Bin::Or) } else { (pred::IULT, Bin::And) };
+                    let past = self.s.m.cmp(self.cur, p, count, limit);
+                    cond = self.s.m.bin(self.cur, join, cond, past);
+                }
                 let cond = if back(self, taken) {
-                    let ok = self.count_iteration(taken, pred::IULT);
+                    let ok = self.count_iteration(taken, pred::IULT, 1);
                     self.s.m.bin(self.cur, Bin::And, cond, ok)
                 } else if back(self, not_taken) {
-                    let stop = self.count_iteration(not_taken, pred::IUGE);
+                    let stop = self.count_iteration(not_taken, pred::IUGE, 1);
                     self.s.m.bin(self.cur, Bin::Or, cond, stop)
                 } else {
                     cond
@@ -11356,12 +11379,12 @@ impl<'a> Lower<'a> {
     /// A back edge to header `to` (a back edge keeps its block, no
     /// critical-edge block): the count goes up; the result compares it with
     /// [`LOOP_LIMIT`] by `p` (below: go on; at or above: stop).
-    fn count_iteration(&mut self, to: usize, p: u8) -> V {
+    fn count_iteration(&mut self, to: usize, p: u8, times: u32) -> V {
         let c = self.cur;
         let (phi, _) = self.counters[&to];
         let one = self.s.m.i32(1);
         let next = self.s.m.bin(c, Bin::Add, phi, one);
-        let limit = self.s.m.i32(super::loop_limit());
+        let limit = self.s.m.i32(super::loop_limit().saturating_mul(times));
         self.counters
             .get_mut(&to)
             .expect("header")

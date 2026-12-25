@@ -829,6 +829,21 @@ fn v_min3_max3_med3_integer_forms_match_rdna2() {
     }
 }
 
+/// A loop that never ends is cut short at the limit and the lane goes on after it. A lane that ended there instead
+/// would leave the rest of its group at the next group barrier for good, which stops the GPU.
+#[test]
+fn a_lane_goes_on_after_a_loop_cut_short() {
+    let shader = build_valu_cs(&[
+        0xBF06_0000 | 129 << 8, // s_cmp_eq_u32 s0, 1
+        0xBF85_0001,            // s_cbranch_scc1 +1: out of the loop
+        0xBF82_FFFD,            // s_branch -3: around, whatever happens
+        vop1(0x001, 0, 170),    // v_mov_b32 v0, 42
+    ]);
+    run_cases(&shader, &[[1, 0, 0, 0], [0, 0, 0, 0]], |backend, _, inp, got| {
+        assert_eq!(got, 42, "{backend}: s0 = {}", inp[0]);
+    });
+}
+
 #[test]
 fn v_med3_f16_matches_rdna2_with_nan() {
     // v_med3_f16 v0, v1, v2, v3 (VOP3 opcode 0x357)
