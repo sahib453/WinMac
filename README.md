@@ -215,6 +215,14 @@ Each entry says which Macs it applies to, by chip and Apple GPU family: M1 is fa
 
 **If an AI agent is setting WinMac up for you:** it must read this section, find your chip, and tell you which entries apply to your Mac before the first start.
 
+### Thrown out of the water at Kelly River (#468)
+
+**Applies to:** reported on Apple family 10 (M5 Pro). Copy-back tested on M4 Max (family 9) only; not verified in the game.
+
+If the log says `Swizzle(27)` cannot be tiled for `256x256 f41 (R32_FLOAT)`, try `WINMAC_WATER_XOR=1` in front of the launcher. It copies another 256 KiB per matching texture back from the GPU for the CPU to read. The frame-rate cost is not measured. Leave it unset for the old behaviour.
+
+This tests water physics, not speckles or black squares. It applies to both Metal and D3D12. If you override `WINMAC_TEXTURE_BACK`, keep `256x256f41` in the list.
+
 ### Coloured speckles on water, and fringes on edges in dark scenes
 
 **Applies to:** seen on Apple family 10 (M5 Air, M5 Pro, M5 Max, with temporal upscaling) and on an M6; other families are not measured.

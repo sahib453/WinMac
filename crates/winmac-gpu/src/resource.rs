@@ -4698,6 +4698,55 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires the Metal bridge; set WINMAC_WATER_XOR=1 to test landing"]
+    fn metal_water_xor_lands_in_title_memory() {
+        let m = crate::metal::metal().expect("Metal bridge");
+        let desc = ResourceDesc { flags: RENDER_TARGET, ..texture(256, 256, 41, 1) };
+        let null = std::ptr::null();
+        let mut image = null;
+        assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut image), S_OK);
+        let (layout, at, size) = title_texture(image).unwrap();
+        assert_eq!(layout.desc.swizzle, texture::Swizzle::SW_64KB_R_X);
+        assert_eq!(at % 65536, 0);
+        assert_eq!(size, 256 * 1024);
+        let target = crate::texback::MetalTarget::new(image);
+        if !crate::switch::on("WINMAC_WATER_XOR") {
+            assert!(target.is_none());
+            assert_eq!(slot::<Release>(image, 0x10)(image), 0);
+            return;
+        }
+        let target = target.expect("256x256 R32_FLOAT copy-back");
+        let mt = crate::metal::texture::texture(image).unwrap();
+        let src = m.new_buffer(size).unwrap();
+        // SAFETY: the CPU mapping of the staging buffer, before submission.
+        let words = unsafe { std::slice::from_raw_parts_mut(src.cpu as *mut u32, size / 4) };
+        for (i, word) in words.iter_mut().enumerate() {
+            *word = i as u32;
+        }
+        let mut stream = crate::metal::Stream::default();
+        stream.upload(src.handle, 0, 1024, size as u64, mt.handle, 0, 0, [0; 3], [256, 256, 1]);
+        stream.barrier();
+        let (back, _keep) = crate::texback::record_metal(&mut stream, target).unwrap();
+        let serial = m.submit(&mut stream).unwrap();
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        crate::texback::land_all_metal(&[back]);
+        // SAFETY: the live image owns this range and the GPU has finished.
+        let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, size) };
+        // Second float of each 128x128 block: all nonzero. The high
+        // coordinate bits also change the address inside the block.
+        let offsets = match crate::console::current() {
+            crate::console::Console::SeriesS => [0, 0x18000, 0x24000, 0x3c000],
+            crate::console::Console::SeriesX => [0, 0x18100, 0x20100, 0x38000],
+        };
+        for (offset, index) in offsets.into_iter().zip([1u32, 129, 32769, 32897]) {
+            assert_eq!(bytes[offset + 4..offset + 8], index.to_le_bytes());
+        }
+        m.release(src.handle);
+        assert_eq!(slot::<Release>(image, 0x10)(image), 0);
+    }
+
     /// Two queues, as the title's: a compute list copies a buffer,
     /// then waits for a value a graphics list writes at its end, then reads
     /// back the texture that graphics list fills. Submitted first, its first
