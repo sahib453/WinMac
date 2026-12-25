@@ -128,6 +128,12 @@ if [ "$WINE_IS_ARM64" = 1 ]; then
     fi
 else
     BRIDGE_DIR="${BRIDGE_DIR:-metal}"                       # a folder under target/ made by tools/macos/metal-bridge.sh
+    # A checkout updated without setup.sh leaves an old bridge, which winmac refuses (ABI mismatch): build it again.
+    if [ "$BRIDGE_DIR" = metal ] && [ "$WINMAC_GPU" = metal ] && [ -z "${WINMAC_METAL_DLL+x}" ] &&
+       fsr_stale "$REPO/target/metal/x86_64-windows/winmac_metal.dll" "$REPO/target/metal/x86_64-unix/winmac_metal.so"; then
+        sh "$REPO/tools/macos/metal-bridge.sh" "$REPO/target/metal" \
+            "$(command -v x86_64-w64-mingw32-gcc || echo /opt/homebrew/bin/x86_64-w64-mingw32-gcc)" || exit 1
+    fi
     d WINMAC_METAL_DLL "Z:$(echo "$REPO" | tr '/' '\\')\\target\\$BRIDGE_DIR\\x86_64-windows\\winmac_metal.dll"
     d WINMAC_METAL_DYLIB "$REPO/target/$BRIDGE_DIR/arm64-unix/winmac_metal.dylib"
     export WINEDLLPATH="$REPO/target/$BRIDGE_DIR:${WINEDLLPATH:-}"

@@ -162,12 +162,30 @@ check metal-speaker-trial/temporal HOME="$fixture" WINMAC_FSR4=412 BRIDGE_DIR=me
 mkdir -p "$fixture/tools/metal/bridge"
 touch -t 200001010000 "$fsr/x86_64-unix/winmac_metal.so"
 touch "$fixture/tools/metal/bridge/test-dualsense.m"
+# The fall-back, target/metal, is built when it is missing or older than its sources.
+printf 'echo "$1" >>"%s/built"\nexit "${BUILD_RC:-0}"\n' "$fixture" >"$dir/metal-bridge.sh"
+touch -t 200001010000 "$dir/metal-bridge.sh"
 check metal-fsr4/temporal HOME="$fixture" WINMAC_FSR4=412
 for input in dualsense.m dualsense-usb.h; do
     touch "$fixture/tools/metal/bridge/$input"
     check metal/temporal HOME="$fixture" WINMAC_FSR4=412
     rm "$fixture/tools/metal/bridge/$input"
 done
+test "$(sort -u "$fixture/built" | tr -s /)" = "$(echo "$fixture/target/metal" | tr -s /)"
+rm "$fixture/built"
+mkdir -p "$fixture/target/metal/x86_64-unix" "$fixture/target/metal/x86_64-windows"
+touch "$fixture/target/metal/x86_64-unix/winmac_metal.so" "$fixture/target/metal/x86_64-windows/winmac_metal.dll"
+check metal/temporal
+test ! -e "$fixture/built"
+touch -t 200001010000 "$fixture/target/metal/x86_64-windows/winmac_metal.dll"
+touch "$dir/metal-bridge.sh"
+check metal/temporal WINMAC_METAL_DLL=custom
+test ! -e "$fixture/built"
+if env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin BUILD_RC=1 bash "$dir/repro-native.sh" test.exe >/dev/null 2>&1; then
+    echo 'A failed bridge build did not stop the launcher' >&2
+    exit 1
+fi
+test -e "$fixture/built"
 touch -t 200001010000 "$fsr/x86_64-windows/winmac_metal.dll"
 touch "$dir/metal-bridge.sh"
 check metal-speaker-trial/temporal HOME="$fixture" WINMAC_FSR4=412 BRIDGE_DIR=metal-speaker-trial WINMAC_DUALSENSE_SPEAKER=1
