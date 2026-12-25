@@ -1700,7 +1700,7 @@ impl Recording {
     /// expands per-vertex input-layout rectangle buffers (`p.rect_inputs`) into shared
     /// Metal staging buffers for a triangle-list draw of `rects * 6` vertices from 0.
     fn bind_draw_rects(&mut self, expand: Option<(u32, u32)>) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
-        let p = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| !p.compute)?;
+        let p = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| !p.compute && p.hair_share != Some(0.0))?;
         self.pending_twin_uses.clear();
         let heaps = self.heap_handles();
         let n_stages = p.stages.len();
@@ -1795,6 +1795,10 @@ impl Recording {
         if self.pass_blend_dirty {
             s.blend_color(self.blend);
             self.pass_blend_dirty = false;
+        }
+        if let Some(share) = p.hair_share {
+            s.blend_color([share; 4]);
+            self.pass_blend_dirty = true;
         }
         if self.pass_sref_dirty {
             s.stencil_ref(self.stencil, self.stencil);

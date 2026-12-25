@@ -91,6 +91,9 @@ pub(crate) struct MetalPipeline {
     pub(crate) barrier_after: bool,
     /// Its programs may write title memory or unordered access views.
     pub(crate) writes: bool,
+    /// `WINMAC_HAIR_BLUR`: how much of what it draws counts ([`crate::metal::hair_blur::share`]).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) hair_share: Option<f32>,
     /// `WINMAC_WIRE_OVERLAY`: a wire pipeline's first program, for its overlay variant
     /// ([`MetalPipeline::wire_overlay`]); taken when that is made.
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -734,6 +737,7 @@ impl MetalPipeline {
                     variants: Default::default(),
                     barrier_after,
                     writes: true,
+                    hair_share: None,
                     overlay_src: Default::default(),
                     overlay: Default::default(),
                     drops: Default::default(),
@@ -777,10 +781,20 @@ impl MetalPipeline {
         } else {
             None
         };
-        let (targets, depth_args, depth_used, raster) = match graphics(g) {
+        let (mut targets, depth_args, depth_used, raster) = match graphics(g) {
             Ok(t) => t,
             Err(why) => return refuse(2, why, shaders),
         };
+        // `WINMAC_HAIR_BLUR`: the blurred hair is blended over the picture, not put in its place.
+        let left = crate::metal::hair_blur::left();
+        let pixel = stages.iter().find(|(_, v)| *v == Visibility::Pixel);
+        let mut hair_share = pixel.and_then(|(s, _)| crate::metal::hair_blur::share(&s.hash, left));
+        if hair_share.is_some_and(|share| share > 0.0) {
+            match crate::metal::hair_blur::blended(targets.blend[0]) {
+                Some(word) => targets.blend[0] = word,
+                None => hair_share = None,
+            }
+        }
         // `WINMAC_CONSERVATIVE_GRID`: the geometry shader that covers every cell a volume touches.
         let grid = geometry.is_none()
             && conservative_grid_on()
@@ -922,6 +936,7 @@ impl MetalPipeline {
             variants: Default::default(),
             barrier_after: false,
             writes,
+            hair_share,
             overlay_src: std::sync::Mutex::new(overlay_src),
             overlay: Default::default(),
             drops: Default::default(),
