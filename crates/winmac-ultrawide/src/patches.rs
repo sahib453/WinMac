@@ -1148,14 +1148,44 @@ mod tests {
         assert!(!usable.is_empty() && usable.iter().all(|a| *a < HIGH_BASE), "nothing fits above: {:#x?}", usable.first());
     }
 
+    /// Where this system stops handing out memory. Windows goes up to `USER_END`; Wine on macOS stops lower, so
+    /// the top is found by asking.
+    #[cfg(windows)]
+    fn top_of_memory() -> usize {
+        let fits = |at: usize| {
+            // SAFETY: reserves a fresh block or fails, and releases only the block it got.
+            unsafe {
+                let p = super::VirtualAlloc(at as *mut _, 0x10000, 0x2000, 0x01); // reserve, no access
+                !p.is_null() && VirtualFree(p, 0, 0x8000) != 0 // release
+            }
+        };
+        if fits(USER_END - 0x100_0000) {
+            return USER_END;
+        }
+        let (mut low, mut high) = (0x7000_0000_0000usize, USER_END);
+        while high - low > 0x10000 {
+            let mid = (low + (high - low) / 2) & !0xffff;
+            if fits(mid) { low = mid } else { high = mid }
+        }
+        high
+    }
+
+    #[cfg(windows)]
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualFree(address: *mut std::ffi::c_void, bytes: usize, kind: u32) -> i32;
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_game_at_the_top_of_the_address_space_still_gets_its_memory() {
         // A header with only the image size; alloc_near reads nothing else.
         let size = super::BUILDS[0].1;
         let read = |rva: usize, _: usize| Some(match rva { 0x3c => 0x80u32, 0xd0 => size, _ => 0 }.to_le_bytes().to_vec());
-        let at = super::alloc_near(HIGH_BASE, &read, super::HUD_MEM).expect("memory near the game");
-        assert!(at + super::HUD_MEM <= HIGH_BASE);
+        // As close to the top as the game was at HIGH_BASE.
+        let base = top_of_memory() - (USER_END - HIGH_BASE);
+        let at = super::alloc_near(base, &read, super::HUD_MEM).expect("memory near the game");
+        assert!(at + super::HUD_MEM <= base);
         let byte = at as *mut u8;
         // SAFETY: the block just allocated, and nothing else has it.
         unsafe {
