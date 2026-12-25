@@ -143,7 +143,9 @@ version_out=$(tools/macos/winmac.sh --version) || {
 cargo build --quiet --release -p winmac || echo "Native ARM64 prebuilder build failed; offline prebuild will fall back to Wine." >&2
 
 # 8. The native Metal bridge includes the controller implementation.
-# Track both halves of the bridge and exclude the separate test fixtures.
+# Track both halves of the bridge and exclude the separate test fixtures. A bridge is
+# also built again when the SDK or compiler differs from the one it recorded: a bridge
+# built before an SDK with MetalFX frame interpolation leaves frame generation unavailable.
 bridge_needs_build() {
   local dll=$1/x86_64-windows/winmac_metal.dll
   local so=$1/x86_64-unix/winmac_metal.so
@@ -152,6 +154,8 @@ bridge_needs_build() {
   shift
   local input
   [[ -s $dll && -s $so ]] || return 0
+  [[ -s $dir/x86_64-unix/winmac_metal.toolchain &&
+     "$(sh tools/macos/metal-bridge.sh --toolchain)" == "$(<$dir/x86_64-unix/winmac_metal.toolchain)" ]] || return 0
   [[ -s $arm64 ]] || return 0
   for input in tools/macos/metal-bridge.sh tools/metal/bridge/dualsense*.m \
                tools/metal/bridge/*.h tools/metal/bridge/msc-worker.c \

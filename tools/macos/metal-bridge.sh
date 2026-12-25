@@ -14,6 +14,16 @@
 # under Rosetta: one process, one architecture. macOS 15 is the floor: the
 # backend keeps all its memory resident through one MTLResidencySet.
 set -e
+# The SDK and compiler the library is built with. What the SDK has decides what
+# is compiled in (MetalFX frame interpolation needs its header), so a build
+# records this beside the library and setup.sh builds again when it changes:
+#   tools/macos/metal-bridge.sh --toolchain
+toolchain() {
+    xcrun --show-sdk-path 2>/dev/null || true
+    xcrun --show-sdk-build-version 2>/dev/null || true
+    /usr/bin/clang --version 2>/dev/null | head -n 1 || true
+}
+if [ "$1" = --toolchain ]; then toolchain; exit 0; fi
 out="$1"
 cc="$2"
 [ -n "$out" ] && [ -n "$cc" ] || { echo "usage: $0 OUTPUT_DIR WINDOWS_CC" >&2; exit 2; }
@@ -9432,6 +9442,7 @@ if [ "$clang_arch" = x86_64 ]; then
 else
     cp -f "$so" "$dylib"
 fi
+toolchain > "$out/x86_64-unix/winmac_metal.toolchain"
 [ "$cc" = none ] && exit 0
 
 "$cc" -O2 -shared -o "$dll_tmp" -x c - <<'C'
