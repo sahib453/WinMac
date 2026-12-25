@@ -540,8 +540,10 @@ static int fg_pass_capture_mtl4(
     dispatch_semaphore_t csem = mtl4_pres_sem[cap_slot];
     MTL4CommitOptions *copts = [MTL4CommitOptions new];
     uint32_t cap_qgen = atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed);
+    u64 cap_commit_ns = now_ns();
     [copts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
         (void)cap_retain;
+        mtl4_slow_note("frame generation capture", cap_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
         if (cap_unres) { for (id<MTLAllocation> al in cap_unres) unresident(al); }
         if (fb.error) {
             if (error_word) atomic_fetch_add(error_word, 1);
@@ -996,8 +998,10 @@ static BOOL present_mtl4_body_impl(
                             }
                             uint32_t fg_qgen = atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed);
                             MTL4CommitOptions *fgopts = [MTL4CommitOptions new];
+                            u64 fg_commit_ns = now_ns();
                             [fgopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
                                 (void)fg_retain;
+                                mtl4_slow_note("frame generation", fg_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
                                 if (fb.error) {
                                     if (error_word) atomic_fetch_add(error_word, 1);
                                     mtl4_note_fault_gen("present_fg", frame_id, fg_qgen, fb.error);
@@ -1117,8 +1121,10 @@ static BOOL present_mtl4_body_impl(
             dispatch_semaphore_t ssem = mtl4_pres_sem[seed_slot];
             uint32_t seed_qgen = atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed);
             MTL4CommitOptions *sopts = [MTL4CommitOptions new];
+            u64 seed_commit_ns = now_ns();
             [sopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
                 (void)seed_retain;
+                mtl4_slow_note("frame generation seed", seed_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
                 if (fb.error) {
                     if (error_word) atomic_fetch_add(error_word, 1);
                     mtl4_note_fault_gen("present_fg_seed", frame_id, seed_qgen, fb.error);
