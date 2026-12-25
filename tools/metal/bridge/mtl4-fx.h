@@ -305,12 +305,42 @@ static id<MTLTexture> mtl4_fx4_prepare(
     return fx4_out;
 }
 
+static int mtl4_fg_link_scaler_on(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("WINMAC_METALFX_FG_LINK_SCALER");
+        v = (e && strcmp(e, "1") == 0) ? 1 : 0;
+    }
+    return v;
+}
+
+static int mtl4_fg_internal_prev_on(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("WINMAC_METALFX_FG_INTERNAL_PREV");
+        v = (e && strcmp(e, "1") == 0) ? 1 : 0;
+    }
+    return v;
+}
+
+static struct {
+    uintptr_t scaler_ptr;
+    int internal_prev;
+    int eff_internal_prev;
+} mfx_fg4_extra[MFX_FG_CACHE_CAP];
+
 static id mtl4_get_frame_interpolator(
     MTLPixelFormat color_fmt, MTLPixelFormat depth_fmt, MTLPixelFormat motion_fmt,
     MTLPixelFormat ui_fmt, MTLPixelFormat output_fmt,
-    NSUInteger in_w, NSUInteger in_h, NSUInteger out_w, NSUInteger out_h) API_AVAILABLE(macos(26.0))
+    NSUInteger in_w, NSUInteger in_h, NSUInteger out_w, NSUInteger out_h,
+    id<MTLFXFrameInterpolatableScaler> link_scaler, int internal_prev,
+    int *used_internal_prev) API_AVAILABLE(macos(26.0))
 {
+    if (used_internal_prev) *used_internal_prev = 0;
     if (!mtl4_fx_is_ready || !mtl4_fx_compiler || !mfx_fg_mtl4_ok || !in_w || !in_h || !out_w || !out_h) return nil;
+    uintptr_t sptr = (uintptr_t)(__bridge void *)link_scaler;
     int victim = 0;
     u64 oldest = ~0ull;
     for (int i = 0; i < MFX_FG_CACHE_CAP; i++) {
@@ -319,8 +349,11 @@ static id mtl4_get_frame_interpolator(
             && e->motion_fmt == (u64)motion_fmt && e->ui_fmt == (u64)ui_fmt
             && e->output_fmt == (u64)output_fmt
             && e->in_w == (u64)in_w && e->in_h == (u64)in_h
-            && e->out_w == (u64)out_w && e->out_h == (u64)out_h) {
+            && e->out_w == (u64)out_w && e->out_h == (u64)out_h
+            && mfx_fg4_extra[i].scaler_ptr == sptr
+            && mfx_fg4_extra[i].internal_prev == internal_prev) {
             e->last_use = ++mfx_fg4_use_clock;
+            if (used_internal_prev) *used_internal_prev = mfx_fg4_extra[i].eff_internal_prev;
             return e->failed ? nil : e->interp;
         }
         if (!e->used) { victim = i; oldest = 0; }
@@ -336,7 +369,33 @@ static id mtl4_get_frame_interpolator(
     d.inputHeight = in_h;
     d.outputWidth = out_w;
     d.outputHeight = out_h;
+    if (link_scaler) d.scaler = link_scaler;
+    int eff_int = 0;
+    if (internal_prev) {
+        if (@available(macOS 27.0, *)) {
+            if ([d respondsToSelector:@selector(setRequiresPrevColorTexture:)]) {
+                d.requiresPrevColorTexture = NO;
+                eff_int = 1;
+            }
+        }
+    }
     id<MTL4FXFrameInterpolator> fg4 = [d newFrameInterpolatorWithDevice:device compiler:(id<MTL4Compiler>)mtl4_fx_compiler];
+    if (!fg4 && (link_scaler || eff_int)) {
+        static dispatch_once_t opt_fb_once;
+        dispatch_once(&opt_fb_once, ^{
+            fprintf(stderr, "winmac_metal: MTL4FXFrameInterpolator opt-in (scaler=%d, internal_prev=%d) fell back to standard descriptor\n",
+                    link_scaler != nil, eff_int);
+        });
+        d.scaler = nil;
+        if (eff_int) {
+            if (@available(macOS 27.0, *)) {
+                if ([d respondsToSelector:@selector(setRequiresPrevColorTexture:)])
+                    d.requiresPrevColorTexture = YES;
+            }
+            eff_int = 0;
+        }
+        fg4 = [d newFrameInterpolatorWithDevice:device compiler:(id<MTL4Compiler>)mtl4_fx_compiler];
+    }
     struct mfx_fg_entry *slot = &mfx_fg4_cache[victim];
     slot->used = 1;
     slot->failed = (fg4 == nil) ? 1 : 0;
@@ -351,6 +410,10 @@ static id mtl4_get_frame_interpolator(
     slot->out_h = (u64)out_h;
     slot->last_use = ++mfx_fg4_use_clock;
     slot->interp = fg4;
+    mfx_fg4_extra[victim].scaler_ptr = sptr;
+    mfx_fg4_extra[victim].internal_prev = internal_prev;
+    mfx_fg4_extra[victim].eff_internal_prev = fg4 ? eff_int : 0;
+    if (used_internal_prev) *used_internal_prev = mfx_fg4_extra[victim].eff_internal_prev;
     if (!fg4) {
         fprintf(stderr, "winmac_metal: MTL4FXFrameInterpolator creation failed (%lux%lu c=%lu d=%lu mv=%lu ui=%lu -> %lux%lu o=%lu)\n",
                 (unsigned long)in_w, (unsigned long)in_h, (unsigned long)color_fmt,
@@ -750,10 +813,19 @@ static BOOL present_mtl4_body_impl(
         if (has_snap && src && pipeline && fg_depth_r32f && fg_motion_snap) {
             NSUInteger in_w = snap_w, in_h = snap_h;
             NSUInteger out_w = src.width, out_h = src.height;
+            id<MTLFXFrameInterpolatableScaler> link_scaler = nil;
+            if (mtl4_fg_link_scaler_on() && mfx4_temporal && !fg_snap_from_pass
+                && mfx4_temporal_k.in_w == (u64)in_w && mfx4_temporal_k.in_h == (u64)in_h
+                && mfx4_temporal_k.out_w == (u64)out_w && mfx4_temporal_k.out_h == (u64)out_h) {
+                link_scaler = (id<MTLFXFrameInterpolatableScaler>)mfx4_temporal;
+            }
+            BOOL proj_possible = fg_project_enabled && !fg_project_failed;
+            int want_int_prev = (mtl4_fg_internal_prev_on() && split && !proj_possible) ? 1 : 0;
+            int use_int_prev = 0;
             id<MTL4FXFrameInterpolator> fg4 = (id<MTL4FXFrameInterpolator>)mtl4_get_frame_interpolator(
                 src.pixelFormat, MTLPixelFormatR32Float, fg_motion_snap.pixelFormat,
                 split ? src.pixelFormat : MTLPixelFormatInvalid, src.pixelFormat,
-                in_w, in_h, out_w, out_h);
+                in_w, in_h, out_w, out_h, link_scaler, want_int_prev, &use_int_prev);
             if (fg4) fg_ui_color_extra_usage |= fg4.colorTextureUsage;
             if (split && (!fg4 || (src.usage & fg4.uiTextureUsage) != fg4.uiTextureUsage
                           || (fg_curr_color.usage & fg4.colorTextureUsage) != fg4.colorTextureUsage
@@ -766,9 +838,11 @@ static BOOL present_mtl4_body_impl(
                             (unsigned long)fg_curr_color.usage, (unsigned long)(fg4 ? fg4.colorTextureUsage : 0));
                 });
                 split = NO;
+                use_int_prev = 0;
                 fg4 = (id<MTL4FXFrameInterpolator>)mtl4_get_frame_interpolator(
                     src.pixelFormat, MTLPixelFormatR32Float, fg_motion_snap.pixelFormat,
-                    MTLPixelFormatInvalid, src.pixelFormat, in_w, in_h, out_w, out_h);
+                    MTLPixelFormatInvalid, src.pixelFormat, in_w, in_h, out_w, out_h,
+                    link_scaler, 0, NULL);
                 if (fg4) fg_ui_color_extra_usage |= fg4.colorTextureUsage;
             }
             if (fg4
@@ -786,6 +860,7 @@ static BOOL present_mtl4_body_impl(
                 if (project) out_u |= MTLTextureUsageShaderWrite;
                 BOOL cut = project && (fg_snap_reset || fg_snap_dt > 0.180f
                     || (fg_prev_time_ns && now_ns() - fg_prev_time_ns > 180000000ull));
+                if (project) use_int_prev = 0;
                 int prev_matches = atomic_load_explicit(&fg_prev_ready, memory_order_acquire)
                     && fg_prev_split == split && !cut
                     && fg_prev_color != nil
@@ -928,7 +1003,7 @@ static BOOL present_mtl4_body_impl(
                             if (!projected) {
                                 fg_project_ready = NO;
                                 fg4.colorTexture = cur_c;
-                                fg4.prevColorTexture = prev_c;
+                                fg4.prevColorTexture = use_int_prev ? nil : prev_c;
                                 fg4.depthTexture = fg_depth_r32f;
                                 fg4.motionTexture = fg_motion_snap;
                                 // The cache keys on UI format. Unsplit entries never bind UI.
@@ -1198,7 +1273,7 @@ static BOOL present_mtl4_body_impl(
         [ienc setArgumentTable:at_f atStages:MTLRenderStageFragment];
         id<MTLRenderPipelineState> guard_pso = split ? fg_guard_split_pipeline : fg_guard_pipeline;
         id<MTLRenderPipelineState> edge_pso = split ? fg_edge_split_pipeline : fg_edge_pipeline;
-        if (guard_pso && !disp_reset_fg && !disp_settled && (!split || src)) {
+        if (guard_pso && disp_prev_c && !disp_reset_fg && !disp_settled && (!split || src)) {
             BOOL edge = edge_pso && disp_risky && !disp_projected && disp_depth_tex && disp_motion_tex;
             id<MTLRenderPipelineState> moved = split ? fg_moved_split_pipeline : fg_moved_pipeline;
             if (!disp_depth_tex || !disp_motion_tex) moved = nil;
