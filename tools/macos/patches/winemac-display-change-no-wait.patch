@@ -1,0 +1,100 @@
+win32u, winemac: a return to the title's window does not wait for explorer.exe.
+
+Each time a Wine process becomes the active app, winemac makes up a
+"displays changed" event, and whichever thread looks for driver events next
+handles it: it reads all displays and their modes again and sends
+WM_DISPLAYCHANGE to the desktop window with a plain SendMessage. That window
+belongs to explorer.exe, and the wait has no limit.
+
+GetAsyncKeyState looks for driver events. WinMac's input thread calls it with
+its input lock held, so the title's rumble call waited for that lock and the
+title's main thread for the rumble: no frame for 3 to 50 s, CPU and GPU idle,
+some seconds after coming back from other apps. Stacks taken in such a stop
+(macOS 27.2.1, M5 Pro, a 5K display beside the built-in one) had three of the
+title's threads in macdrv_displays_changed > send_message > wait_message_reply.
+
+With this patch the desktop window is notified without waiting, and an
+activation with the same displays, places and modes as the last one sends
+nothing. A real change is still told, and explorer.exe gets macOS's own
+notification of it as before.
+
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -4312,9 +4312,11 @@
+         return;
+     }
+ 
++    /* WinMac: tell the desktop window without waiting for its answer. It belongs to explorer.exe, and any
++     * thread that looks for driver events (GetAsyncKeyState does) can be the one that sends this. */
+     if (!broadcast)
+-        send_message( get_desktop_window(), WM_DISPLAYCHANGE, current_mode.dmBitsPerPel,
+-                      MAKELPARAM( current_mode.dmPelsWidth, current_mode.dmPelsHeight ) );
++        send_notify_message( get_desktop_window(), WM_DISPLAYCHANGE, current_mode.dmBitsPerPel,
++                             MAKELPARAM( current_mode.dmPelsWidth, current_mode.dmPelsHeight ), FALSE );
+     else
+     {
+         /* broadcast to all the windows as well if an application changed the display settings */
+--- a/dlls/winemac.drv/display.c
++++ b/dlls/winemac.drv/display.c
+@@ -1060,6 +1060,51 @@
+ done:
+     free(red);
+     return (err == kCGErrorSuccess);
++}
++
++/***********************************************************************
++ *              displays_differ_since_activation
++ *
++ * WinMac: whether the active displays, their places or their modes differ
++ * from what this process saw at its last activation (TRUE the first time).
++ */
++static BOOL displays_differ_since_activation(void)
++{
++    struct display_state
++    {
++        CGRect bounds;
++        double refresh;
++        UINT64 width, height, id;
++    };
++    static pthread_mutex_t state_mutex = PTHREAD_MUTEX_INITIALIZER;
++    static struct display_state last[16];
++    static uint32_t last_count;
++    struct display_state now[ARRAY_SIZE(last)];
++    CGDirectDisplayID ids[ARRAY_SIZE(last)];
++    uint32_t i, count;
++    BOOL differ;
++
++    if (CGGetActiveDisplayList(ARRAY_SIZE(ids), ids, &count) != kCGErrorSuccess) return TRUE;
++    memset(now, 0, sizeof(now));
++    for (i = 0; i < count; i++)
++    {
++        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(ids[i]);
++
++        if (!mode) return TRUE;
++        now[i].id = ids[i];
++        now[i].bounds = CGDisplayBounds(ids[i]);
++        now[i].width = CGDisplayModeGetPixelWidth(mode);
++        now[i].height = CGDisplayModeGetPixelHeight(mode);
++        now[i].refresh = CGDisplayModeGetRefreshRate(mode);
++        CGDisplayModeRelease(mode);
++    }
++
++    pthread_mutex_lock(&state_mutex);
++    differ = count != last_count || memcmp(now, last, sizeof(now));
++    memcpy(last, now, sizeof(now));
++    last_count = count;
++    pthread_mutex_unlock(&state_mutex);
++    return differ;
+ }
+ 
+ /***********************************************************************
+@@ -1071,6 +1116,9 @@
+ {
+     HWND hwnd = NtUserGetDesktopWindow();
+ 
++    /* WinMac: every activation comes with a synthesized change; one with the same displays has nothing to tell. */
++    if (event->displays_changed.activating && !displays_differ_since_activation()) return;
++
+     /* A system display change will get delivered to all GUI-attached threads,
+        so the desktop-window-owning thread will get it and all others should
+        ignore it.  A synthesized display change event due to activation

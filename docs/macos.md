@@ -691,6 +691,12 @@ With the patch a waiter spins 1024 times and then sleeps, 50 µs eight times and
 
 Wine's setupapi keeps its table of device ids without a lock. Both XInput modules enumerate from threads of their own, so when a controller first appeared one could read the table while the other was making it, and the game ended with `0xc0000005` in `setupapi.dll`. The patch puts a lock around the table. With 24 threads enumerating at once in a fresh process, 6 of 48 processes ended before and 0 of 48 after (M5 Pro, macOS 27.0.1).
 
+### `winemac-display-change-no-wait.patch`: coming back to the game does not freeze it
+
+Each time a Wine process becomes the active app, `winemac.drv` makes up a "displays changed" event. Whichever thread looks for driver events next handles it (`GetAsyncKeyState` looks for them too): it reads all displays and their modes again and sends `WM_DISPLAYCHANGE` to the desktop window, which belongs to `explorer.exe`, and waits for the answer without a limit. WinMac's input thread calls `GetAsyncKeyState` with its input lock held, so the title's rumble call waited for that lock and the title's main thread for the rumble. The picture stood still for 3 to 50 s with CPU and GPU idle, 3 to 16 s after a return from other apps.
+
+With the patch the desktop window is told without waiting for its answer, and an activation with the same displays, places and modes as the last one sends nothing. A real change is still sent, and `explorer.exe` gets macOS's own notification of it as before.
+
 ### `coreaudio-follow-default-output.patch`: sound follows the default output
 
 CrossOver's `winecoreaudio.drv` opens each playback stream on the output device that was the default when the stream started (`kAudioUnitSubType_HALOutput` pinned to that `AudioDeviceID`). Plugging in or taking out EarPods, connecting AirPods, or picking another output in Control Center then leaves the title playing to the old device, or to none, until it is restarted. With the patch a playback stream opened on the default device uses `kAudioUnitSubType_DefaultOutput`, which CoreAudio moves to the new default device and resamples on its own; the stream's latency, stream and volume queries ask the unit which device it is on now. `WINMAC_AUDIO_FOLLOW_DEFAULT=0` gives the pinned behaviour back.
@@ -758,9 +764,7 @@ starvation, not a count of audible glitches or CoreAudio underruns.
 
 ### Rebuilding after a patch changes
 
-`./setup.sh` compares a stamp of the patches with `target/wine-cx/.winmac-patches`. A Wine built before a patch was added or changed, or before SDL2 support, gets only its server, `ntdll.so` (ntdll's Unix library), `ntdll.dll`, `winebus.so` (the HID bus) and `winecoreaudio.so` (the CoreAudio driver) rebuilt and installed, which takes a few minutes, because `make install` would put Wine's own DLLs back over D3DMetal's, and D3DMetal replaces none of those five. A patch that changes anything outside `server/`, `dlls/ntdll/unix/`, `dlls/ntdll/sync.c` and `dlls/winecoreaudio.drv/coreaudio.c` needs a new Wine: remove `target/wine-cx` and run `./setup.sh` again.
-
-`./setup.sh` compares a stamp of the patches with `target/wine-cx/.winmac-patches`. A Wine built before a patch was added or changed, or before SDL2 support, gets only its server, `ntdll.so` (ntdll's Unix library), `winebus.so` (the HID bus), `winecoreaudio.so` (the CoreAudio driver) and `winemac.so` (the Mac driver) rebuilt and installed, which takes a few minutes, because `make install` would put Wine's own DLLs back over D3DMetal's, and D3DMetal replaces none of those five. A patch that changes anything outside `server/`, `dlls/ntdll/unix/`, `dlls/winecoreaudio.drv/coreaudio.c` and `dlls/winemac.drv/window.c` needs a new Wine: remove `target/wine-cx` and run `./setup.sh` again.
+`./setup.sh` compares a stamp of the patches with `target/wine-cx/.winmac-patches`. A Wine built before a patch was added or changed, or before SDL2 support, gets only its server, `ntdll.so` (ntdll's Unix library), `ntdll.dll`, `winebus.so` (the HID bus), `winecoreaudio.so` (the CoreAudio driver), `win32u.so`, `winemac.so` (the Mac driver), `mmdevapi.dll` and `setupapi.dll` rebuilt and installed, which takes a few minutes, because `make install` would put Wine's own DLLs back over D3DMetal's, and D3DMetal replaces none of these. A patch that changes anything outside `server/`, `dlls/ntdll/unix/`, `dlls/ntdll/sync.c`, `dlls/setupapi/`, `dlls/winecoreaudio.drv/coreaudio.c`, `dlls/mmdevapi/spatialaudio.c`, `dlls/win32u/sysparams.c` and the Mac driver's `window.c` and `display.c` needs a new Wine: remove `target/wine-cx` and run `./setup.sh` again.
 
 `tools/macos/patches-optional` holds patches applied only on request (`WINMAC_WINE_XBOX_BLE=1`, `WINMAC_WINE_GAME_MODE=1`, below).
 
