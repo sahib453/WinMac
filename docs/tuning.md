@@ -700,11 +700,23 @@ percentiles use the zero-based index `floor((n-1)*p)`.
 
 For each generated, rendered, next-generated sequence with valid timestamps,
 `generated_to_real_ms` and `real_to_generated_ms` give the two display gaps.
-`pair_imbalance_ms` measures their absolute difference. Inspect the tail of
-`display_ms` as well as the median. `interp_gpu_ms` covers the interpolation
+`pair_imbalance_ms` measures their absolute difference. To check whether the
+generated image sits halfway between two rendered ones (#197), use
+`generated_imbalance_ms`. It measures the absolute difference between the
+gaps before and after that generated image. For example, 41.7 ms followed by
+25 ms gives 16.7 ms. Only ordered triples from adjacent frames within the
+span count. Inspect the tail of `display_ms` as well as the median.
+
+`interp_gpu_ms` covers the interpolation
 command buffer including its final display pass. It excludes the earlier
 motion snapshot and scene capture. `projected` counts projected frames
-with valid GPU timing, so a fallback to MetalFX is visible in the report.
+with valid GPU timing. Compare it with `interp_gpu_ms.samples` for the
+fraction that used projection. `projection_switches` counts changes between
+projection and MetalFX on adjacent timed frames, even after the motion guard
+stops logging changes. `projected_run_frames` shows how many consecutive
+frames used projection at a time. A missing timing or a span boundary ends a
+run without counting a switch. These counters measure which path ran and
+cannot identify the reason for a fallback.
 
 `fg_us` and `real_us` measure drawable acquisition. `cb_us`, `rc_us` and
 `free_us` accumulate CPU time for command buffer commits, residency commits

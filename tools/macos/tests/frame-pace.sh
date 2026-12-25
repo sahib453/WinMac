@@ -94,6 +94,24 @@ gaps = pace["detail"](0,4,{}, {}, pairs)["metrics"]
 assert gaps["generated_to_real_ms"]["median"] == 15
 assert gaps["real_to_generated_ms"]["median"] == 35
 assert gaps["pair_imbalance_ms"]["samples"] == 1 and gaps["pair_imbalance_ms"]["median"] == 20
+assert gaps["generated_imbalance_ms"]["samples"] == 1
+assert gaps["generated_imbalance_ms"]["median"] == 16
+# Missing, zero and non-monotone timestamps cannot complete a triple.
+for bad in (0, 25, 80, 81):
+    broken = [dict(row, shown_ns=bad*1000000) if row["frame"] == 2 and row["fg"] else row for row in pairs]
+    assert pace["detail"](0,4,{}, {}, broken)["metrics"]["generated_imbalance_ms"] is None
+assert pace["detail"](1,4,{}, {}, pairs)["metrics"]["generated_imbalance_ms"] is None
+# Switches require consecutive timings. Neither a missing tick nor an
+# untimed tick may join two runs or count as a switch to MetalFX.
+ticks = {f: dict(frame=f, ns=f*1000000, ok=1, projected=v)
+         for f,v in [(1,0),(2,1),(3,1),(4,0),(5,1),(7,1),(9,0)]}
+ticks[8] = dict(frame=8, ns=8000000, ok=1)
+runs = pace["detail"](0,9,ticks,{},[])
+assert runs["projected"] == 4 and runs["projection_switches"] == 3
+assert runs["metrics"]["projected_run_frames"] == pace["distribution"]([2,1,1])
+partial_run = pace["detail"](2,4,ticks,{},[])
+assert partial_run["projected"] == 1 and partial_run["projection_switches"] == 1
+assert pace["detail"](0,1,ticks,{},[])["metrics"]["projected_run_frames"] is None
 assert abs(metrics["display_ms"]["median"]-25)<0.001
 assert metrics["pso_us"]["maximum"]==1100 and metrics["interval_ms"]["samples"]==1
 assert metrics["free_us"]["maximum"]==500 and metrics["free_us"]["median"]==250

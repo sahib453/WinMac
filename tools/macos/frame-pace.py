@@ -108,19 +108,42 @@ def detail(start, end, ticks, hitches, displays):
     # Use only complete consecutive pairs. A missing timestamp must never
     # join the rendered frame to an unrelated generated frame.
     times = {(row["frame"], row["fg"]): row["shown_ns"] for row in callbacks if row["shown_ns"]}
-    pairs = []
-    for (frame, fg), first in times.items():
+    pairs, generated_imbalance = [], []
+    for (frame, fg), generated in times.items():
         if not fg:
             continue
-        second = times.get((frame, 0), 0)
-        third = times.get((frame+1, 1), 0)
-        if first < second < third:
-            pairs.append(((second-first)/1e6, (third-second)/1e6))
+        previous_real = times.get((frame-1, 0), 0)
+        real = times.get((frame, 0), 0)
+        next_generated = times.get((frame+1, 1), 0)
+        # Each triple stands alone. The generated image can be measured
+        # even if the next generated image has no timestamp.
+        if 0 < previous_real < generated < real:
+            generated_imbalance.append(abs((generated-previous_real) - (real-generated))/1e6)
+        if generated < real < next_generated:
+            pairs.append(((real-generated)/1e6, (next_generated-real)/1e6))
     metrics["generated_to_real_ms"] = distribution(a for a, b in pairs)
     metrics["real_to_generated_ms"] = distribution(b for a, b in pairs)
     metrics["pair_imbalance_ms"] = distribution(abs(a-b) for a, b in pairs)
+    metrics["generated_imbalance_ms"] = distribution(generated_imbalance)
+    # Count observed projection runs even after the guard stops logging
+    # changes. Missing GPU timings break a run without implying a switch.
+    runs = []
+    switches = 0
+    for row in records:
+        if "projected" not in row:
+            continue
+        frame = row["frame"]
+        prior = ticks.get(frame-1, {}).get("projected") if frame-1 > start else None
+        if prior is not None and row["projected"] != prior:
+            switches += 1
+        if row["projected"]:
+            if prior:
+                runs[-1] += 1
+            else:
+                runs.append(1)
+    metrics["projected_run_frames"] = distribution(runs)
     timed = [row for row in records if "interval_ms" in row]
-    return dict(projected=sum(row.get("projected", 0) for row in records),
+    return dict(projected=sum(runs), projection_switches=switches,
                 ticks=len(records), failed_drawables=sum(not row["ok"] for row in records),
                 intervals_over_50ms=sum(row["interval_ms"] > 50 for row in timed) if timed else None,
                 intervals_over_100ms=sum(row["interval_ms"] > 100 for row in timed) if timed else None,
