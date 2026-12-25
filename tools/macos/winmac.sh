@@ -27,6 +27,7 @@ if [ -z "${WINMAC_REVISION:-}" ] && [ -e "$ROOT/.git" ]; then
 fi
 TARGET=x86_64-pc-windows-gnullvm
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
+cx_prefix=
 if [ -z "${WINE:-}" ]; then
     if [ "${WINMAC_WINE_ARM64:-0}" = 1 ]; then
         for cand in "$ROOT/target/wine-arm64/bin/wine" "$HOME/Library/Caches/winmac-macos-arm64/target/wine-arm64/bin/wine"; do
@@ -38,11 +39,26 @@ if [ -z "${WINE:-}" ]; then
             exit 1
         fi
     else
-        WINE="$ROOT/target/wine-cx/bin/wine"
-        [ -x "$WINE" ] || WINE="$HOME/Library/Caches/winmac-macos/target/wine-cx/bin/wine"
+        cx_prefix="$ROOT/target/wine-cx"
+        if [ ! -f "$cx_prefix/bin/wine" ] || [ ! -x "$cx_prefix/bin/wine" ]; then
+            cache="$HOME/Library/Caches/winmac-macos/target"
+            if [ -L "$cache" ] && [ ! -d "$cache" ]; then
+                echo "Wine cache link unavailable: $cache -> $(readlink "$cache")" >&2
+                echo "Reconnect the drive or run ./setup.sh from this checkout to refresh the link." >&2
+                exit 1
+            fi
+            cx_prefix="$cache/wine-cx"
+        fi
+        WINE="$cx_prefix/bin/wine"
     fi
 fi
-[ -x "$WINE" ] || { echo "no Wine at $WINE: run tools/macos/build-crossover-wine.sh (or tools/macos/setup-arm64.sh for ARM64) first" >&2; exit 1; }
+[ -f "$WINE" ] && [ -x "$WINE" ] || {
+    echo "No executable Wine at $WINE. Check WINE or run ./setup.sh for the default installation." >&2
+    if [ "${WINMAC_WINE_ARM64:-0}" = 1 ]; then
+        echo "Run tools/macos/setup-arm64.sh first, or unset WINMAC_WINE_ARM64 to run with Rosetta 2." >&2
+    fi
+    exit 1
+}
 WINE_IS_ARM64=0
 if file -bL "$WINE" 2>/dev/null | head -n 1 | grep -q 'arm64'; then
     WINE_IS_ARM64=1
@@ -51,6 +67,19 @@ if [ "${WINMAC_WINE_ARM64:-0}" = 1 ] && [ "$WINE_IS_ARM64" = 0 ]; then
     echo "WINMAC_WINE_ARM64=1 requested, but $WINE is not an arm64 Wine binary." >&2
     echo "Unset WINE (and run tools/macos/setup-arm64.sh) or unset WINMAC_WINE_ARM64 to run with Rosetta 2." >&2
     exit 1
+fi
+if [ -n "$cx_prefix" ] && [ "$WINE_IS_ARM64" = 0 ]; then
+    # setup.sh stamps its x86_64 CrossOver build, but the stamp can outlive
+    # the library Wine needs before it can even start winmac.exe.
+    stamp="$cx_prefix/.winmac-patches"
+    ntdll="$cx_prefix/lib/wine/x86_64-unix/ntdll.so"
+    if [ -f "$stamp" ] &&
+       ! { [ -f "$ntdll" ] && [ -r "$ntdll" ] && [ -s "$ntdll" ]; }; then
+        echo "Incomplete Wine installation: $ntdll is missing, unreadable or empty." >&2
+        echo "Check the drive and links. If the library needs repair, move $stamp aside" >&2
+        echo "and run ./setup.sh in the checkout that owns this Wine installation." >&2
+        exit 1
+    fi
 fi
 SDK_DIR="${WINMAC_ARM64EC_SDK:-$HOME/Library/Caches/winmac-macos-arm64/arm64ec-sdk}"
 if [ -z "${WINMAC_ARM64EC+x}" ] && [ "$WINE_IS_ARM64" = 1 ] \
