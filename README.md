@@ -259,6 +259,12 @@ If you see new GPU errors, crashes at start, flickering or wrong colours, add th
 - Flicker, missing shadows or reflections: `WINMAC_METAL_BARRIER_FILTER=0 WINMAC_METAL_SCOPED_BARRIERS=0 WINMAC_METAL_SERIAL_COMPUTE=1`.
 - Wrong colours, black spots or NaN-looking pixels: `WINMAC_DXIL_FAST_MATH=0 WINMAC_FAST_LEGACY_MUL=0 WINMAC_FAST_MATH=0`.
 
+### A wired Xbox pad appears on USB but gives no input
+
+**Applies to Apple family 9. Tested on M3 Max only.** With native Metal, select **Controls → Wired Xbox input
+→ Known vendors** and press A after launch. The [USB reader](docs/macos.md#wired-xbox-input) is off by default.
+The HyperX Clutch Gladiate (`03f0:08b6`) is the only model verified in play. Other wired GIP pads may work.
+
 ### A MacBook screen with no black bars, and Series X defaults (v0.1.14)
 
 **Applies to:** every Apple family. Played on family 10 (M5 Pro) only; not checked on families 7, 8 and 9.

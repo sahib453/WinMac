@@ -205,13 +205,26 @@ fn off_rest(pad: &PadState) -> bool {
         pad.left_y, pad.right_x, pad.right_y].iter().any(|v| v.abs() > MENU_REST)
 }
 
+// Wine has connection zero. The two native readers can issue the same ID.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct NativePad {
+    connection: u64,
+    wired: bool,
+}
+
+impl NativePad {
+    fn sony_connection(self) -> u64 {
+        if self.wired { 0 } else { self.connection }
+    }
+}
+
 /// The panel always consumes its closing poll. On a native connection, mask only
 /// controls held through the close, per device. A missing release can
 /// never stall other keys, axes, or players. Never resume held throttle.
 #[derive(Default)]
 struct MenuRelease {
     taken: bool,
-    connection: u64,
+    connection: NativePad,
     pads: [HeldControls; PADS],
     mouse: HeldControls,
     keys: Vec<u8>,
@@ -256,7 +269,7 @@ impl HeldControls {
 }
 
 impl MenuRelease {
-    fn filter(&mut self, taken: bool, connection: u64, pads: &mut [Option<PadState>; PADS],
+    fn filter(&mut self, taken: bool, connection: NativePad, pads: &mut [Option<PadState>; PADS],
               keys: &mut Vec<KeyState>, mouse: &mut PadState) {
         self.taken = taken;
         // A native pad can replace Wine in slot zero without an empty poll.
@@ -557,7 +570,7 @@ fn take_motion() -> (f32, f32) {
 
 /// Host input, or a fake in tests.
 trait Source: Send {
-    fn native_connection(&self) -> u64 { 0 }
+    fn native_connection(&self) -> NativePad { NativePad::default() }
     /// The pad in host slot `slot`, `None` when the slot is empty.
     fn pad(&mut self, slot: usize) -> Option<PadState>;
     /// Keys held down; none while the title's window lacks focus.
@@ -1012,14 +1025,14 @@ impl Hub {
             if dualsense::enabled() {
                 winmac_gpu::dualsense::menu_active(taken);
             }
-            winmac_loader::ps5_rumble::set_active(connection != 0);
+            winmac_loader::ps5_rumble::set_active(connection.sony_connection() != 0);
         }
         let events = {
             let mut state = self.state();
             // Keep Wine's original all-controls-at-rest barrier. A device
             // switch must never transfer that barrier to a replacement pad.
             let release = &state.menu_release;
-            let waiting = connection == 0 && release.connection == 0 && release.taken
+            let waiting = connection == NativePad::default() && release.connection == connection && release.taken
                 && (!keys.is_empty() || pads.iter().flatten().any(off_rest));
             let taken = taken || waiting;
             let scripted: &[KeyState] = if taken { &[] } else { &scripted };
@@ -1045,7 +1058,7 @@ impl Hub {
                 for pad in pads.iter_mut().flatten() {
                     *pad = sticks::shape_pad(*pad, || true);
                 }
-                state.prompts.poll(pads, &keys, mouse, connection, &script_keys);
+                state.prompts.poll(pads, &keys, mouse, connection.sony_connection(), &script_keys);
             }
             state.poll(&self.devices, self.one_pad, pads, keys, &script_keys, mouse, scripted)
         };
@@ -2687,7 +2700,7 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
-        native: dualsense::NativePad,
+        native: NativePad,
         /// macOS port: `WINMAC_INPUT_REFOCUS`.
         refocus: super::mac::Refocus,
         /// macOS port: `WINMAC_INPUT_WATCH`.
@@ -2712,7 +2725,7 @@ mod host {
     }
 
     impl Source for Host {
-        fn native_connection(&self) -> u64 { self.native.connection }
+        fn native_connection(&self) -> NativePad { self.native }
 
         fn trigger_motors(&self) -> bool {
             dualsense::enabled() && dualsense::feedback_enabled()
@@ -2723,15 +2736,25 @@ mod host {
             if !host_pads_enabled() {
                 return self.rearm.pad(slot, Some(None), t);
             }
-            if dualsense::enabled() {
-                let before = self.native.connection;
-                let route = self.native.pad(slot, winmac_gpu::dualsense::poll);
-                if before != self.native.connection {
+            let wired = winmac_gpu::dualsense::WiredMode::selected();
+            if dualsense::enabled() || wired.is_some() {
+                let before = self.native;
+                let route = self.native.route(
+                    slot,
+                    || dualsense::enabled().then(winmac_gpu::dualsense::poll).flatten(),
+                    || wired.and_then(|mode| mode.poll()),
+                );
+                if before != self.native {
                     self.empty_until.fill(None);
                     if self.native.connection != 0 && let Some(xinput) = XINPUT.get() {
                         xinput.shared.suspend_for_native();
                     }
-                    tracing::info!(connection = self.native.connection, "DualSense route (0 = Wine)");
+                    let route = match (self.native.connection, self.native.wired) {
+                        (0, _) => "Wine",
+                        (_, true) => "wired GIP",
+                        _ => "DualSense",
+                    };
+                    tracing::info!(connection = self.native.connection, route, "controller input route");
                 }
                 match route {
                     dualsense::Route::Wine => {}
@@ -2850,7 +2873,7 @@ mod host {
             self.watch.rumble(slot, low, high, t);
             if self.native.connection != 0 {
                 // Never write to Wine's duplicate of the native pad.
-                if slot == 0 && dualsense::feedback_enabled() {
+                if slot == 0 && !self.native.wired && dualsense::feedback_enabled() {
                     winmac_gpu::dualsense::feedback(self.native.connection, levels);
                 }
                 return;
@@ -3002,7 +3025,7 @@ mod tests {
     #[derive(Default)]
     struct FakeHost {
         trigger_motors: bool,
-        connection: u64,
+        connection: NativePad,
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         scripted: Vec<KeyState>,
@@ -3012,7 +3035,7 @@ mod tests {
     struct Fake(Arc<Mutex<FakeHost>>);
 
     impl Source for Fake {
-        fn native_connection(&self) -> u64 {
+        fn native_connection(&self) -> NativePad {
             self.0.lock().unwrap().connection
         }
         fn trigger_motors(&self) -> bool {
@@ -3077,6 +3100,7 @@ mod tests {
     #[test]
     fn f10_release_is_per_button_trigger_key_and_slot() {
         let key = |virtual_key| KeyState { virtual_key, ..KeyState::default() };
+        let wine = NativePad::default();
         for close in [B, VIEW | MENU, 0] {
             let mut recovery = MenuRelease::default();
             let mut mouse = PadState::default();
@@ -3085,31 +3109,31 @@ mod tests {
             let pad = PadState { buttons: close, right_trigger: 0.35, left_x: 0.35, ..PadState::default() };
             pads[0] = Some(pad);
             assert_ne!(menu_actions(&pads, &keys) & crate::settings::TOGGLE, 0);
-            recovery.filter(true, 0, &mut pads, &mut keys, &mut mouse);
+            recovery.filter(true, wine, &mut pads, &mut keys, &mut mouse);
             assert!(keys.is_empty());
             assert_eq!(pads[0], Some(PadState::default()));
             for _ in 0..500 {
                 keys = vec![key(0x79), key(b'W')];
                 pads[0] = Some(PadState { buttons: (close & !MENU) | A, left_trigger: 0.8, ..pad });
                 pads[1] = Some(pad);
-                recovery.filter(false, 0, &mut pads, &mut keys, &mut mouse);
+                recovery.filter(false, wine, &mut pads, &mut keys, &mut mouse);
                 assert_eq!(keys, [key(b'W')]);
                 assert_eq!(pads[1], Some(pad));
                 let p = pads[0].unwrap();
                 assert_eq!((p.left_x, p.left_trigger, p.right_trigger, p.buttons), (0., 0.8, 0., A));
             }
             pads[0] = Some(PadState::default());
-            recovery.filter(false, 0, &mut pads, &mut keys, &mut mouse);
+            recovery.filter(false, wine, &mut pads, &mut keys, &mut mouse);
             pads[0] = Some(pad);
             keys = vec![key(0x79)];
-            recovery.filter(false, 0, &mut pads, &mut keys, &mut mouse);
+            recovery.filter(false, wine, &mut pads, &mut keys, &mut mouse);
             assert_eq!(pads[0], Some(pad));
             assert_eq!(keys, [key(0x79)]);
-            recovery.filter(true, 0, &mut pads, &mut keys, &mut mouse);
+            recovery.filter(true, wine, &mut pads, &mut keys, &mut mouse);
             pads[0] = None;
-            recovery.filter(false, 0, &mut pads, &mut keys, &mut mouse);
+            recovery.filter(false, wine, &mut pads, &mut keys, &mut mouse);
             pads[0] = Some(pad);
-            recovery.filter(false, 0, &mut pads, &mut keys, &mut mouse);
+            recovery.filter(false, wine, &mut pads, &mut keys, &mut mouse);
             assert_eq!(pads[0], Some(pad));
         }
     }
@@ -3117,7 +3141,13 @@ mod tests {
     #[test]
     fn f10_replacement_pad_does_not_inherit_held_controls() {
         let held = PadState { buttons: B, right_trigger: 0.8, ..PadState::default() };
-        for (first, next) in [(0, 5), (5, 0), (5, 6)] {
+        let wine = NativePad::default();
+        let sony = NativePad { connection: 5, wired: false };
+        let usb = NativePad { connection: 5, wired: true };
+        for (first, next) in [
+            (wine, sony), (sony, wine), (sony, NativePad { connection: 6, ..sony }),
+            (wine, usb), (usb, wine), (usb, sony), (sony, usb),
+        ] {
             let mut recovery = MenuRelease::default();
             let mut pads = [None; PADS];
             let mut keys = vec![key(0x79)];
@@ -3685,7 +3715,7 @@ mod tests {
     #[test]
     fn f10_clears_keyboard_steering_until_a_fresh_press() {
         let (hub, host) = fake_with(true);
-        host.lock().unwrap().connection = 1;
+        host.lock().unwrap().connection = NativePad { connection: 1, wired: false };
         let read = || {
             let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
             let sample = pad(r);
@@ -3714,10 +3744,31 @@ mod tests {
     }
 
     #[test]
+    fn wired_takeover_drops_the_previous_pads_unread_tap() {
+        let wine = NativePad::default();
+        let usb = NativePad { connection: 1, wired: true };
+        let sony = NativePad { connection: 1, wired: false };
+        for (first, next) in [(wine, usb), (usb, wine), (sony, usb), (usb, sony)] {
+            let (hub, host) = fake_with(true);
+            hub.state().mac = mac::latch_for_tests(u64::MAX);
+            for (connection, buttons) in [(first, X), (next, A)] {
+                let mut h = host.lock().unwrap();
+                h.connection = connection;
+                h.pads[0] = Some(PadState { buttons, ..PadState::default() });
+                drop(h);
+                hub.poll_with_menu(|_| false);
+            }
+            let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+            assert_eq!(pad(r).buttons, A);
+            release(r);
+        }
+    }
+
+    #[test]
     fn f10_clears_unread_input_and_releases_a_latched_neutral_reading() {
         for one in [true, false] {
             let (hub, host) = fake_with(one);
-            host.lock().unwrap().connection = 1;
+            host.lock().unwrap().connection = NativePad { connection: 1, wired: false };
             let device = if one { FALLBACK } else { 0 };
             // A hand-out will be held across the next poll regardless of machine speed.
             hub.state().mac = mac::latch_for_tests(u64::MAX);
