@@ -1,0 +1,58 @@
+wineserver: run ahead of the clients that wait for it.
+
+One thread answers every request, and the thread that made one waits for the
+answer. macOS runs that thread at rank 31, but apply_thread_priority() ranks
+the clients' threads from 0 to 63 by their Windows priorities: those above
+NORMAL in any process, and NORMAL itself in one above normal, go first. While
+they fill the cores, a request can wait until one of them gives its core up.
+The title asks HIGHEST for its 13 job threads, which is 49 with
+WINMAC_PROCESS_PRIORITY=1.
+
+With WINMAC_SERVER_PRIORITY=1 the thread has rank 63, the highest that is not
+real-time, as msync gives the thread that carries its messages. It sleeps
+between requests. Unset or 0, it stays as it was.
+
+On a MacBook Air M5, making and closing an event (two requests) beside 14 busy
+threads takes 18 us in the median either way, but about one in a hundred waited
+50 to 100 ms: 1.1 to 5.3 ms on average with the busy threads at HIGHEST in a
+process above normal, 0.6 to 1.1 ms with them at BELOW_NORMAL. With the switch
+it is 19 us on average and 70 us at most. With nothing else running it took
+46 us both ways.
+
+Like Wine, this patch is under the LGPL 2.1 or later. Applied by
+tools/macos/build-crossover-wine.sh.
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -272,10 +272,32 @@
+ 
+ #elif defined(__APPLE__)
+ static unsigned int mach_ticks_per_second;
++
++/* WinMac: one thread answers every request, and the thread that made one waits for it. macOS runs it at
++ * rank 31, but apply_thread_priority() ranks the clients' threads from 0 to 63, so those above NORMAL in
++ * any process, and NORMAL itself in one above normal, go first. While they fill the cores, a request can
++ * wait until one of them gives its core up. With WINMAC_SERVER_PRIORITY=1 it has the highest rank that is not
++ * real-time, as msync's message thread has; it sleeps between requests. */
++static void run_ahead_of_clients(void)
++{
++    const char *env = getenv( "WINMAC_SERVER_PRIORITY" );
++    struct thread_extended_policy extended = { .timeshare = 0 };
++    struct thread_precedence_policy precedence = { .importance = 63 };
++    mach_port_t self;
++
++    if (!env || strcmp( env, "1" )) return;
++    self = mach_thread_self();
++    thread_policy_set( self, THREAD_EXTENDED_POLICY, (thread_policy_t)&extended,
++                       THREAD_EXTENDED_POLICY_COUNT );
++    thread_policy_set( self, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&precedence,
++                       THREAD_PRECEDENCE_POLICY_COUNT );
++    mach_port_deallocate( mach_task_self(), self );
++}
+ 
+ void init_threading(void)
+ {
+     struct mach_timebase_info tb_info;
++    run_ahead_of_clients();
+     if (mach_timebase_info( &tb_info ) == KERN_SUCCESS)
+     {
+         mach_ticks_per_second = (tb_info.denom * 1000000000U) / tb_info.numer;
