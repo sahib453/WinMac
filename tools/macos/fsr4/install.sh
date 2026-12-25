@@ -10,8 +10,9 @@
 # This script moves it to v4.7 when it is run again, and changes nothing until every step before the bridge is
 # done. WINMAC_FSR4_PORT=3.2 keeps (or installs) the v3.2 release instead.
 # Safe to run again: a folder that is there already is kept, and only what is missing is made.
-# Needs macOS 26 or newer, Xcode's Metal toolchain (xcodebuild -downloadComponent MetalToolchain), Python 3, Rosetta
-# and the Windows compiler setup.sh installs. Nothing here is from the game. The model data is AMD's, as that
+# Needs macOS 26 or newer, Python 3, Rosetta, Xcode's Metal toolchain for the full models (xcodebuild -downloadComponent
+# MetalToolchain; without it macOS's own Metal compiler makes the Lite ones, metal-shim.swift) and the Windows compiler
+# setup.sh installs. Nothing here is from the game. The model data is AMD's, as that
 # release distributes it: check its terms for your use.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -45,7 +46,21 @@ if [ -z "$arm64_cc" ]; then
     done
 fi
 
-xcrun -f metal >/dev/null 2>&1 || { echo "fsr4: Xcode's Metal toolchain is missing: xcodebuild -downloadComponent MetalToolchain" >&2; exit 1; }
+# xcrun keeps where it last found a tool, the stand-ins below included: forget that before asking and on the way out,
+# so neither this check nor anything run later takes a stand-in for Xcode's metal.
+xcrun --kill-cache >/dev/null 2>&1 || true
+trap 'xcrun --kill-cache >/dev/null 2>&1 || true' EXIT
+noxcode=0
+if ! xcrun -f metal >/dev/null 2>&1; then
+    # Without Xcode's Metal toolchain, stand-ins on the Metal compiler macOS carries (metal-shim.swift) make the Lite
+    # graphs. The full models need compiler options only Xcode's metal has, so they are left out: MetalFX temporal
+    # upscales if one of them is chosen.
+    echo "fsr4: no Xcode Metal toolchain: macOS's own Metal compiler makes the Lite models (not the full ones)"
+    sh "$here/metal-shim.sh" "$repo/target/metal-shim"
+    PATH="$repo/target/metal-shim:$PATH"
+    export PATH
+    noxcode=1
+fi
 if [ ! -x "$cc" ] && [ ! -x "$arm64_cc" ]; then
     echo "fsr4: no Windows compiler at $cc: run ./setup.sh or tools/macos/setup-arm64.sh first (or set WINDOWS_CC)" >&2
     exit 1
@@ -66,7 +81,7 @@ if [ -d "$root/src" ]; then
     fi
 else
     tmp=$(mktemp -d)
-    trap 'rm -rf "$tmp"' EXIT
+    trap 'rm -rf "$tmp"; xcrun --kill-cache >/dev/null 2>&1 || true' EXIT
     echo "fsr4: downloading the port's v$port release ($size MB) into $root"
     curl -fL --retry 3 -o "$tmp/fsr4.zip" "$url"
     [ "$(shasum -a 256 "$tmp/fsr4.zip" | cut -d' ' -f1)" = "$sha" ] || { echo "fsr4: the download does not match its checksum" >&2; exit 1; }
@@ -88,6 +103,7 @@ for ae in 0 1; do
             --depth-inverted 1 --low-res-mv 1 --jittered-mv 0 --colorspace 0 --auto-exposure "$ae" --optimize 1 \
             --ultra-performance 0 --external-post-cnb 1 --lossy 0 --pixelization-fix "$fix" >/dev/null
     done
+    if [ "$noxcode" = 1 ]; then continue; fi
     for profile in exact-fast exact lossy; do
         python3 -B "$tools411/compile_fsr411.py" --root "$root" --builddir "$root/build" --res 1080 \
             --depth-inverted 1 --low-res-mv 1 --jittered-mv 0 --colorspace 0 --auto-exposure "$ae" --optimize 1 \
@@ -123,6 +139,9 @@ if [ -f tools/fsr412/rg_heads_weights.py ] && [ -f src/fsr41x/fsr41x_reduced_gri
             --output "$root/build/rg_heads_${model}_normal.bin" --root "$root" >/dev/null
     done
     modes="$modes lite-rg full-rg"
+fi
+if [ "$noxcode" = 1 ]; then
+    case " $modes " in *" lite-rg "*) modes="lite lite-pixfix lite-rg" ;; *) modes="lite lite-pixfix" ;; esac
 fi
 
 cd "$repo"
