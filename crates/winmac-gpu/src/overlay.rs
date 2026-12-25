@@ -262,11 +262,12 @@ fn panel_scale_override() -> Option<u32> {
 }
 
 /// The largest whole scale at which the menu's panel fits the output, from
-/// `WINMAC_PANEL_SCALE` (when set) or one for each 1080 rows of it; 0 if it
-/// does not fit at 1.
+/// `WINMAC_PANEL_SCALE` (when set) or its height in 1080s, rounded to the
+/// nearest (a window on a Retina display is often a little under 2160 pixels
+/// high); 0 if it does not fit at 1.
 fn scale(panel: &Panel, width: u32, height: u32) -> u32 {
     let (w, h) = size(panel, &Look::menu(1));
-    let mut s = panel_scale_override().unwrap_or_else(|| (height / 1080).max(1));
+    let mut s = panel_scale_override().unwrap_or_else(|| ((height + 540) / 1080).max(1));
     while s > 0 && (w * s > width || h * s > height) {
         s -= 1;
     }
@@ -616,5 +617,32 @@ pub(crate) mod mac {
         }
         SENT.store(any, Ordering::Release);
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_menu_takes_the_nearest_whole_scale_that_fits() {
+        // As wide and high as the settings menu, about 950 x 660 pixels.
+        let row = Row { band: Band::Plain, spans: Vec::new() };
+        let menu = Panel { columns: 76, rows: vec![row; 24] };
+        assert_eq!(size(&menu, &Look::menu(1)), (952, 664));
+        for (output, want) in [
+            ((1280, 720), 1),
+            ((1920, 1080), 1),
+            ((2560, 1440), 1),
+            // 1920x1080 in a window on a Retina display.
+            ((3824, 2092), 2),
+            ((3456, 2234), 2),
+            ((3840, 2160), 2),
+            // Two would fit the height, not the width.
+            ((1800, 2160), 1),
+            ((900, 600), 0),
+        ] {
+            assert_eq!(scale(&menu, output.0, output.1), want, "{output:?}");
+        }
     }
 }

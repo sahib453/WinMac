@@ -5,8 +5,8 @@
 //!
 //! When the title outputs below `3840x2160`, its Scaleform UI (`SM_NoScale` +
 //! `Align_TopLeft` + hardcoded `Viewport::Scale = 1.0`) renders oversized
-//! because layout coordinates are authored for `3840x2160`. This 14-site atomic
-//! in-place x86-64 guest patch:
+//! because layout coordinates are authored for `3840x2160`. This atomic in-place
+//! x86-64 guest patch:
 //!
 //! 1. Keeps UI layout queries on the global UI resolution provider returning
 //!    virtual `3840x2160` (`ui_res_w`, `ui_res_h`, `ui_res_wh`).
@@ -19,6 +19,11 @@
 //!    `map_px_to_norm`, `map_set_cursor_px`, `map_hit_region_px`) between
 //!    virtual `3840x2160` UI coordinates and physical `width x height` map
 //!    coordinates.
+//! 5. Lowers the smallest scale of the pause map's icons to `width / 3840` of the
+//!    title's own (`map_icon_min`). The title scales them by the map window's
+//!    height over the zoom, but never under 0.8. The window has the physical
+//!    size, so below 4K that limit held them at up to twice their share of the
+//!    screen.
 //!
 //! Because every site is pure in-place x86-64 guest code with no host detours,
 //! it works identically under both Rosetta (`x86_64`) and native ARM64/ARM64EC
@@ -35,12 +40,16 @@ pub const VIRTUAL_H: u32 = 2160;
 const SF_VP_TRAMP_LEN: usize = 108;
 const MAP_HIT_TRAMP_LEN: usize = 24;
 const MAP_PX_TO_NORM_MIN: usize = 34;
+const MAP_ICON_TRAMP_LEN: usize = 37;
+/// Hash of the pause map's name, and where a map object keeps the hash of its own.
+const PAUSE_MAP_NAME: u32 = 0x0d90_a8d1;
+const MAP_NAME: u32 = 0x1_ae10;
 
 /// A site to patch: image RVA, expected original bytes, and replacement bytes
 /// (same length).
 pub type Site = (u32, Vec<u8>, Vec<u8>);
 
-/// Image offsets and expected pre-patch bytes for all 14 virtual-4K UI sites.
+/// Image offsets and expected pre-patch bytes for every virtual-4K UI site.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Table {
     pub ui_res_w: (u32, Vec<u8>),
@@ -57,7 +66,16 @@ pub struct Table {
     pub map_px_to_norm: (u32, Vec<u8>),
     pub map_set_cursor_px: (u32, Vec<u8>),
     pub map_hit_region_px: (u32, Vec<u8>),
+    /// `None` (a title profile without it) leaves the pause map's icons at their 4K size limit.
+    pub map_icon_min: Option<MapIconMin>,
     pub map_norm_to_world: u32,
+}
+
+/// Where a map's icon scale (`xmm0`) gets its lower limit, with the map in `rcx`, and free room for the replacement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapIconMin {
+    pub call: (u32, Vec<u8>),
+    pub tramp: (u32, Vec<u8>),
 }
 
 /// Built-in table for the supported title build, overridden by `[virtual_ui]`
@@ -116,6 +134,11 @@ pub fn built_in() -> Table {
                 0xc5, 0xf8, 0x29, 0x02, 0xe8, 0x06, 0x00, 0x00, 0x00, 0x90, 0x48, 0x83, 0xc4, 0x38, 0xc3,
             ],
         ),
+        map_icon_min: Some(MapIconMin {
+            call: (0x056f_331b, vec![0xc5, 0xfa, 0x5f, 0x05, 0x69, 0x3c, 0x8d, 0x00]),
+            // The zeros that end the last page of the title's code, past `resolution::over_ultrawide`'s.
+            tramp: (0x05f4_0fd0, vec![0; MAP_ICON_TRAMP_LEN]),
+        }),
         map_norm_to_world: 0x02a7_eb40,
     }
 }
@@ -123,6 +146,12 @@ pub fn built_in() -> Table {
 /// The `rel32` from the end of an instruction at image offset `next` to `to`.
 fn rel(to: u32, next: u32) -> [u8; 4] {
     to.wrapping_sub(next).to_le_bytes()
+}
+
+/// Where the `rel32` that ends at `end` in `code` (at image offset `rva`) points.
+fn target(rva: u32, code: &[u8], end: usize) -> u32 {
+    let disp = u32::from_le_bytes([code[end - 4], code[end - 3], code[end - 2], code[end - 1]]);
+    rva.wrapping_add(end as u32).wrapping_add(disp)
 }
 
 /// Whether the virtual-4K UI is wanted at a non-4K `output`: `WINMAC_VIRTUAL_4K_UI` decides when it is `1` or
@@ -209,6 +238,15 @@ pub fn fits(table: &Table) -> Result<(), &'static str> {
         && table.map_hit_region_px.1[31] == 0xc3)
     {
         return Err("map_hit_region_px is not the expected 32-byte forwarding thunk");
+    }
+    if let Some(m) = &table.map_icon_min {
+        if !(m.call.1.len() == 8 && m.call.1[0..4] == [0xc5, 0xfa, 0x5f, 0x05]) {
+            return Err("map_icon_min.call is not `vmaxss xmm0, xmm0, [rip+disp32]`");
+        }
+        let room = &m.tramp.1;
+        if room.len() < MAP_ICON_TRAMP_LEN || !(room.iter().all(|&b| b == 0xcc) || room.iter().all(|&b| b == 0)) {
+            return Err("map_icon_min.tramp is not 37 or more int3 or zero bytes");
+        }
     }
     Ok(())
 }
@@ -298,7 +336,26 @@ fn map_px_scale_thunk_code(width: u32) -> Vec<u8> {
     c
 }
 
-/// Builds all 14 sites with replacement bytes for physical `width` x `height`.
+/// The lower limit of a map's icon scale: the title's own (at image offset `min`), times `width / 3840` for the pause
+/// map only, as the other maps' windows do not follow the output size. The title writes `xmm1` right after the call.
+fn map_icon_tramp_code(rva: u32, min: u32, width: u32, len: usize) -> Vec<u8> {
+    let down: f32 = width as f32 / VIRTUAL_W as f32;
+    let mut c = Vec::with_capacity(len);
+    c.extend([0xc5, 0xfa, 0x10, 0x0d]); // vmovss xmm1, [min]
+    c.extend(rel(min, rva + 8));
+    c.extend([0x81, 0xb9]); // cmp dword [rcx+MAP_NAME], PAUSE_MAP_NAME
+    c.extend(MAP_NAME.to_le_bytes());
+    c.extend(PAUSE_MAP_NAME.to_le_bytes());
+    c.extend([0x75, 0x08]); // jne past the next instruction
+    c.extend([0xc5, 0xf2, 0x59, 0x0d, 0x05, 0x00, 0x00, 0x00]); // vmulss xmm1, xmm1, [down]
+    c.extend([0xc5, 0xfa, 0x5f, 0xc1]); // vmaxss xmm0, xmm0, xmm1
+    c.push(0xc3); // ret
+    c.extend(down.to_bits().to_le_bytes());
+    c.resize(len, 0xcc);
+    c
+}
+
+/// Builds every site with replacement bytes for physical `width` x `height`.
 pub fn sites(table: &Table, width: u32, height: u32) -> Result<Vec<Site>, &'static str> {
     fits(table)?;
     if width == 0 || height == 0 || (width, height) == (VIRTUAL_W, VIRTUAL_H) {
@@ -337,7 +394,7 @@ pub fn sites(table: &Table, width: u32, height: u32) -> Result<Vec<Site>, &'stat
     let map_px_to_norm = map_px_to_norm_code(width, height, table.map_px_to_norm.1.len());
     let map_thunk = map_px_scale_thunk_code(width);
 
-    Ok(vec![
+    let mut out = vec![
         (table.ui_res_w.0, table.ui_res_w.1.clone(), ui_res_w),
         (table.ui_res_h.0, table.ui_res_h.1.clone(), ui_res_h),
         (table.ui_res_wh.0, table.ui_res_wh.1.clone(), ui_res_wh),
@@ -352,10 +409,19 @@ pub fn sites(table: &Table, width: u32, height: u32) -> Result<Vec<Site>, &'stat
         (table.map_px_to_norm.0, table.map_px_to_norm.1.clone(), map_px_to_norm),
         (table.map_set_cursor_px.0, table.map_set_cursor_px.1.clone(), map_thunk.clone()),
         (table.map_hit_region_px.0, table.map_hit_region_px.1.clone(), map_thunk),
-    ])
+    ];
+    if let Some(MapIconMin { call, tramp }) = &table.map_icon_min {
+        let min = target(call.0, &call.1, 8);
+        out.push((tramp.0, tramp.1.clone(), map_icon_tramp_code(tramp.0, min, width, tramp.1.len())));
+        let mut to_tramp = vec![0xe8];
+        to_tramp.extend(rel(tramp.0, call.0 + 5));
+        to_tramp.extend([0x0f, 0x1f, 0x00]); // nop
+        out.push((call.0, call.1.clone(), to_tramp));
+    }
+    Ok(out)
 }
 
-/// Applies all 14 virtual-4K UI sites atomically to the mapped image at `base`,
+/// Applies every virtual-4K UI site atomically to the mapped image at `base`,
 /// before any title thread starts.
 #[cfg(windows)]
 pub fn patch(base: u64, width: u32, height: u32, table: &Table) -> Result<(), String> {
@@ -383,7 +449,7 @@ pub fn patch(base: u64, width: u32, height: u32, table: &Table) -> Result<(), St
             return Err("the title's code could not be made writable".into());
         }
     }
-    // SAFETY: all 14 sites are writable and no title thread runs yet.
+    // SAFETY: every site is writable and no title thread runs yet.
     unsafe {
         for (rva, _, new) in &sites {
             std::ptr::copy_nonoverlapping(new.as_ptr(), at(*rva), new.len());
@@ -400,22 +466,17 @@ pub fn patch(base: u64, width: u32, height: u32, table: &Table) -> Result<(), St
 mod tests {
     use super::*;
 
-    fn target(rva: u32, code: &[u8], end: usize) -> u32 {
-        let disp = u32::from_le_bytes(code[end - 4..end].try_into().unwrap());
-        rva.wrapping_add(end as u32).wrapping_add(disp)
-    }
-
     #[test]
     fn the_built_in_table_fits() {
         assert_eq!(fits(&built_in()), Ok(()));
     }
 
     #[test]
-    fn all_14_sites_have_exact_lengths_and_expected_targets() {
+    fn every_site_has_exact_lengths_and_expected_targets() {
         let t = built_in();
         for (w, h) in [(2560u32, 1440u32), (1920, 1080)] {
             let s = sites(&t, w, h).unwrap();
-            assert_eq!(s.len(), 14);
+            assert_eq!(s.len(), 16);
             for (rva, old, new) in &s {
                 assert_eq!(old.len(), new.len(), "length mismatch at +{rva:#x}");
             }
@@ -449,7 +510,19 @@ mod tests {
             assert_eq!(s[11].2.len(), 58);
             assert_eq!(s[12].2.len(), 32);
             assert_eq!(s[13].2.len(), 32);
+
+            // map_icon_min: the title's own limit, scaled for the pause map only, then the call to it.
+            let (rva, mi) = (s[14].0, &s[14].2);
+            assert_eq!(target(rva, mi, 8), 0x05fc_6f8c);
+            assert_eq!(20 + mi[19] as usize, 28, "jne lands after the scaling");
+            assert_eq!(target(rva, mi, 28), rva + 33);
+            assert_eq!(mi[32], 0xc3);
+            assert_eq!(&mi[33..], &down.to_bits().to_le_bytes());
+            assert_eq!(s[15].2[0], 0xe8);
+            assert_eq!(target(s[15].0, &s[15].2, 5), rva);
         }
+        let t = Table { map_icon_min: None, ..t };
+        assert_eq!(sites(&t, 1920, 1080).unwrap().len(), 14);
         assert!(sites(&t, 3840, 2160).is_err());
     }
 
@@ -495,6 +568,14 @@ mod tests {
 
         let mut t = built_in();
         t.map_hit_tramp.0 = t.sf_vp_tramp.0 + 16;
+        assert!(fits(&t).is_err());
+
+        let mut t = built_in();
+        t.map_icon_min.as_mut().unwrap().call.1[2] = 0x5d;
+        assert!(fits(&t).is_err());
+
+        let mut t = built_in();
+        t.map_icon_min.as_mut().unwrap().tramp.1[0] = 0xc3;
         assert!(fits(&t).is_err());
     }
 }

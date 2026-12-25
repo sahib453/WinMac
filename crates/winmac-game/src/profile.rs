@@ -435,7 +435,16 @@ pub struct Upscaler {
     pub ffx_scale: Code,
 }
 
-/// `[virtual_ui]` (`WINMAC_VIRTUAL_4K_UI=1`): the 14 sites that keep UI layout
+/// `map_icon_min` of `[virtual_ui]`: the instruction that applies the lower limit of a map's icon scale, and free room
+/// for its replacement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MapIconMin {
+    pub call: Code,
+    pub tramp: Code,
+}
+
+/// `[virtual_ui]` (`WINMAC_VIRTUAL_4K_UI=1`): the sites that keep UI layout
 /// in virtual 3840x2160 and rescale viewports and pause-map coordinates into
 /// a non-4K `WINMAC_OUTPUT` size.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -455,6 +464,9 @@ pub struct VirtualUi {
     pub map_px_to_norm: Code,
     pub map_set_cursor_px: Code,
     pub map_hit_region_px: Code,
+    /// Without it the pause map's icons keep their 4K size limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map_icon_min: Option<MapIconMin>,
     /// Target RVA for normalized pause-map unprojection (`MapNormToWorld`).
     pub map_norm_to_world: u32,
 }
