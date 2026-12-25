@@ -1,0 +1,112 @@
+ntdll: on macOS, a yield keeps the thread's place, and a poll naps.
+
+NtYieldExecution, which SwitchToThread and Sleep(0) end in and which every
+timed Sleep goes through first, calls sched_yield. On macOS that is
+swtch_pri(0). While other threads wait for a core it puts the caller at the
+lowest priority there is, whatever its own, until a core is left over or
+10 ms have passed. While none waits it returns at once, so a thread that
+polls with it burns a whole core.
+
+With WINMAC_SHORT_YIELD=1 a yield is swtch(), which lets threads of the same
+priority go first and keeps the caller's place before those below it, as on
+Windows. A thread that yields again and again with no work in between is
+polling: after 100 us of that it naps between two polls, for an eighth of the
+time it has polled and 50 us at most. A timed Sleep no longer yields first.
+Unset or 0, a yield is sched_yield as before.
+
+On a MacBook Air M5, beside 14 busy threads that rank below it, a thread that
+polls with Sleep(0) saw what it waits for 40 us late instead of 526 (65 us at
+most instead of 4.3 ms). On a quiet Mac it takes 3 % of a core instead of
+all of it. tools/macos/tests/short-yield.sh runs the function below natively.
+
+Like Wine, this patch is under the LGPL 2.1 or later. Applied by
+tools/macos/build-crossover-wine.sh.
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -56,6 +56,7 @@
+ #include <time.h>
+ #ifdef __APPLE__
+ # include <mach/mach_time.h>
++# include <mach/mach_traps.h>
+ #endif
+ #ifdef HAVE_KQUEUE
+ # include <sys/event.h>
+@@ -2539,9 +2540,53 @@
+     select_op.signal_and_wait.wait = wine_server_obj_handle( wait );
+     select_op.signal_and_wait.signal = wine_server_obj_handle( signal );
+     return server_wait( &select_op, sizeof(select_op.signal_and_wait), flags, timeout );
++}
++
++
++#ifdef __APPLE__
++
++/* WinMac: sched_yield() is swtch_pri(0) on macOS. While other threads wait for a core, that puts the caller
++ * at the lowest priority there is, whatever its own, until a core is left over or 10 ms have passed. While
++ * none waits it returns at once, and a thread that polls with it burns a whole core.
++ * WINMAC_SHORT_YIELD=1 yields by yield_core() instead. */
++static BOOL short_yield(void)
++{
++    static int on = -1;
++
++    if (on < 0)
++    {
++        const char *env = getenv( "WINMAC_SHORT_YIELD" );
++        on = env && !strcmp( env, "1" );
++    }
++    return on;
++}
++
++/* Lets threads of the caller's own priority go first and keeps its place before those below it, as Windows
++ * does. A thread that asks again and again and does no work in between is polling: once it has polled for
++ * 100 us it naps instead, for an eighth of the time it has polled and 50 us at most. The naps leave the core
++ * to any thread, and what the thread waits for is seen no later than that. */
++static void yield_core(void)
++{
++    static uint64_t us;  /* the ticks in a microsecond */
++    static __thread uint64_t first, last;
++    uint64_t now;
++
++    if (!us)
++    {
++        mach_timebase_info_data_t timebase;
++        mach_timebase_info( &timebase );
++        us = 1000ull * timebase.denom / timebase.numer;
++    }
++    now = mach_absolute_time();
++    if (now - last > 2 * us) first = now;
++    if (now - first < 100 * us) swtch();
++    else mach_wait_until( now + min( (now - first) / 8, 50 * us ));
++    last = mach_absolute_time();
+ }
+ 
++#endif  /* __APPLE__ */
+ 
++
+ /******************************************************************
+  *		NtYieldExecution (NTDLL.@)
+  */
+@@ -2554,6 +2599,13 @@
+ 
+     ret = getrusage( RUSAGE_THREAD, &u1 );
+ #endif
++#ifdef __APPLE__
++    if (short_yield())
++    {
++        yield_core();
++        return STATUS_SUCCESS;
++    }
++#endif
+     sched_yield();
+ #ifdef RUSAGE_THREAD
+     if (!ret) ret = getrusage( RUSAGE_THREAD, &u2 );
+@@ -2600,6 +2652,10 @@
+ 
+         /* Note that we yield after establishing the desired timeout, but
+            we only care about the result of the yield for zero timeouts */
++#ifdef __APPLE__
++        /* WinMac: a thread that sleeps leaves its core without it. */
++        if (!when || !short_yield())
++#endif
+         status = NtYieldExecution();
+         if (!when) return status;
+ 

@@ -687,6 +687,23 @@ Wine keeps the waiters of `WaitOnAddress` (which Rust's mutexes and condition va
 
 With the patch a waiter spins 1024 times and then sleeps, 50 µs eight times and then 1 ms at a time, so the holder gets a core. Whether a freeze was this one shows in the stacks WinMac writes after 5 s with no frame (`WinMac: no frame for 5 s`): many threads with `ntdll.dll+0x3c4..` or `ntdll.dll+0x3c8..` as their first frame (where `spin_lock` is in CrossOver 26.3's `ntdll.dll` without the patch).
 
+### `ntdll-short-yield.patch`: a yield keeps the thread's place
+
+`SwitchToThread`, `Sleep(0)` and Rust's `yield_now` end in Wine's `NtYieldExecution`, and every timed `Sleep` goes through it first. It calls `sched_yield`, which on macOS is `swtch_pri(0)`: while other threads wait for a core, the caller drops to the lowest priority there is, whatever its own, until a core is left over or 10 ms have passed. While none waits it returns at once, so a thread that polls with it burns a whole core. The title polls with `Sleep(0)` in a dozen places, and the workers of WinMac's thread pool yield 33 times before they sleep. In a `sample` of the title on a MacBook Air M5 one of its threads stood in that call in 80 % of the samples and ten of WinMac's workers in 59 to 71 %. Work that such a worker should pick up waits until the thread is let go.
+
+With `WINMAC_SHORT_YIELD=1` a yield is `swtch()`: threads of the same priority go first, those below do not, as on Windows. A thread that yields again and again with no work in between is polling. After 100 µs of that it naps between two polls, for an eighth of the time it has polled and 50 µs at most, which leaves the core to any thread. A timed `Sleep` no longer yields first, nor does the 50 µs sleep of the lock above. Off by default, because it was not measured in the title.
+
+**Measured on a MacBook Air M5 only** (4 fast and 6 efficiency cores), through Wine, not in the title:
+
+| | `sched_yield` | `WINMAC_SHORT_YIELD=1` |
+|---|---|---|
+| A thread that polls with `Sleep(0)`, beside 14 busy threads that rank below it, sees what it waits for | 0.44 to 0.54 ms late, 6.8 ms at most | 0.04 ms late, 0.065 ms at most |
+| The same thread with nothing else running takes | all of a core | 3 % of a core |
+| Preparing a frame's textures on the thread pool, beside 14 busy threads at the ranks the title asks for | 3.7 to 5.3 ms, one in a hundred over 20 | 0.41 to 0.44 ms, one in a hundred over 0.6 |
+| A wait of 50 µs ends late by, and one of 1 ms, nothing else running | 0 and 0 µs | 0 and 46 µs |
+
+`tools/macos/tests/short-yield.sh` takes the function out of the patch and shows the same on any Mac in a few seconds, without Wine or the title.
+
 ### `setupapi-devinst-lock.patch`: a crash when a controller appears
 
 Wine's setupapi keeps its table of device ids without a lock. Both XInput modules enumerate from threads of their own, so when a controller first appeared one could read the table while the other was making it, and the game ended with `0xc0000005` in `setupapi.dll`. The patch puts a lock around the table. With 24 threads enumerating at once in a fresh process, 6 of 48 processes ended before and 0 of 48 after (M5 Pro, macOS 27.0.1).
