@@ -1223,7 +1223,7 @@ static BOOL present_mtl4_body_impl(
             [at_f setTexture:disp_cur_c.gpuResourceID atIndex:2];
             [at_f setAddress:mtl4_pres_push(iubuf, &iuused, &linear, sizeof(linear), disp_i_retain, &disp_i_unres) atIndex:0];
         } else {
-            [ienc setRenderPipelineState:(filter == 1 && present_linear_pipeline) ? present_linear_pipeline : pipeline];
+            [ienc setRenderPipelineState:present_linear(filter, disp_out_c, iscaled, iviewport) ? present_linear_pipeline : pipeline];
         }
         [at_f setTexture:(iscaled ?: disp_out_c).gpuResourceID atIndex:0];
         [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -1375,7 +1375,7 @@ static BOOL present_mtl4_body_impl(
     [renc setArgumentTable:at_v atStages:MTLRenderStageVertex];
     [renc setArgumentTable:at_f atStages:MTLRenderStageFragment];
     if (pipeline) {
-        [renc setRenderPipelineState:(filter == 1 && present_linear_pipeline && !scaled) ? present_linear_pipeline : pipeline];
+        [renc setRenderPipelineState:present_linear(filter, plane, scaled, viewport) ? present_linear_pipeline : pipeline];
         [at_f setTexture:(scaled ?: plane).gpuResourceID atIndex:0];
         [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         if (a->overlay && overlay_pipeline) {
