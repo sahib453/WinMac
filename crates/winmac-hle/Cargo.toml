@@ -54,6 +54,7 @@ windows = { workspace = true, features = [
 windows-core.workspace = true
 # Opus decoding for the console's audio decoder (`modules::apu`).
 opus-pure.workspace = true
+winmac-opus.workspace = true
 
 [dev-dependencies]
 fast-bcpack.workspace = true
