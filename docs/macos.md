@@ -48,6 +48,34 @@ Every launcher ends in `tools/macos/winmac.sh`, which takes `winmac.exe`'s argum
 
 [tuning.md](tuning.md) says which launcher to pick and what each setting trades.
 
+### Graphics configuration files
+
+In **Configs → My configs**, choose **Export Configuration** to save the current graphics choices as
+UTF-8 JSON. **Import Configuration** opens a preview of the changes to the current launcher profile.
+Review the old and new choices, then **Apply Changes** or **Cancel**. No file is uploaded.
+
+A version 1 file can contain just the choices you want to change. For example, to set the output size
+and restore the default render quality while keeping the other choices:
+
+```json
+{"version":1,"values":{"WINMAC_OUTPUT":"1280x720","WINMAC_UPSCALER_MODE":null}}
+```
+
+Each value is a launcher choice string or `null` for the launcher default. Export skips inactive controls.
+The allowed keys are:
+
+- Console and lighting — `WINMAC_CONSOLE`, `RAYS`.
+- Display — `WINMAC_OUTPUT`, `WINMAC_UPSCALER_MODE`, `WINMAC_FIDELITYFX_METALFX`, `WINMAC_METALFX_FG`,
+  `WINMAC_METALFX_FG_CLEAN`, `WINMAC_METAL_ASPECT_16_9`, `WINMAC_METAL_PRESENT_FILTER`, `WINMAC_METAL_RETINA`.
+- World and textures — `WINMAC_METAL_INIT_PROBE_RAYS`, `WINMAC_WAIT_FOR_CULL`, `WINMAC_CROWD_DENSITY`,
+  `WINMAC_TRAFFIC_DENSITY`, `WINMAC_DRAW_SCALE`, `WINMAC_METAL_TEX_MIP_DROP`.
+- Effects — `WINMAC_DEPTH_OF_FIELD`, `WINMAC_DARK_EDGES`, `WINMAC_VIGNETTE`, `WINMAC_HEAT_HAZE`.
+
+All other fields are rejected. Paths, Wine settings, controls, shortcuts, logs and Advanced overrides
+stay local. The launcher checks the choices against the target Mac and the resulting combination.
+Files over 64 KiB, unknown versions and invalid choices are rejected. The trusted full settings file
+for `WM_LAUNCHER_PRESET` has a separate format.
+
 ### D3DMetal 4.0 beta 3 or newer
 
 Use the D3DMetal of Game Porting Toolkit 4.0 beta 3 or newer, not the D3DMetal 3.0 bundled with CrossOver 26.2 and 26.3:

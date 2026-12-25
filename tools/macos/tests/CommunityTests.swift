@@ -3,7 +3,112 @@ import Foundation
 
 @main
 struct CommunityTests {
-    static func main() {
+    static func fileTests() throws {
+        let frameGeneration = Settings.frameGeneration
+        Settings.frameGeneration = true
+        defer { Settings.frameGeneration = frameGeneration }
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("graphics.json")
+        let suite = "winmac.test." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let profile = try LaunchProfile()
+        let output = "WINMAC_OUTPUT"
+        let fg = "WINMAC_METALFX_FG"
+        var local = Settings(exe: "/private/game.exe", folder: "/private", profile: "/private/game.toml", keepLog: true)
+        local.values = [wineRuntime.id: "arm64-fex", "WINMAC_KEYMAP": "xbox", "WINMAC_MOUSE_SENS": "2",
+                        "WINMAC_DUALSENSE": "1", "WINMAC_SETTINGS_MENU": "0", "WINMAC_PRIVATE": "secret", fg: "0"]
+        local.extra = ["WINMAC_WINE_PATH": "/private/wine", "WINMAC_HOTKEY": "F2", "WINMAC_SECRET": "secret"]
+        let original = try JSONEncoder().encode(local)
+        defaults.set(original, forKey: profile.key)
+        var source = Settings()
+        source.values = [output: "1728x1080", upscaler.id: "fsr4-full", "RAYS": "compute", renderQuality.id: "55%"]
+        var expected = local
+        expected.values[fg] = nil
+        expected.values.merge(source.values) { _, v in v }
+        try ConfigFile.export(expected, to: file)
+        let data = try Data(contentsOf: file)
+        try ConfigFile.export(source, to: file)
+        let clean = try Data(contentsOf: file)
+        precondition(data == clean, "private settings leaked")
+        let doc = try ConfigFile.read(file)
+        func preview(_ doc: ConfigFile, fsr: Bool = true, grid: Bool = true) throws -> ConfigFile.Preview {
+            try doc.preview(local, fsrInstalled: fsr, reducedGrid: grid)
+        }
+        let plan = try preview(doc)
+        precondition(Set(plan.changes.map(\.id)) == Set(source.values.keys).union([fg]))
+        // Cancelling discards this value. Opening a file and computing the diff have no side effects.
+        precondition(defaults.data(forKey: profile.key) == original)
+        func fails(_ block: () throws -> Void) {
+            do { try block(); preconditionFailure("unexpected success") } catch {}
+        }
+        fails { _ = try preview(doc, fsr: false) }
+        func parse(_ json: String) throws -> ConfigFile {
+            try Data(json.utf8).write(to: file)
+            return try ConfigFile.read(file)
+        }
+        func patch(_ values: String) throws -> ConfigFile {
+            try parse(#"{"version":1,"values":{\#(values)}}"#)
+        }
+        // Disabled choices can still have old values in Settings, but cannot be set by a file.
+        var dormant = local
+        dormant.values["WINMAC_METALFX_FG_CLEAN"] = "1"
+        dormant.values[upscaler.id] = "fsr4-lite"
+        try ConfigFile.export(dormant, to: file)
+        let active = try preview(ConfigFile.read(file))
+        precondition(active.changes.isEmpty)
+        for bad in [String(repeating: " ", count: 65536) + #"{"version":1,"values":{}}"#,
+                    #"{"version":1,"version":1,"values":{}}"#, #"{"version":1,"values":{},}"#,
+                    #"{"version":1.0000000000000000000001,"values":{}}"#, "{", "[]", "{}", #"{"version":1}"#, #"{"values":{}}"#, #"{"version":2,"values":{}}"#,
+                    #"{"version":true,"values":{}}"#, #"{"version":1,"values":{},"exe":"x"}"#] {
+            fails { _ = try parse(bad) }
+        }
+        for key in ConfigMapping.personal.union(ConfigMapping.machine).union(local.extra.keys)
+            .union(["WINMAC_PRIVATE", "WINMAC_DIAGNOSTICS", "WINMAC_SETTINGS_MENU", "extra", "folder", "profile", "keepLog"]) {
+            fails { _ = try patch("\"RAYS\":\"0\",\"\(key)\":null") }
+        }
+        for bad in [#""WINMAC_FIDELITYFX_METALFX":"fsr4-lite""#, #""RAYS":"0","RAYS":"1""#,
+                    #""RAYS":"$(touch malicious)""#, #""RAYS":1"#, #""WINMAC_OUTPUT":"4000x1""#,
+                    #""WINMAC_OUTPUT":"3840x2160""#, #""WINMAC_METALFX_FG_CLEAN":"1""#,
+                    #""WINMAC_FIDELITYFX_METALFX":"fsr4-full-rg""#] {
+            fails { _ = try preview(patch(bad), grid: false) }
+        }
+        let partial = try preview(patch(#""WINMAC_OUTPUT":"1280x720""#))
+        precondition(partial.changes.map(\.id) == [output] && partial.settings.values[fg] == "0")
+        var newer = local
+        newer.folder = "/new/location"
+        newer.extra["WINMAC_PRIVATE"] = "new"
+        let checked = try plan.confirmed(newer, fsrInstalled: true, reducedGrid: true)
+        precondition(checked.settings.folder == newer.folder && checked.settings.extra == newer.extra)
+        newer.values[output] = "1280x720"
+        fails { _ = try plan.confirmed(newer, fsrInstalled: true, reducedGrid: true) }
+        fails { _ = try plan.confirmed(local, fsrInstalled: false, reducedGrid: false) }
+        // Simulate a preference flush failure after setting the value.
+        fails { try plan.save(to: defaults, key: profile.key, flush: { false }) }
+        precondition(defaults.data(forKey: profile.key) == original)
+        try plan.save(to: defaults, key: profile.key)
+        let restored = profile.restore(defaults.data(forKey: profile.key))
+        precondition(restored.values == expected.values && restored.extra == local.extra)
+        precondition(restored.exe == local.exe && restored.folder == local.folder && restored.profile == local.profile && restored.keepLog)
+        try ConfigFile.export(restored, to: file)
+        let roundTrip = try Data(contentsOf: file)
+        precondition(roundTrip == data)
+        try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: file.path)
+        fails { _ = try ConfigFile.read(file) }
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: dir.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path) }
+        fails { try ConfigFile.export(local, to: file) }
+        let unchanged = try Data(contentsOf: file)
+        precondition(unchanged == data)
+        print("Configuration file tests passed")
+    }
+
+    static func main() throws {
+        try fileTests()
         // The built-in sets mirror tools/community/seed.sql: ids unique, every switch shareable and shell-safe.
         precondition(!builtinConfigs.isEmpty, "built-in configs are missing")
         precondition(Set(builtinConfigs.map(\.id)).count == builtinConfigs.count, "duplicate config id")
