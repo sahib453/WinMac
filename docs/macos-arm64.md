@@ -89,7 +89,12 @@ WINMAC_WINE_ARM64=1 tools/macos/test-wine.sh -p winmac-gpu --lib
 By default, WinMac stores its shader translation cache (`shaders/`), `early-pipelines.txt`, and Metal pipeline archive (`metal/`) under `%LOCALAPPDATA%\winmac\cache` inside `WINEPREFIX`. In addition, the Metal bridge buckets compiled IR and `MTLBinaryArchive` batches under `metal-cache-v2-f<gpu_family>-c<converter_id>` keyed on `WINMAC_MSC_LIB`'s file size and mtime (Rosetta defaults to CrossOver's `x86_64`-only copy while ARM64 defaults to `/usr/local/lib/libmetalirconverter.dylib`).
 
 - **Automatic APFS seeding (`setup-arm64.sh`):** When `setup-arm64.sh` initializes a fresh ARM64 prefix and finds an existing Rosetta cache under `target/wineprefix-play`, it automatically clones `shaders/`, `early-pipelines.txt`, and `metal/` via APFS copy-on-write (`cp -cR`, zero extra disk space; set `WINMAC_ARM64_SEED_CACHE=0` to skip). Re-running `setup-arm64.sh` leaves an already-populated ARM64 cache untouched and merges only new `early-pipelines.txt` lines from Rosetta.
-- **Prewarm ARM64 Metal archives from the seeded list:** run `WINMAC_WINE_ARM64=1 tools/macos/winmac.sh prebuild` (or **System → Prepare recent pipelines** in `WinMac.app`).
+- **Prewarm ARM64 Metal archives from the seeded list:** use the same rendering settings and cache as during play, then run:
+  ```sh
+  WINMAC_WINE_ARM64=1 WINMAC_PREWARM=recent \
+    tools/macos/repro-native.sh "/path/to/<title executable>.exe"
+  ```
+  This prepares matching recent pipelines and exits without starting the title. In `WinMac.app`, choose **Graphics → Prepare recent pipelines** for the same operation.
 - **Live sharing across Rosetta and ARM64:** point `WINMAC_CACHE_DIR` at a shared folder **outside the repository** (WinMac's asset policy rejects cache paths inside the checkout; `winmac.sh` automatically converts POSIX paths to Wine `Z:\...` paths for `winmac.exe`, and `metal-bridge.sh` reads `Z:\...` natively), and point both runtimes at the same universal (`x86_64`+`arm64`) `WINMAC_MSC_LIB` to share `MTLBinaryArchive` batches too:
   ```sh
   WINMAC_WINE_ARM64=1 \
