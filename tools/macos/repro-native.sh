@@ -172,6 +172,8 @@ if { [ "${WINMAC_SET:-}" = m4max-seriesx ] || [ "${WINMAC_APPLE9_MAX:-0}" = 1 ];
     esac
 fi
 d WINMAC_METAL_TEX_MIP_DROP 0
+# A relative game path is made absolute before the cd; a Z:\ path names no file here and passes as it is.
+case "$exe" in /*) ;; *) [ -f "$exe" ] && exe="$PWD/$exe" ;; esac
 cd "$REPO" || exit 1
 # WINMAC_CONSOLE=series-x plays the Series X profile (more memory and GPU load; not measured on 24 GB).
 exec bash tools/macos/play-main-mac.sh "$exe" --console "${WINMAC_CONSOLE:-series-s}" "$@"

@@ -16,6 +16,15 @@ case "${WINE:-}" in
     ''|/*) ;;
     *) WINE="$PWD/$WINE" ;;
 esac
+# Likewise a relative game path. A Z:\ path names no file here and passes as it is.
+for arg in "$@"; do
+    case "$arg" in
+        /*|-*) ;;
+        *.[eE][xX][eE]|*/*) [ -e "$arg" ] && arg="$PWD/$arg" ;;
+    esac
+    set -- "$@" "$arg"
+    shift
+done
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 # The window title names the commit. It is passed at run time: built into the binary, every commit (or branch
