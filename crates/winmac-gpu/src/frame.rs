@@ -102,7 +102,11 @@ pub fn set_cap(fps: Option<u32>) {
 
 /// The player's frame-rate limit, if one is set.
 pub fn cap_fps() -> Option<u32> {
-    cap().map(|c| (1_000_000 / c.interval.as_micros().max(1)) as u32)
+    cap().map(|c| {
+        // interval_of rounds to the nearest microsecond. Round back to the nearest whole rate too.
+        let us = c.interval.as_micros().max(1);
+        ((1_000_000 + us / 2) / us) as u32
+    })
 }
 
 /// Starts the clock at `interval` from now, after the last tick handed out.
@@ -301,6 +305,24 @@ pub(crate) extern "system" fn statistics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_frame_rate_limit_reads_back_as_set() {
+        let _timing = timing_tests();
+        let saved_cap = *cap();
+        let saved_clock = clock().take();
+        let mut mismatches = Vec::new();
+        for fps in 10..=240 {
+            set_cap(Some(fps));
+            let read = cap_fps();
+            if read != Some(fps) {
+                mismatches.push((fps, read));
+            }
+        }
+        *cap() = saved_cap;
+        *clock() = saved_clock;
+        assert!(mismatches.is_empty(), "{} mismatches: {mismatches:?}", mismatches.len());
+    }
 
     #[test]
     fn a_frame_rate_limit_holds_against_stale_and_60_hz_requests_only() {
