@@ -45,8 +45,8 @@ int main(void) {
         assert(atomic_load(&pace_cb.count)==8 && atomic_load(&pace_rc.count)==1);
         pace_note(&pace_release,200000);
         pace_note(&pace_release,300000);
-        pace_frame(101,3,2000000,5000000,1);
-        pace_frame(102,0,0,1000000,1);
+        pace_frame(101,3,2000000,5000000,1,now_ns(),0);
+        pace_frame(102,0,0,1000000,1,now_ns(),1);
         TestDrawable *drawable = [TestDrawable new];
         drawable.presentedTime = 1.050;
         pace_display((id)drawable,102,0);
@@ -98,6 +98,7 @@ assert abs(metrics["display_ms"]["median"]-25)<0.001
 assert metrics["pso_us"]["maximum"]==1100 and metrics["interval_ms"]["samples"]==1
 assert metrics["free_us"]["maximum"]==500 and metrics["free_us"]["median"]==250
 assert metrics["real_us"]["maximum"]==5000 and metrics["peak"]["maximum"]>=1
+assert detail["early"] == 1 and data[3][102]["early"] == 1 and 0 < data[3][101]["start_ns"] <= data[3][101]["ns"]
 assert data[3][102]["cb_n"]==data[3][102]["rc_n"]==0
 assert data[3][101]["cb_n"]==8 and data[3][101]["rc_n"]==1
 partial = pace["detail"](100,102,{102:data[3][102]}, {}, data[2])
@@ -109,5 +110,23 @@ except ValueError:
     pass
 else:
     raise AssertionError("Mixed sessions accepted")
+# Display callbacks can be out of order, missing, generated or earlier than the CPU tick.
+ticks = {f:dict(frame=f, ns=f*30_000_000, start_ns=f*30_000_000-8_000_000, ok=int(f!=5), fg_us=3000, real_us=4000)
+         for f in range(1,7)}
+callbacks = [dict(frame=f, fg=g, shown_ns=t*1_000_000)
+             for f,g,t in [(2,0,80),(1,0,48),(1,1,40),(3,0,0),(4,0,119),(5,0,0),(7,0,224)]]
+timing = pace["detail"](0,7,ticks,{},callbacks)["metrics"]
+assert timing["real_tick_to_display_ms"]["samples"] == 2
+assert timing["real_tick_to_display_ms"]["median"] == 19
+assert timing["real_tick_to_display_ms"]["maximum"] == 20
+assert timing["drawable_wait_ms"]["median"] == 7
+assert timing["present_to_display_ms"]["median"] == 27
+assert timing["present_to_display_ms"]["samples"] == 2
+legacy = pace["detail"](0, 2, {1:dict(frame=1, ns=30_000_000, ok=1)}, {}, callbacks)
+assert legacy["metrics"]["present_to_display_ms"] is None
+assert legacy["metrics"]["real_tick_to_display_ms"]["median"] == 18
+assert legacy["early"] == 0
+assert timing["real_display_ms"]["samples"] == 1
+assert timing["real_display_ms"]["median"] == 32
 print("Frame pace checks passed")
 PY

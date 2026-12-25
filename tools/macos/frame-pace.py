@@ -108,6 +108,19 @@ def detail(start, end, ticks, hitches, displays):
     # Use only complete consecutive pairs. A missing timestamp must never
     # join the rendered frame to an unrelated generated frame.
     times = {(row["frame"], row["fg"]): row["shown_ns"] for row in callbacks if row["shown_ns"]}
+    # The tick follows presentation submission. Include only the same real
+    # frame on both clocks. Drawable acquisition precedes the tick.
+    real = {frame: ns for (frame, fg), ns in times.items() if not fg}
+    metrics["real_tick_to_display_ms"] = distribution(
+        (real[f]-ticks[f]["ns"])/1e6 for f in expected & real.keys() if real[f] >= ticks[f]["ns"])
+    metrics["present_to_display_ms"] = distribution(
+        (real[f]-ticks[f]["start_ns"])/1e6 for f in expected & real.keys()
+        if 0 < ticks[f].get("start_ns", 0) <= ticks[f]["ns"] <= real[f])
+    metrics["drawable_wait_ms"] = distribution(
+        (row["fg_us"]+row["real_us"])/1000 for row in records
+        if row["ok"] and "fg_us" in row and "real_us" in row)
+    metrics["real_display_ms"] = distribution(
+        (ns-real[f-1])/1e6 for f, ns in real.items() if f-1 in real and ns > real[f-1])
     pairs = []
     for (frame, fg), first in times.items():
         if not fg:
@@ -121,6 +134,7 @@ def detail(start, end, ticks, hitches, displays):
     metrics["pair_imbalance_ms"] = distribution(abs(a-b) for a, b in pairs)
     timed = [row for row in records if "interval_ms" in row]
     return dict(projected=sum(row.get("projected", 0) for row in records),
+                early=sum(row.get("early", 0) for row in records),
                 ticks=len(records), failed_drawables=sum(not row["ok"] for row in records),
                 intervals_over_50ms=sum(row["interval_ms"] > 50 for row in timed) if timed else None,
                 intervals_over_100ms=sum(row["interval_ms"] > 100 for row in timed) if timed else None,

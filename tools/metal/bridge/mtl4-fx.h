@@ -715,6 +715,8 @@ static BOOL present_mtl4_body_impl(
     int fg_seeded_this_frame = 0;
     int fg_paced_real = 0;
     double fg_pace_dt = 0.0;
+    static int early; // Under submit_lock, shared across frame pairs.
+    int used_early = 0;
     id<MTLTexture> fg_seed_dst = nil;
 
     int fg_disp_ready = 0;
@@ -1266,6 +1268,12 @@ static BOOL present_mtl4_body_impl(
             }
             dispatch_semaphore_signal(isem);
         }];
+        if (fg_paced_real) {
+            double delay = fg_real_delay(&early, atomic_load(&fg_early_panel), disp_reset_fg,
+                                         fg_ema_dt, fg_pace_dt);
+            used_early = delay < fg_pace_dt;
+            fg_pace_dt = delay;
+        }
         if (!disp_bail_hold && spacing_enabled()) {
             int was_slow = spacing_slow;
             if (disp_reset_fg) spacing_state = (SpacingGate){0};
@@ -1430,6 +1438,7 @@ static BOOL present_mtl4_body_impl(
         dispatch_semaphore_signal(rsem);
     }];
 
+    if (!fg_paced_real) early = 0;
     if (!fg_paced_real && spacing_slow) {
         spacing_slow = 0;
         spacing_state = (SpacingGate){0};
@@ -1469,7 +1478,7 @@ static BOOL present_mtl4_body_impl(
     a->height = target.height;
     a->cpu_ns = now_ns() - start;
     a->ok = 1;
-    if (before_fg) pace_frame(a->frame, a->pipes_left, before_real - before_fg, real_ns, 1);
+    if (before_fg) pace_frame(a->frame, a->pipes_left, before_real - before_fg, real_ns, 1, start, used_early);
     return YES;
 }
 

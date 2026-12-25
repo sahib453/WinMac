@@ -66,3 +66,13 @@ static double spacing_delay(FGSpacing *s, double target, int reset)
     if (reset) *s = (FGSpacing){ .epoch = s->epoch + 1 };
     return fmax(0.004, fmin(0.035, target + s->correction));
 }
+
+// Opt-in on a 120 Hz built-in panel, Apple family 10. Measured on M5 Pro only.
+// Near 40 fps the stock request straddles one refresh. Pick the earlier
+// slot consistently. Revert as the render rate falls toward 30 fps, where
+// the next generated picture would otherwise arrive three refreshes later.
+static inline double fg_real_delay(int *fast, int enabled, int reset, double ema, double stock)
+{
+    *fast = enabled && !reset && ema > 0 && ema <= (*fast ? 0.027 : 0.026);
+    return *fast ? fmin(stock, 0.006) : stock;
+}

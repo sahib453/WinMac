@@ -799,6 +799,8 @@ static _Atomic u64 picture_size; // the game's picture as last presented, width 
 static void sync_arm64_metal_view(void *mv_ptr);
 #endif
 
+#include "fg-panel.h"
+
 // The layer's size in pixels from its bounds and its window's scale, on the main thread; set as its drawable size when
 // it differs (the window was resized, or moved to a screen of another scale).
 static CGSize fit_layer_main(void)
@@ -809,6 +811,7 @@ static CGSize fit_layer_main(void)
 #if defined(__aarch64__)
     sync_arm64_metal_view(metal_view);
 #endif
+    update_fg_panel();
     CGSize points = layer.bounds.size;
     hud_window_points = points;
     CGFloat scale = window_scale();
@@ -2372,7 +2375,7 @@ static NTSTATUS present(void *p)
             drawable_interp = nil;
         }
         if (!drawable) {
-            if (before_fg) pace_frame(a->frame, a->pipes_left, before_real-before_fg, real_ns, 0);
+            if (before_fg) pace_frame(a->frame, a->pipes_left, before_real-before_fg, real_ns, 0, start, 0);
             if (fg_project_enabled || fg_ui_split_enabled || fg_pass_capture_enabled()) {
                 pthread_mutex_lock(&submit_lock);
                 if (fg_project_enabled) {
@@ -2938,7 +2941,7 @@ static NTSTATUS present(void *p)
         a->height = target.height;
         a->cpu_ns = now_ns() - start;
         a->ok = 1;
-        if (before_fg) pace_frame(a->frame, a->pipes_left, before_real-before_fg, real_ns, 1);
+        if (before_fg) pace_frame(a->frame, a->pipes_left, before_real-before_fg, real_ns, 1, start, 0);
     }
     return 0;
 }

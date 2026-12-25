@@ -79,16 +79,17 @@ static void pace_display(id<MTLDrawable> drawable, u64 frame, int generated)
     }];
 }
 
-static void pace_frame(u64 frame, u64 pipes, u64 fg_ns, u64 real_ns, int ok)
+static void pace_frame(u64 frame, u64 pipes, u64 fg_ns, u64 real_ns, int ok, u64 start_ns, int early)
 {
     u64 pending = atomic_load(&pace_pending);
     u64 peak = atomic_exchange(&pace_peak, pending);
     fprintf(stderr, "pace32 tick frame=%llu ns=%llu ok=%d pipes=%llu pending=%llu peak=%llu"
             " fg_us=%llu real_us=%llu cb_n=%llu cb_us=%llu cb_max_us=%llu"
-            " rc_n=%llu rc_us=%llu rc_max_us=%llu free_n=%llu free_us=%llu free_max_us=%llu\n",
+            " rc_n=%llu rc_us=%llu rc_max_us=%llu free_n=%llu free_us=%llu free_max_us=%llu start_ns=%llu early=%d\n",
             frame, now_ns(), ok, pipes, pending, peak > pending ? peak : pending,
             fg_ns/1000, real_ns/1000,
             atomic_exchange(&pace_cb.count,0), atomic_exchange(&pace_cb.total,0)/1000, atomic_exchange(&pace_cb.longest,0)/1000,
             atomic_exchange(&pace_rc.count,0), atomic_exchange(&pace_rc.total,0)/1000, atomic_exchange(&pace_rc.longest,0)/1000,
-            atomic_exchange(&pace_release.count,0), atomic_exchange(&pace_release.total,0)/1000, atomic_exchange(&pace_release.longest,0)/1000);
+            atomic_exchange(&pace_release.count,0), atomic_exchange(&pace_release.total,0)/1000, atomic_exchange(&pace_release.longest,0)/1000,
+            start_ns, early);
 }

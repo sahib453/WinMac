@@ -328,6 +328,10 @@ On some Macs (reported on M3 Max and M4 Max), far trees, forests and buildings v
 
 What it costs: nothing measurable on an M3 Max (24.1 fps with it, 21 to 26 fps without). On a 24 GB M5 Pro with hardware rays, FSR 4 and frame generation at 1920x1080, it took the game from 25.1 fps to between 20.7 and 22.1 fps. If you do not see the blinking, leave it off.
 
+### Uneven real frames near 40 fps with frame generation
+
+**Applies to Apple family 10, measured on M5 Pro only.** With a built-in 120 Hz display, Metal 4 and display sync on, try `WINMAC_FRAME_RATE=40 WINMAC_METALFX_FG_EARLY=1` with frame generation. This lets the real frame follow its generated picture sooner when rendering stays close to 40 fps. It can leave a longer gap before the next generated picture when the render rate drops. The experiment is off by default. Remove the second switch to compare at the same cap. See [timing and limitations](docs/tuning.md#early-real-frames-on-a-macbook).
+
 ### Sustained GPU load below 30 rendered fps
 
 **Applies to Apple family 10, measured on M5 Pro only.** Other chips are untested.

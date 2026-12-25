@@ -33,6 +33,26 @@ int main(void) {
     // Quick frames never start it.
     g = (SpacingGate){0};
     for (int i = 0; i < 100; ++i) assert(!spacing_gate(&g, .037, .030));
+    int fast = 0;
+    // M5 Pro, 120 Hz panel. Do not cross the 8.33 ms boundary on a
+    // single noisy tick. Disable on generation resets and display changes.
+    assert(fg_real_delay(&fast, 0, 0, .025, .00875) == .00875 && !fast);
+    assert(fg_real_delay(&fast, 1, 0, .025, .00875) == .006 && fast);
+    assert(fg_real_delay(&fast, 1, 0, .0265, .009275) == .006 && fast);
+    assert(fg_real_delay(&fast, 1, 0, .028, .0098) == .0098 && !fast);
+    assert(fg_real_delay(&fast, 1, 0, .0265, .009275) == .009275 && !fast);
+    assert(fg_real_delay(&fast, 1, 0, .025, .00875) == .006 && fast);
+    assert(fg_real_delay(&fast, 1, 1, .025, .00875) == .00875 && !fast);
+    assert(fg_real_delay(&fast, 1, 0, .033333, .011667) == .011667 && !fast);
+    assert(fg_real_delay(&fast, 1, 0, .050, .014) == .014 && !fast);
+    // Include the exact transition thresholds. Leaving the panel clears
+    // the fast state, and a request below the cap must stay short.
+    assert(fg_real_delay(&fast, 1, 0, .026, .0091) == .006 && fast);
+    assert(fg_real_delay(&fast, 1, 0, .027, .00945) == .006 && fast);
+    assert(fg_real_delay(&fast, 0, 0, .025, .00875) == .00875 && !fast);
+    assert(fg_real_delay(&fast, 1, 0, .0265, .009275) == .009275 && !fast);
+    assert(fg_real_delay(&fast, 1, 0, .016, .0056) == .0056 && fast);
+    assert(fg_real_delay(&fast, 1, 0, 0, .004) == .004 && !fast);
     FGSpacing s = {0};
     assert(spacing_delay(&s, .025, 1) == .025);
     // The display shows frames 8 ms earlier than requested.
