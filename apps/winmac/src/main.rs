@@ -32,6 +32,12 @@ mod tables;
 #[cfg(any(windows, target_os = "macos"))]
 mod translate;
 mod handle_table;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod mixer_filter;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod path_table;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod title_code;
 mod title_fixes;
 #[cfg(windows)]
 mod weather;
