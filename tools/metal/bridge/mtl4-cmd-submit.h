@@ -2127,20 +2127,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 depth_gather = store_depth ? o : NULL;
                 if (store_depth) ap = cached_gather;
                 if (use_depth) ap = cached_raise;
-                static const MTLSize tgs[8] = {
-                    {8, 4, 1}, {1, 1, 1}, {8, 4, 1}, {8, 2, 1}, {8, 8, 1}, {8, 8, 2}, {8, 8, 1}, {8, 8, 1}
-                };
                 MTLSize groups = MTLSizeMake((NSUInteger)o[4], (NSUInteger)o[5], (NSUInteger)o[6]);
-                MTLSize threads = tgs[o[0]];
-                if (use_depth && cached_raise_threads.width) {
-                    threads = cached_raise_threads;
-                    groups.width = (groups.width * 8 + threads.width - 1) / threads.width;
-                    groups.height = (groups.height * 8 + threads.height - 1) / threads.height;
-                } else if (o[0] == 4 && ambient_large_groups) {
-                    groups.width = (groups.width + 3) / 4;
-                    groups.height = (groups.height + 3) / 4;
-                    threads = MTLSizeMake(32, 32, 1);
-                }
+                MTLSize threads = ambient_threads(o[0], ap, use_depth, &groups);
                 M4_GT_OWN(GT_AMBIENT + o[0]);
                 M4_PREP_DISPATCH();
                 if (!ok) break;

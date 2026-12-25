@@ -231,6 +231,7 @@ static BOOL ambient_unroll_ao;
 static id<MTLBuffer> ambient_depth;
 static id<MTLComputePipelineState> cached_gather, cached_raise;
 static MTLSize cached_raise_threads;
+static BOOL ambient_simd_mean;
 static BOOL ambient_large_groups; // initialized by ambient_pipeline's dispatch_once
 // Serials are taken and committed under this lock, so they rise in the
 // queue's order.
@@ -5235,6 +5236,7 @@ static id<MTLComputePipelineState> expand_rects_pipeline(int rewrite)
 
 // Compute kernels for WINMAC_AMBIENT=estimate (MSL port of ambient_estimate_set.rs::SOURCE).
 #include "ambient-source.h"
+#include "ambient-dispatch.h"
 
 static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
 {
@@ -5254,13 +5256,15 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
         const char *shade = getenv("WINMAC_METAL_AMBIENT_SHADE");
         BOOL useRecip = recip && !strcmp(recip, "1");
         BOOL useShade = shade && !strcmp(shade, "1");
+        const char *simdMean = getenv("WINMAC_METAL_AMBIENT_SIMD_MEAN");
+        ambient_simd_mean = simdMean && !strcmp(simdMean, "1");
         const char *unroll = getenv("WINMAC_METAL_AMBIENT_UNROLL");
         BOOL useUnroll = unroll && !strcmp(unroll, "1");
         const char *ao = getenv("WINMAC_METAL_AMBIENT_UNROLL_AO");
         ambient_unroll_ao = ao && !strcmp(ao, "1");
         co.preprocessorMacros = @{@"AMBIENT_RECIP": @(useRecip ? 1 : 0), @"AMBIENT_SHADE": @(useShade ? 1 : 0),
                                   @"AMBIENT_UNROLL_AO": @(ambient_unroll_ao),
-                                  @"AMBIENT_UNROLL": @(useUnroll ? 1 : 0)};
+                                  @"AMBIENT_UNROLL": @(useUnroll ? 1 : 0), @"AMBIENT_SIMD_MEAN": @(ambient_simd_mean)};
         if (useUnroll)
             fprintf(stderr, "winmac_metal: ambient gather unroll count 6 (WINMAC_METAL_AMBIENT_UNROLL=1)\n");
         if (useShade)
@@ -8109,22 +8113,8 @@ static NTSTATUS submit(void *p)
                 depth_gather = store_depth ? o : NULL;
                 if (store_depth) ap = cached_gather;
                 if (use_depth) ap = cached_raise;
-                static const MTLSize tgs[8] = {
-                    {8, 4, 1}, {1, 1, 1}, {8, 4, 1}, {8, 2, 1}, {8, 8, 1}, {8, 8, 2}, {8, 8, 1}, {8, 8, 1}
-                };
-                // The stream counts 8x8 shading tiles. Combine 4x4 of them;
-                // ambient_raise bounds-checks the last partial row and column.
                 MTLSize groups = MTLSizeMake(o[4], o[5], o[6]);
-                MTLSize threads = tgs[o[0]];
-                if (use_depth && cached_raise_threads.width) {
-                    threads = cached_raise_threads;
-                    groups.width = (groups.width * 8 + threads.width - 1) / threads.width;
-                    groups.height = (groups.height * 8 + threads.height - 1) / threads.height;
-                } else if (o[0] == 4 && ambient_large_groups) {
-                    groups.width = (groups.width + 3) / 4;
-                    groups.height = (groups.height + 3) / 4;
-                    threads = MTLSizeMake(32, 32, 1);
-                }
+                MTLSize threads = ambient_threads(o[0], ap, use_depth, &groups);
                 GT_OWN(GT_AMBIENT + o[0])
                 COMPUTE
                 GT_OWNED(GT_AMBIENT + o[0])
