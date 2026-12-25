@@ -13,6 +13,8 @@
 
 #if WINMAC_HAVE_MTL4FX
 
+#include "fg-on-step-show.h"
+
 #ifndef GT_MFX_TEMPORAL
 #define GT_MFX_TEMPORAL 0x4F7000ull
 #define GT_MFX_SPATIAL  0x4F7100ull
@@ -1333,7 +1335,9 @@ static BOOL present_mtl4_body_impl(
             [to waitForDrawable:made];
             [to commit:&cb_i4 count:1 options:iopts];
             [to signalDrawable:made];
-            [made present];
+            const double when = in_turn ? on_step_show(made, frame_id) : 0;
+            if (when > 0) [made presentAtTime:when];
+            else [made present];
         };
         if (in_turn) show_made = show_it;
         else show_it(dq4);
