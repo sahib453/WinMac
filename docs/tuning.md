@@ -4,8 +4,8 @@ How to set WinMac up for your Mac before the first start, and what to change whi
 
 For general settings, the higher source wins. [DualSense launch defaults](#dualsense-launch-defaults) have separate live overrides.
 
-1. **Environment variables** you put in front of a launcher (`WINMAC_*`, `RAYS`). They win over everything.
-2. **The F10 menu** and its file, **`settings.ini`**, beside your saves.
+1. **The F10 menu** and its file, **`settings.ini`**, beside your saves: an option set there (not `default`). The exceptions are `WINMAC_METALFX_FG`, `WINMAC_METALFX_FG_CLEAN` and the screen effect switches (`WINMAC_VIGNETTE`, `WINMAC_DARK_EDGES`, `WINMAC_DEPTH_OF_FIELD`, `WINMAC_HEAT_HAZE`, `WINMAC_AIM_VIGNETTE`), which win when you set them.
+2. **Environment variables** you put in front of a launcher (`WINMAC_*`, `RAYS`).
 3. **The launcher's defaults** (`tools/macos/play-main-mac.sh`, `tools/macos/rays.sh`, `tools/macos/repro-native.sh`).
 
 ```bash
@@ -138,7 +138,7 @@ RAYS=compute WINMAC_GAME_EXE="/path/to/<title executable>.exe" tools/macos/play-
 
 Mode 3 reuses direction signs across four child boxes and simplifies parallel ray tests. Use `WINMAC_BVH_BRANCH=2` for the previous implementation. Experimental `WINMAC_BVH_BRANCH=4` builds on mode 3. When a 32-bit box node straddles two 64 KiB pages, it fetches the remaining 48 bytes only through the second page's view. Each mode warms a separate shader cache.
 
-To compare the compute pack, build with `tools/macos/winmac.sh --version` and run the same save with `RAYS=compute` and `WINMAC_COMPUTE_PACK=0` or `1`. Keep the BVH mode fixed. The pack changes auxiliary passes, leaving ray traversal in compute. The log reports `shader replaced hash=` for each active replacement. A custom `WINMAC_SHADER_REPLACE` list overrides the pack.
+To compare your own folder's compute helpers (none ship), build with `WINMAC_SHADERS_DIR=<folder> tools/macos/winmac.sh --version` and run the same save with `RAYS=compute`, the same folder and `WINMAC_COMPUTE_PACK=0` or `1`. Keep the BVH mode fixed. The log reports `shader replaced hash=` for each active replacement. A custom `WINMAC_SHADER_REPLACE` list overrides the folder's.
 
 On native Metal, `WINMAC_METAL_F16_RNE=1` opts into [native half conversion](metal/FP16.md) when the shader requests nearest-even rounding. The switch defaults off. It uses a separate shader cache, so let translation finish before comparing frame rates.
 
@@ -148,7 +148,7 @@ On native Metal, `WINMAC_METALFX_EXPOSURE=0.03` (1 unless set, 0.01 to 100) stea
 
 On native Metal, `WINMAC_METAL_LIGHTING_OPT=1` (default) enables compiler cleanup for two classified lighting gather shaders. Each gets a separate cache entry on first use. Set `WINMAC_METAL_LIGHTING_OPT=0` to restore the original translations. Ray counts, shadow resolution and MetalFX settings stay the same.
 
-Set `WINMAC_METAL_REFLECTION_OPT=1` to test the same compiler cleanup on 16 reflection material shaders. Each selected shader compiles once into a separate cache entry. This switch is independent of `WINMAC_METAL_LIGHTING_OPT`. Set `WINMAC_METAL_REFLECTION_OPT=0` (default) to use the original translations.
+Set `WINMAC_METAL_REFLECTION_OPT=1` to test the same compiler cleanup on 16 reflection material shaders. Each selected shader compiles once into a separate cache entry. This switch is independent of `WINMAC_METAL_LIGHTING_OPT`. Set `WINMAC_METAL_REFLECTION_OPT=0` to use the original translations (the launchers set `1`).
 
 On native Metal, a pipeline the title made for one colour format that draws into an attachment of another (the phone camera's copy shader is made for R10G10B10A2 and draws into an R11G11B10 target) is made again for the attachment's format, once for each set of formats; without it the camera picture is covered in saturated per-pixel colour noise. `WINMAC_METAL_RT_VARIANTS=0` keeps the title's pipeline, for comparing or troubleshooting.
 
@@ -382,7 +382,7 @@ Left click is the right trigger and right click the left trigger, each a full pr
 | Mac | What to do |
 |---|---|
 | 16 GB | `WINMAC_SET=16gb` (reads `tools/macos/sets/16gb.txt`: unused textures given up near the device's working set with `WINMAC_METAL_GOVERNOR=1`, shader containers kept on disk) |
-| 24 GB | Nothing; the launcher sets a Metal budget of 45 % of memory and logs memory every 5 s |
+| 24 GB | Nothing; the launcher gives empty Metal heaps back past 45 % of memory (not a cap) and logs memory every 5 s |
 | 32 GB | Nothing; as 24 GB |
 | 48 GB and more | Nothing. If runs slow down partway, see [SLOW-RUNS.md](SLOW-RUNS.md) for the wire limit |
 
@@ -624,10 +624,10 @@ Balanced, FSR 4, `RAYS=1`). Each one can be turned off on its own if it misbehav
 The F10 menu writes `settings.ini` beside the saves:
 
 ```
-<Wine prefix>/drive_c/users/crossover/AppData/Local/winmac/data/<title id>/settings.ini
+~/Library/Application Support/WinMac/Saves/<title id>/settings.ini
 ```
 
-The default prefix is `target/wineprefix-play` (set `WINEPREFIX` to use another). You can edit the file by hand with the game closed. Example:
+Every Wine prefix shares that folder (`tools/macos/saves-folder.sh path` prints it; `WINMAC_SAVES_FOLDER=0` keeps the file inside the Wine prefix). You can edit the file by hand with the game closed. Example:
 
 ```ini
 [picture]
@@ -721,7 +721,7 @@ measurement of time blocked on compilation.
 
 ## Metal 4 live command path (macOS 26+)
 
-- **`WINMAC_METAL4_CMD=1`** *(default `0`)*: Opts into the Metal 4 command
+- **`WINMAC_METAL4_CMD=1`** *(default `0`; the launchers set `1`)*: Opts into the Metal 4 command
   submission path (`MTL4CommandQueue`, `MTL4CommandAllocator` ring,
   `MTL4CommandBuffer`, `MTL4ArgumentTable`, unified compute/blit/RT encoding,
   disjoint upload/blit barrier coalescing, and TBDR fragment-only render pass
@@ -734,7 +734,7 @@ measurement of time blocked on compilation.
 - **`WINMAC_MTL4_TBDR_PIPE`** *(default `1`)*: Fragment-only `MTLFence`
   pipelining between consecutive render passes (`0` forces full render-stage
   waits).
-- **`WINMAC_MTL4_BLIT_COALESCE`** *(default `1`)*: Coalesces disjoint buffer
+- **`WINMAC_MTL4_BLIT_COALESCE`** *(default `1`; the launchers set `2`)*: Coalesces disjoint buffer
   and texture blit barriers (`0` disables, `1` uses 64×64 tile-rounded texture
   regions, `2` uses exact texture boxes).
 - **`WINMAC_MTL4_HALT_ON_FAULT`** *(default `1`)*: Halts further Metal 4

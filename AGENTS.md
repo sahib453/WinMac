@@ -64,8 +64,8 @@ tools/macos/repro-native.sh "/path/to/<the game's executable>.exe"
 That is the recommended launcher (native Metal backend, the measured defaults). A macOS path or a `Z:\...` path
 both work.
 
-For the game's own ray-traced lighting (lamps and headlamps that light and shadow the scene; eight compute helpers
-included by default), put `RAYS=compute` in front of either launcher:
+For the game's own ray-traced lighting (lamps and headlamps that light and shadow the scene; no shader files needed),
+put `RAYS=compute` in front of either launcher:
 
 ```bash
 RAYS=compute tools/macos/repro-native.sh "/path/to/<the game's executable>.exe"
@@ -122,7 +122,9 @@ To quit: the game's own menu, or close the window. If it hangs:
   saves folder that every Wine prefix shares: `~/Library/Application Support/WinMac/Saves/<title id>/settings.ini`
   (`tools/macos/saves-folder.sh path` prints it; `WINMAC_SAVES_FOLDER=0` keeps the old place inside the Wine prefix).
   You can also edit that file before a start; `docs/tuning.md` lists every key.
-- Any `WINMAC_*` variable put in front of a launcher wins over the launcher's default and over `settings.ini`.
+- A `WINMAC_*` variable put in front of a launcher wins over the launcher's default. An option set in `settings.ini`
+  (not `default`) wins over its variable, except the two frame generation ones (`WINMAC_METALFX_FG`,
+  `WINMAC_METALFX_FG_CLEAN`) and the screen effect switches.
 - Crashes are noted in `<saves folder>/<title id>/crashes.log`; a `play-logged.sh` log has the rest.
 - Sound that stutters or crackles: run with `WINMAC_AUDIO_DIAG=1` and a kept log, then read it with the table in
   `docs/macos.md` ("Reading a stuttering run"). `mixer_hz` under 187 is the mixer held back; `ran dry` lines that keep

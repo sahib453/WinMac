@@ -183,7 +183,7 @@ feedback and audio on Apple Silicon and Rosetta, plus launcher settings timings.
 is a local text file of normalized peak amplitudes, one per line. All waveforms and devices are simulated.
 
 
-Build both halves of the bridge together (ABI 33). With the controller paired in macOS or attached by USB, run
+Build both halves of the bridge together. With the controller paired in macOS or attached by USB, run
 
 ```bash
 sh tools/macos/metal-bridge.sh target/metal /opt/homebrew/bin/x86_64-w64-mingw32-gcc
