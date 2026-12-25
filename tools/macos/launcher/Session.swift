@@ -4,11 +4,11 @@ import UniformTypeIdentifiers
 let root = Bundle.main.bundleURL.deletingLastPathComponent()
 let fm = FileManager.default
 let logs = root.appendingPathComponent("bench-logs")
-let shaderAdvice = """
+let shaderAdvice = L("""
 WinMac translates shaders from the game’s shader pack before play, pre-warming Metal IR and standalone compute pipelines. The first scan can take a few minutes; later starts skip it when the pack and settings match.
 
 To avoid in-game pipeline stutters altogether, use Graphics → Prepare all pipelines (or select All pipelines before launch) to prebuild the full Metal pipeline archive outside the game.
-"""
+""")
 
 @MainActor
 final class Session: ObservableObject {
@@ -23,7 +23,20 @@ final class Session: ObservableObject {
     @Published var arm64Dmg: URL?
     @Published var arm64Loader: URL?
     @Published var arm64Profile: URL?
-    @Published var status = "Idle"
+    enum State {
+        case idle, settingUp, running, setupComplete, ended, failed(Int32)
+    }
+    @Published private var state = State.idle
+    var status: String {
+        switch state {
+        case .idle: L("Idle")
+        case .settingUp: L("Setting up")
+        case .running: L("Running")
+        case .setupComplete: L("Setup complete")
+        case .ended: L("Session ended")
+        case .failed(let code): LF("Exit code %@", String(code))
+        }
+    }
     @Published var output = ""
     @Published var error: String?
     @Published var log: URL?
@@ -60,8 +73,8 @@ final class Session: ObservableObject {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
-        panel.prompt = "Use This Folder"
-        panel.message = "Your saves, in-game settings and controls are copied here. The current folder is left as it is."
+        panel.prompt = L("Use This Folder")
+        panel.message = L("Your saves, in-game settings and controls are copied here. The current folder is left as it is.")
         guard panel.runModal() == .OK, let url = panel.url?.resolvingSymlinksInPath() else { return }
         moveSaves(["set", url.path])
     }
@@ -73,7 +86,7 @@ final class Session: ObservableObject {
 
     private func moveSaves(_ arguments: [String]) {
         if let problem = SavesFolder.run(root: root, arguments, environment: launchEnvironment) {
-            error = "Your saves stay where they were.\n\n" + problem
+            error = L("Your saves stay where they were.\n\n") + problem
         }
         savesFolder = SavesFolder.current(environment: launchEnvironment)
     }
@@ -137,7 +150,7 @@ final class Session: ObservableObject {
     func start(prepareRecent: Bool = false, prewarmMode: String? = nil) {
         guard !running else { return }
         if let issue = settings.problem(root: root) { error = issue; return }
-        if needsSetup { error = "Missing components. See System for setup instructions."; return }
+        if needsSetup { error = L("Missing components. See System for setup instructions."); return }
         run(settings.process(root: root, prepareRecent: prepareRecent, prewarmMode: prewarmMode), setup: false)
     }
 
@@ -183,8 +196,8 @@ final class Session: ObservableObject {
                     self.running = false
                     self.task = nil
                     self.settingUp = false
-                    self.status = proc.terminationStatus == 0 ? (setup ? "Setup complete" : "Session ended") : "Exit code \(proc.terminationStatus)"
-                    if proc.terminationStatus != 0 { self.error = "WinMac stopped. See Session for details.\n\n" + String(self.output.suffix(450)) }
+                    self.state = proc.terminationStatus == 0 ? (setup ? .setupComplete : .ended) : .failed(proc.terminationStatus)
+                    if proc.terminationStatus != 0 { self.error = L("WinMac stopped. See Session for details.\n\n") + String(self.output.suffix(450)) }
                 }
             }
             try p.run()
@@ -192,7 +205,7 @@ final class Session: ObservableObject {
             output = ""
             running = true
             settingUp = setup
-            status = setup ? "Setting up" : "Running"
+            state = setup ? .settingUp : .running
             timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.refresh() }
             }

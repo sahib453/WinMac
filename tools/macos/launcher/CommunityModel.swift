@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 // Community configs: launch settings that players share, with the Mac they measured them on. The list lives on
@@ -9,16 +10,13 @@ import Foundation
 enum MacHardware {
     /// The full chip name macOS reports, e.g. "Apple M1 Max".
     static let chip: String = {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/sbin/sysctl")
-        process.arguments = ["-n", "machdep.cpu.brand_string"]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        guard (try? process.run()) != nil else { return "" }
-        process.waitUntilExit()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        // Process.waitUntilExit pumps the main run loop and can reenter this initializer from SwiftUI.
+        let key = "machdep.cpu.brand_string"
+        var size = 0
+        guard sysctlbyname(key, nil, &size, nil, 0) == 0, size > 0 else { return "" }
+        var bytes = [UInt8](repeating: 0, count: size)
+        guard sysctlbyname(key, &bytes, &size, nil, 0) == 0 else { return "" }
+        return String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     }()
 
     /// The chip name without the "Apple " prefix, e.g. "M1 Max".
@@ -374,7 +372,7 @@ struct CommunityClient {
         let (data, response) = try await session.data(for: r)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else {
-            let message = (try? JSONDecoder().decode(Failure.self, from: data))?.error ?? "The server answered \(status)."
+            let message = (try? JSONDecoder().decode(Failure.self, from: data))?.error ?? LF("The server answered %@.", String(status))
             throw CommunityError(message: message.prefix(1).uppercased() + message.dropFirst())
         }
         return try JSONDecoder().decode(T.self, from: data)

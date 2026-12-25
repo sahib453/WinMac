@@ -27,11 +27,11 @@ struct Release: Decodable {
     func install(in directory: URL, resources: URL) async throws {
         if let mirror {
             let signers = resources.appendingPathComponent("release-signers.txt")
-            return try Self.run(resources.appendingPathComponent("mirror-update.sh"),
-                                [directory.path, mirror, tag_name, signers.path])
+            return try run(resources.appendingPathComponent("mirror-update.sh"),
+                           [directory.path, mirror, tag_name, signers.path])
         }
         guard let digest, digest.hasPrefix("sha256:") else {
-            throw UpdateError("GitHub has no SHA-256 checksum for this release.")
+            throw UpdateError(L("GitHub has no SHA-256 checksum for this release."))
         }
         let url = URL(string: "https://github.com/sahib453/WinMac/releases/download/\(tag_name)/\(archive)")!
         let (file, response) = try await URLSession.shared.download(from: url)
@@ -39,11 +39,11 @@ struct Release: Decodable {
         try Self.validate(response)
         let bytes = try Data(contentsOf: file, options: .mappedIfSafe)
         let hash = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
-        guard digest == "sha256:" + hash else { throw UpdateError("The downloaded checksum did not match.") }
-        try Self.run(resources.appendingPathComponent("update.sh"), [directory.path, file.path, tag_name])
+        guard digest == "sha256:" + hash else { throw UpdateError(L("The downloaded checksum did not match.")) }
+        try run(resources.appendingPathComponent("update.sh"), [directory.path, file.path, tag_name])
     }
 
-    private static func run(_ script: URL, _ arguments: [String]) throws {
+    private func run(_ script: URL, _ arguments: [String]) throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/bash")
         process.arguments = [script.path] + arguments
@@ -55,13 +55,39 @@ struct Release: Decodable {
         let output = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         guard process.terminationStatus == 0 else {
-            throw UpdateError(String(decoding: output.suffix(500), as: UTF8.self))
+            throw UpdateError(installDiagnostic(String(decoding: output.suffix(500), as: UTF8.self)))
         }
+    }
+
+    // Translate the installer's messages for the alert only. Keep shell output and unknown diagnostics intact.
+    func installDiagnostic(_ output: String) -> String {
+        let messages = [
+            "This checkout already has %@, but its launcher could not be built. Run Build Launcher.command.",
+            "This checkout has commits that %@ does not. Update it manually (git pull).",
+            "The mirror changed %@ during the update.",
+            "Couldn’t download %@ from the mirror. Try again later.",
+            "%@ on the mirror is not signed.",
+            "%@ on the mirror is not signed by the WinMac release key. Nothing was installed."
+        ]
+        return output.components(separatedBy: "\n").map { line in
+            if let match = messages.first(where: { $0.replacingOccurrences(of: "%@", with: tag_name) == line }) {
+                return LF(match, tag_name)
+            }
+            let build = "The launcher of \(tag_name) could not be built. "
+            if line.hasPrefix(build) {
+                return LF("The launcher of %@ could not be built. %@", tag_name, String(line.dropFirst(build.count)))
+            }
+            let version = "\(tag_name) holds version "
+            if line.hasPrefix(version), line.hasSuffix(".") {
+                return LF("%@ holds version %@.", tag_name, String(line.dropFirst(version.count).dropLast()))
+            }
+            return line.isEmpty ? line : L(line)
+        }.joined(separator: "\n")
     }
 
     static func validate(_ response: URLResponse) throws {
         guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-              response.url?.scheme == "https" else { throw UpdateError("Couldn’t reach the GitHub release. Try again later.") }
+              response.url?.scheme == "https" else { throw UpdateError(L("Couldn’t reach the GitHub release. Try again later.")) }
     }
 
     /// The newest release tag in `git ls-remote` output from a mirror.
@@ -129,7 +155,7 @@ final class Updater: ObservableObject {
         Task {
             defer { checking = false }
             guard let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String else {
-                if manual { notice = "Can’t read the installed version." }
+                if manual { notice = L("Can’t read the installed version.") }
                 return
             }
             do {
@@ -139,7 +165,7 @@ final class Updater: ObservableObject {
                 try Release.validate(response)
                 let release = try JSONDecoder().decode(Release.self, from: data)
                 available = release.newer(than: version) ? release : nil
-                if manual && available == nil { notice = "WinMac v\(version) is up to date." }
+                if manual && available == nil { notice = LF("WinMac v%@ is up to date.", version) }
             } catch {
                 // GitHub did not answer: ask the mirrors, in order, for a newer signed release tag.
                 for mirror in Self.mirrors {
@@ -147,7 +173,7 @@ final class Updater: ObservableObject {
                     let release = Release.newest(lsRemote: output, mirror: mirror)
                     available = release.flatMap { $0.newer(than: version) ? $0 : nil }
                     if manual && available == nil {
-                        notice = "WinMac v\(version) is up to date. GitHub didn’t answer, so a mirror was checked."
+                        notice = LF("WinMac v%@ is up to date. GitHub didn’t answer, so a mirror was checked.", version)
                     }
                     return
                 }
@@ -170,10 +196,10 @@ final class Updater: ObservableObject {
                     _ = try await NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration)
                     NSApp.terminate(nil)
                 } catch {
-                    notice = "Update installed. Quit and reopen WinMac.app to finish."
+                    notice = L("Update installed. Quit and reopen WinMac.app to finish.")
                 }
             } catch {
-                notice = "Update failed. \(error.localizedDescription)"
+                notice = LF("Update failed. %@", error.localizedDescription)
             }
             installing = false
         }

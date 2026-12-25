@@ -179,6 +179,9 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
             | "tools/macos/tests/BindingTests.swift"
             | "tools/macos/tests/Launcher.swift"
             | "tools/macos/tests/Updates.swift"
+            | "tools/macos/tests/LocalizationTests.swift"
+            | "tools/macos/launcher/en.lproj/Localizable.strings"
+            | "tools/macos/launcher/zh-Hans.lproj/Localizable.strings"
             | "tools/macos/tests/CommunityTests.swift"
             | "tools/macos/launcher/Info.plist"
     ) || (path.starts_with("tools/macos/launcher/") && ext.as_deref() == Some("swift"));

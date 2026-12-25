@@ -35,16 +35,17 @@ ditto -x -k "$zip" unpacked
     tools/macos/tests/picture-viewport.sh
     tools/macos/tests/ambient-defaults.sh
     sh tools/macos/tests/saves-folder.sh
-    swiftc -module-cache-path "$work/build/launcher-cache" tools/macos/launcher/Launch.swift \
+    swiftc -module-cache-path "$work/build/launcher-cache" tools/macos/launcher/{Localization,Launch}.swift \
         tools/macos/tests/Launcher.swift -o "$work/test-launcher"
     "$work/test-launcher"
-    swiftc -module-cache-path "$work/build/launcher-cache" tools/macos/launcher/Bindings.swift \
+    swiftc -module-cache-path "$work/build/launcher-cache" tools/macos/launcher/{Localization,Bindings}.swift \
         tools/macos/tests/BindingTests.swift -o "$work/test-bindings"
     "$work/test-bindings"
-    swiftc -module-cache-path "$work/build/launcher-cache" tools/macos/launcher/Update.swift \
+    swiftc -module-cache-path "$work/build/launcher-cache" tools/macos/launcher/{Localization,Update}.swift \
         tools/macos/tests/Updates.swift -o "$work/test-updates"
     "$work/test-updates"
-    swiftc -module-cache-path "$work/build/launcher-cache" tools/macos/launcher/Launch.swift \
+    CLANG_MODULE_CACHE_PATH="$work/build/launcher-cache" bash tools/macos/tests/launcher-localization.sh
+    swiftc -module-cache-path "$work/build/launcher-cache" tools/macos/launcher/{Localization,Launch}.swift \
         tools/macos/launcher/CommunityModel.swift tools/macos/tests/CommunityTests.swift -o "$work/test-community"
     "$work/test-community"
     bash tools/macos/tests/launcher-update.sh

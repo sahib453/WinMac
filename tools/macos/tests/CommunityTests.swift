@@ -1,4 +1,4 @@
-// swiftc tools/macos/launcher/{Launch,CommunityModel}.swift tools/macos/tests/CommunityTests.swift -o target/test-community && target/test-community
+// swiftc tools/macos/launcher/{Localization,Launch,CommunityModel}.swift tools/macos/tests/CommunityTests.swift -o target/test-community && target/test-community
 import Foundation
 
 @main

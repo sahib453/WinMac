@@ -7,7 +7,7 @@ struct Option: Identifiable {
     let choices: [(String, String)]
     let hint: String
     var defaultLabel: String {
-        switch id {
+        let label = switch id {
         case "WINMAC_CONSOLE": "Series S (default)"
         case "WINMAC_METAL_ASPECT_16_9": "Fit 16:9 (default)"
         case "WINMAC_UPSCALER_MODE": "Balanced (58%)"
@@ -20,15 +20,16 @@ struct Option: Identifiable {
         case "WINMAC_WINE_RUNTIME": "Rosetta 2 (default)"
         default: "Default"
         }
+        return L(label)
     }
     init(_ key: String, _ name: String, _ values: String = "1:On|0:Off", _ hint: String = "") {
         id = ["RAYS", "RAYS_PLUS"].contains(key) ? key : "WINMAC_" + key
-        self.name = name
-        self.hint = hint
+        self.name = L(name)
+        self.hint = hint.isEmpty ? "" : L(hint)
         choices = values.components(separatedBy: "|").map {
             // The value ends at the first colon; a label may hold colons of its own ("16:10").
             let parts = $0.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
-            return (parts[0], parts.last!)
+            return (parts[0], L(parts.last!))
         }
     }
 }
@@ -242,21 +243,21 @@ extension Settings {
 
     var speakerHint: String {
         let key = "WINMAC_DUALSENSE_CONTROLLER_SPEAKER"
-        guard padValue(key) != "0" else { return "Speaker off. Navigation plays through your Mac." }
+        guard padValue(key) != "0" else { return L("Speaker off. Navigation plays through your Mac.") }
         guard padActive(key) else {
             if padValue(key) == "1" {
-                return "Wired audio disabled. Enable USB audio observer and USB speaker trial in Advanced."
+                return L("Wired audio disabled. Enable USB audio observer and USB speaker trial in Advanced.")
             }
             return PadOptions.byKey[key]!.hint
         }
         let mode = padValue("WINMAC_DUALSENSE_AUDIO_MODE") ?? padAudioDefault()
-        if mode != "2" { return "Select USB playback under Advanced → USB haptics or in F10 to hear sound." }
-        if padValue("WINMAC_DUALSENSE_GAIN") == "0" { return "Set USB strength above zero in Advanced or F10 to hear sound." }
-        if padValue("WINMAC_DUALSENSE_SPEAKER_LEVEL") == "0" { return "Raise Speaker volume above zero to hear sound." }
+        if mode != "2" { return L("Select USB playback under Advanced → USB haptics or in F10 to hear sound.") }
+        if padValue("WINMAC_DUALSENSE_GAIN") == "0" { return L("Set USB strength above zero in Advanced or F10 to hear sound.") }
+        if padValue("WINMAC_DUALSENSE_SPEAKER_LEVEL") == "0" { return L("Raise Speaker volume above zero to hear sound.") }
         let tip = padValue("WINMAC_DUALSENSE_USB_VOLUME") == "1"
-            ? "Temporary USB volume is on. Leave the headphone jack empty."
-            : "If the controller volume is at minimum, see Advanced → Temporary USB volume."
-        return "USB only. Check F10 → DualSense → Test speaker after launch. " + tip
+            ? L("Temporary USB volume is on. Leave the headphone jack empty.")
+            : L("If the controller volume is at minimum, see Advanced → Temporary USB volume.")
+        return L("USB only. Check F10 → DualSense → Test speaker after launch. ") + tip
     }
 
     func padActive(_ key: String, parent: [String: String] = PadOptions.inherited) -> Bool {
@@ -268,47 +269,47 @@ extension Settings {
         let prefix = PadOptions.prefix
         func on(_ suffix: String) -> Bool { padValue(prefix + suffix, parent: parent) == "1" }
         if key == "WINMAC_PROMPTS" {
-            return xboxLayout ? "In Controls, set Control layout to PC or Legacy to change button prompts." : nil
+            return xboxLayout ? L("In Controls, set Control layout to PC or Legacy to change button prompts.") : nil
         }
         if key == prefix { return nil }
         if padValue("WINMAC_HOST_PADS", parent: parent) == "0" {
-            return "In Controls, turn on Game controllers."
+            return L("In Controls, turn on Game controllers.")
         }
-        guard on("") else { return "Turn on Native input under Basic." }
+        guard on("") else { return L("Turn on Native input under Basic.") }
         if key == prefix + "_FEEDBACK" { return nil }
         if padValue(prefix + "_FEEDBACK", parent: parent) == "0" {
-            return "Turn on Native feedback under Advanced → Input and prompts."
+            return L("Turn on Native feedback under Advanced → Input and prompts.")
         }
         switch key {
         case "WINMAC_DUALSENSE_EARLY_BRAKE", "WINMAC_DUALSENSE_ADAPTIVE", "WINMAC_DUALSENSE_BRAKE",
              "WINMAC_DUALSENSE_EFFECTS", "WINMAC_DUALSENSE_RESISTANCE", "WINMAC_DUALSENSE_SPEED_LIMITER":
-            guard on("_NOTCH") else { return "Turn on Adaptive triggers for driving under Basic." }
+            guard on("_NOTCH") else { return L("Turn on Adaptive triggers for driving under Basic.") }
             if key == prefix + "_EARLY_BRAKE" {
-                if !on("_BRAKE") && !on("_EFFECTS") { return "Turn on Brake resistance and Game effects above." }
-                if !on("_BRAKE") { return "Turn on Brake resistance above." }
-                if !on("_EFFECTS") { return "Turn on Game effects above." }
+                if !on("_BRAKE") && !on("_EFFECTS") { return L("Turn on Brake resistance and Game effects above.") }
+                if !on("_BRAKE") { return L("Turn on Brake resistance above.") }
+                if !on("_EFFECTS") { return L("Turn on Game effects above.") }
             }
             if key == prefix + "_ADAPTIVE" && !on("_EFFECTS") {
-                return "Turn on Game effects under Advanced → Driving and game effects."
+                return L("Turn on Game effects under Advanced → Driving and game effects.")
             }
         case "WINMAC_DUALSENSE_USB_DETAIL", "WINMAC_DUALSENSE_USB_VOLUME", "WINMAC_DUALSENSE_SPEAKER":
-            if !on("_AUDIO") { return "Turn on USB audio observer above." }
+            if !on("_AUDIO") { return L("Turn on USB audio observer above.") }
         case "WINMAC_DUALSENSE_AUDIO_MODE", "WINMAC_DUALSENSE_GAIN":
-            if !on("_AUDIO") { return "Turn on USB audio observer under Advanced → Gestures, USB and diagnostics." }
+            if !on("_AUDIO") { return L("Turn on USB audio observer under Advanced → Gestures, USB and diagnostics.") }
         case "WINMAC_DUALSENSE_CONTROLLER_SPEAKER", "WINMAC_DUALSENSE_SCANNER",
              "WINMAC_DUALSENSE_SPEAKER_LEVEL":
             if !on("_AUDIO") || !on("_SPEAKER") {
                 let master = padValue(prefix + "_CONTROLLER_SPEAKER", parent: parent)
                 if master == "0" || (master == nil && !on("_SPEAKER")) {
                     return key == prefix + "_SCANNER"
-                        ? "Turn on Controller speaker under Basic to use the police scanner."
-                        : "Turn on Controller speaker under Basic."
+                        ? L("Turn on Controller speaker under Basic to use the police scanner.")
+                        : L("Turn on Controller speaker under Basic.")
                 }
                 if !on("_AUDIO") && !on("_SPEAKER") {
-                    return "Turn on USB audio observer and USB speaker trial under Advanced → Gestures, USB and diagnostics."
+                    return L("Turn on USB audio observer and USB speaker trial under Advanced → Gestures, USB and diagnostics.")
                 }
-                let needed = on("_AUDIO") ? "USB speaker trial" : "USB audio observer"
-                return "Turn on \(needed) under Advanced → Gestures, USB and diagnostics."
+                let needed = on("_AUDIO") ? L("USB speaker trial") : L("USB audio observer")
+                return LF("Turn on %@ under Advanced → Gestures, USB and diagnostics.", needed)
             }
         default: break
         }
@@ -349,17 +350,17 @@ extension Settings {
             }
         }
         let key = parent[option.id] ?? fallback()
-        guard let label = option.choices.first(where: { $0.0 == key })?.1 else { return "Default" }
-        return parent[option.id] == nil ? "Default · \(label)" : "Inherited · \(label)"
+        guard let label = option.choices.first(where: { $0.0 == key })?.1 else { return L("Default") }
+        return parent[option.id] == nil ? LF("Default · %@", label) : LF("Inherited · %@", label)
     }
 
     var padProblem: String? {
         for (key, value) in values where PadOptions.keys.contains(key) && !PadOptions.valid(key, value) {
-            return key == PadOptions.rgb ? "Enter six hexadecimal digits for the DualSense light bar." : "Invalid \(key). Choose a value or reset DualSense."
+            return key == PadOptions.rgb ? L("Enter six hexadecimal digits for the DualSense light bar.") : LF("Invalid %@. Choose a value or reset DualSense.", key)
         }
         if padActive(PadOptions.rgb), padValue("WINMAC_DUALSENSE_LIGHT_MODE") == "2",
            !PadOptions.valid(PadOptions.rgb, padValue(PadOptions.rgb) ?? "") {
-            return "Custom light needs a six-digit RGB color."
+            return L("Custom light needs a six-digit RGB color.")
         }
         return nil
     }
@@ -396,13 +397,13 @@ struct Settings: Codable {
     /// The Upscaler menu says what will run: without the optional FSR 4 component, MetalFX temporal upscales
     /// whatever FSR 4 choice is saved, so the default is named for it and the FSR 4 choices cannot be picked.
     func upscalerDefault(fsrInstalled: Bool) -> String {
-        fsrInstalled ? upscaler.defaultLabel : "MetalFX temporal (default)"
+        fsrInstalled ? upscaler.defaultLabel : L("MetalFX temporal (default)")
     }
 
     func upscalerLabel(_ value: String, _ label: String, fsrInstalled: Bool, reducedGrid: Bool = true) -> String {
         guard value.hasPrefix("fsr4-") else { return label }
-        if fsrInstalled && !reducedGrid && Self.needsReducedGrid(value) { return label + " (reinstall FSR 4)" }
-        return fsrInstalled ? label : label + " (not installed)"
+        if fsrInstalled && !reducedGrid && Self.needsReducedGrid(value) { return LF("%@ (reinstall FSR 4)", label) }
+        return fsrInstalled ? label : LF("%@ (not installed)", label)
     }
 
     /// The reduced-grid choices came with the port's v4.7 release: an install of v3.2 from before keeps its own
@@ -417,12 +418,12 @@ struct Settings: Codable {
     func upscalerHint(fsrInstalled: Bool) -> String {
         let saved = values[upscaler.id]?.hasPrefix("fsr4-") == true
         if fsrInstalled { return upscaler.hint + (Self.fsrNative ? "" : Self.fsrSlowerHint) }
-        return (saved ? "FSR 4 is not installed, so MetalFX temporal upscales instead of this choice. " : "MetalFX temporal upscales. ")
-            + "To use FSR 4, which keeps thin details steady in motion, install it on System → FSR 4 upscaler."
+        return (saved ? L("FSR 4 is not installed, so MetalFX temporal upscales instead of this choice. ") : L("MetalFX temporal upscales. "))
+            + L("To use FSR 4, which keeps thin details steady in motion, install it on System → FSR 4 upscaler.")
     }
 
     /// Said on M1 to M4, where FSR 4 is the default as on M5 and costs more.
-    static let fsrSlowerHint = " On M1 to M4 FSR 4 costs more GPU time than on M5: choose MetalFX temporal if the frame rate matters more."
+    static let fsrSlowerHint = L(" On M1 to M4 FSR 4 costs more GPU time than on M5: choose MetalFX temporal if the frame rate matters more.")
 
     /// Native ARM64 Wine requires macOS 27 (for Apple's cross-architecture-support entitlement).
     /// A variable so that the launcher test covers both cases on any Mac.
@@ -444,20 +445,20 @@ struct Settings: Codable {
 
     func runtimeLabel(_ value: String, _ label: String, arm64Installed: Bool, crossArch: Bool) -> String {
         switch value {
-        case "arm64-crossarch": return (arm64Installed && crossArch) ? label : label + " (not installed)"
-        case "arm64-fex": return arm64Installed ? label : label + " (not installed)"
+        case "arm64-crossarch": return (arm64Installed && crossArch) ? label : LF("%@ (not installed)", label)
+        case "arm64-fex": return arm64Installed ? label : LF("%@ (not installed)", label)
         default: return label
         }
     }
 
     func runtimeHint(arm64Installed: Bool, crossArch: Bool) -> String {
         if arm64Installed && crossArch {
-            return "Rosetta 2 is the default. Native ARM64 is installed with Apple CrossArchitecture.framework and FEX-darwin."
+            return L("Rosetta 2 is the default. Native ARM64 is installed with Apple CrossArchitecture.framework and FEX-darwin.")
         }
         if arm64Installed {
-            return "Rosetta 2 is the default. Native ARM64 is installed with FEX-darwin. To enable CrossArchitecture, add GPTK 4.0 beta 4+ or CrossOver Preview on System → Native ARM64 Wine."
+            return L("Rosetta 2 is the default. Native ARM64 is installed with FEX-darwin. To enable CrossArchitecture, add GPTK 4.0 beta 4+ or CrossOver Preview on System → Native ARM64 Wine.")
         }
-        return "Rosetta 2 runs the game by default. To use Native ARM64 Wine on macOS 27+, install it on System → Native ARM64 Wine."
+        return L("Rosetta 2 runs the game by default. To use Native ARM64 Wine on macOS 27+, install it on System → Native ARM64 Wine.")
     }
 
     /// Whether the GPU runs FSR 4 on the port's tensor kernels (Apple GPU family 10, M5). M1 to M4 run its slower
@@ -480,11 +481,11 @@ struct Settings: Codable {
 
     var lightingHint: String {
         switch values["RAYS"] {
-        case "0": "Usually fastest overall. Even fill lighting without ray tracing."
-        case "1": "Usually the fastest ray tracing on supported Macs. Uses Metal ray queries."
-        case "compute": "Slower ray tracing without hardware ray queries. Try 1280 × 720 for better performance."
-        case "hybrid": "Experimental. Needs your own shader folder (custom variable WINMAC_SHADERS_DIR); without one it runs as Hardware rays."
-        default: "Normally uses fill lighting. Choose No rays for speed or Hardware rays for fast ray tracing."
+        case "0": L("Usually fastest overall. Even fill lighting without ray tracing.")
+        case "1": L("Usually the fastest ray tracing on supported Macs. Uses Metal ray queries.")
+        case "compute": L("Slower ray tracing without hardware ray queries. Try 1280 × 720 for better performance.")
+        case "hybrid": L("Experimental. Needs your own shader folder (custom variable WINMAC_SHADERS_DIR); without one it runs as Hardware rays.")
+        default: L("Normally uses fill lighting. Choose No rays for speed or Hardware rays for fast ray tracing.")
         }
     }
 
@@ -578,32 +579,32 @@ struct Settings: Codable {
         let base = root.resolvingSymlinksInPath().path.lowercased()
         for file in [exe, folder, profile] where !file.isEmpty {
             let path = URL(fileURLWithPath: file).resolvingSymlinksInPath().path.lowercased()
-            if path == base || path.hasPrefix(base + "/") { return "Keep game files and profiles outside the WinMac folder." }
+            if path == base || path.hasPrefix(base + "/") { return L("Keep game files and profiles outside the WinMac folder.") }
             var dir: ObjCBool = false
             if !fm.fileExists(atPath: file, isDirectory: &dir) || !fm.isReadableFile(atPath: file) || dir.boolValue != (file == folder) {
-                return "Choose a readable path for \(file)."
+                return LF("Choose a readable path for %@.", file)
             }
         }
         if environment["BRIDGE_DIR"] == "metal-speaker-trial" {
             for file in ["x86_64-unix/winmac_metal.so", "x86_64-windows/winmac_metal.dll"] {
                 if !fm.isReadableFile(atPath: root.appendingPathComponent("target/metal-speaker-trial/" + file).path) {
-                    return "Wired speaker support is missing. Run Setup from System or turn off USB speaker trial in Controls → DualSense → Advanced."
+                    return L("Wired speaker support is missing. Run Setup from System or turn off USB speaker trial in Controls → DualSense → Advanced.")
                 }
             }
         }
         if !fm.isExecutableFile(atPath: root.appendingPathComponent(arguments[0]).path) {
-            return "Keep WinMac.app in the main WinMac folder next to setup.sh."
+            return L("Keep WinMac.app in the main WinMac folder next to setup.sh.")
         }
-        if exe.isEmpty || !exe.lowercased().hasSuffix(".exe") { return "Choose your game’s .exe file." }
-        if folder.isEmpty { return "Choose your game folder." }
+        if exe.isEmpty || !exe.lowercased().hasSuffix(".exe") { return L("Choose your game’s .exe file.") }
+        if folder.isEmpty { return L("Choose your game folder.") }
         return executableProblem()
     }
 
     /// Quick header check before launch. The loader still validates the PE image.
     private func executableProblem() -> String? {
-        let choose = "Choose the 64-bit x86 (AMD64 PE32+) .exe from your game dump."
-        let malformed = "The selected .exe has a missing or damaged PE header. " + choose
-        let unreadable = "Could not read the selected .exe. Check its permissions or choose another file."
+        let choose = L("Choose the 64-bit x86 (AMD64 PE32+) .exe from your game dump.")
+        let malformed = L("The selected .exe has a missing or damaged PE header. ") + choose
+        let unreadable = L("Could not read the selected .exe. Check its permissions or choose another file.")
 
         // Nonblocking open avoids waiting on a FIFO. Inspect the opened file so symlinks still work.
         let fd = open(exe, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
@@ -613,7 +614,7 @@ struct Settings: Codable {
         var info = stat()
         guard fstat(fd, &info) == 0 else { return unreadable }
         guard (info.st_mode & S_IFMT) == S_IFREG else {
-            return "Choose a regular file for the game .exe."
+            return L("Choose a regular file for the game .exe.")
         }
 
         let dosSize = 64
@@ -639,14 +640,14 @@ struct Settings: Codable {
                 return malformed
             }
             let magic = word(pe, at: coffEnd)
-            if magic == 0x010b { return "This game .exe is 32-bit (PE32). " + choose }
+            if magic == 0x010b { return L("This game .exe is 32-bit (PE32). ") + choose }
             // The fixed PE32+ optional header is 112 bytes, before any data-directory entries.
             guard magic == 0x020b, optionalSize >= 112 else { return malformed }
 
             let machine = word(pe, at: 4)
-            if machine == 0xaa64 { return "This game .exe uses ARM64. " + choose }
+            if machine == 0xaa64 { return L("This game .exe uses ARM64. ") + choose }
             guard machine == 0x8664 else {
-                return String(format: "This game .exe uses an unsupported CPU architecture (0x%04X). ", machine) + choose
+                return LF("This game .exe uses an unsupported CPU architecture (0x%@). ", String(format: "%04X", machine)) + choose
             }
             return nil
         } catch {
@@ -843,7 +844,7 @@ struct Settings: Codable {
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
             .joined(separator: "\n")
-        return msg.isEmpty ? "wine.app loader check failed (exit \(p.terminationStatus))" : msg
+        return msg.isEmpty ? LF("wine.app loader check failed (exit %@)", String(p.terminationStatus)) : msg
     }
 }
 

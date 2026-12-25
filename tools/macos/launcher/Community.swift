@@ -55,7 +55,7 @@ final class CommunityStore: ObservableObject {
     func report(_ config: CommunityConfig, reason: String) async {
         do {
             try await client.report(config.id, reason: reason)
-            message = "Thanks. “\(config.name)” was reported."
+            message = LF("Thanks. “%@” was reported.", config.displayName)
         } catch { message = error.localizedDescription }
     }
 
@@ -86,6 +86,23 @@ final class CommunityStore: ObservableObject {
     }
 }
 
+// Translate only the bundled examples. A player's own text and shared data stay verbatim.
+private extension CommunityConfig {
+    var displayName: String { builtinConfigs.contains { $0.id == id && $0.name == name } ? L(name) : name }
+    var displayAuthor: String { builtinConfigs.contains { $0.id == id && $0.author == author } ? L(author) : author }
+    var displayNote: String { builtinConfigs.contains { $0.id == id && $0.note == note } ? L(note) : note }
+}
+
+private extension SavedConfig {
+    var displayName: String {
+        guard backup, name.hasPrefix("Before ") else { return name }
+        let original = String(name.dropFirst("Before ".count))
+        return LF("Before %@", builtinConfigs.first { $0.name == original }?.displayName ?? original)
+    }
+}
+
+private let communityLocale = Locale(identifier: LauncherLanguage.current.resolved(preferred: Locale.preferredLanguages).rawValue)
+
 struct CommunityPresets: View {
     @ObservedObject var s: Session
     @StateObject private var store = CommunityStore()
@@ -110,77 +127,79 @@ struct CommunityPresets: View {
             Panel {
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(MacHardware.chip.isEmpty ? "Unknown Mac" : MacHardware.chip).font(.headline)
-                        Text("\(MacHardware.ramGB) GB · macOS \(MacHardware.macOS) · Apple GPU family \(hw.family.map(String.init) ?? "unknown")")
+                        Text(MacHardware.chip.isEmpty ? L("Unknown Mac") : MacHardware.chip).font(.headline)
+                        Text(LF("%@ GB · macOS %@ · Apple GPU family %@", String(MacHardware.ramGB), MacHardware.macOS,
+                                hw.family.map(String.init) ?? L("unknown")))
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Picker("", selection: $tab) {
-                        Text("Community").tag("community")
-                        Text("My configs").tag("mine")
+                    Picker(L("Configs"), selection: $tab) {
+                        Text(L("Community")).tag("community")
+                        Text(L("My configs")).tag("mine")
                     }.pickerStyle(.segmented).labelsHidden().fixedSize()
                 }
                 Text(tab == "community"
-                     ? "Settings that players share and keep improving. Apply one to replace your launch options (your controls and game stay), or copy its line to paste in front of a launch script. Prefer the ones that work well for you so others find them."
-                     : "Save your launch options under a name and switch between them. Share one with the community from here.")
+                     ? L("Settings that players share and keep improving. Apply one to replace your launch options (your controls and game stay), or copy its line to paste in front of a launch script. Prefer the ones that work well for you so others find them.")
+                     : L("Save your launch options under a name and switch between them. Share one with the community from here."))
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if let message = store.message {
                 HStack {
                     Text(message)
                     Spacer()
-                    Button("OK") { store.message = nil }.buttonStyle(.link)
+                    Button(L("OK")) { store.message = nil }.buttonStyle(.link)
                 }.padding(12).background(mint.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
             }
             if tab == "community" { community } else { mine }
         }
         .task(id: "\(sort.rawValue) \(onlyThisMac)") { await store.load(sort: sort, onlyThisMac: onlyThisMac) }
-        .alert("Apply “\(applying?.name ?? "")”?", isPresented: Binding(get: { applying != nil }, set: { if !$0 { applying = nil } })) {
-            Button("Apply") { if let c = applying { apply(c) } }
-            Button("Cancel", role: .cancel) {}
+        .alert(LF("Apply “%@”?", applying?.displayName ?? ""), isPresented: Binding(get: { applying != nil }, set: { if !$0 { applying = nil } })) {
+            Button(L("Apply")) { if let c = applying { apply(c) } }
+            Button(L("Cancel"), role: .cancel) {}
         } message: {
-            Text("Your current launch options are kept under My configs as “Before \(applying?.name ?? "")”. Your game, its folder, the Wine runtime and your controls stay as they are.")
+            Text(LF("Your current launch options are kept under My configs as “Before %@”. Your game, its folder, the Wine runtime and your controls stay as they are.",
+                    applying?.displayName ?? ""))
         }
-        .alert("Restore “\(restoring?.name ?? "")”?", isPresented: Binding(get: { restoring != nil }, set: { if !$0 { restoring = nil } })) {
-            Button("Restore") {
+        .alert(LF("Restore “%@”?", restoring?.displayName ?? ""), isPresented: Binding(get: { restoring != nil }, set: { if !$0 { restoring = nil } })) {
+            Button(L("Restore")) {
                 if let c = restoring {
                     store.save(SavedConfig(name: "Before \(c.name)", from: s.settings, backup: true))
                     s.settings = c.apply(to: s.settings)
-                    store.message = "“\(c.name)” is now your launch options."
+                    store.message = LF("“%@” is now your launch options.", c.displayName)
                 }
             }
-            Button("Cancel", role: .cancel) {}
+            Button(L("Cancel"), role: .cancel) {}
         } message: {
-            Text("This replaces your launch options. The current ones are kept as a backup in My configs.")
+            Text(L("This replaces your launch options. The current ones are kept as a backup in My configs."))
         }
-        .alert("Report “\(reporting?.name ?? "")”", isPresented: Binding(get: { reporting != nil }, set: { if !$0 { reporting = nil } })) {
-            TextField("What is wrong?", text: $reportReason)
-            Button("Report", role: .destructive) {
+        .alert(LF("Report “%@”", reporting?.displayName ?? ""), isPresented: Binding(get: { reporting != nil }, set: { if !$0 { reporting = nil } })) {
+            TextField(L("What is wrong?"), text: $reportReason)
+            Button(L("Report"), role: .destructive) {
                 if let c = reporting { Task { await store.report(c, reason: reportReason) } }
                 reportReason = ""
             }
-            Button("Cancel", role: .cancel) { reportReason = "" }
+            Button(L("Cancel"), role: .cancel) { reportReason = "" }
         } message: {
-            Text("Report spam, broken settings or a config that shares something it should not. Configs reported by several players are hidden.")
+            Text(L("Report spam, broken settings or a config that shares something it should not. Configs reported by several players are hidden."))
         }
-        .alert("Rename", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
-            TextField("Name", text: $newName)
-            Button("Rename") {
+        .alert(L("Rename"), isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+            TextField(L("Name"), text: $newName)
+            Button(L("Rename")) {
                 if var c = renaming, !newName.trimmingCharacters(in: .whitespaces).isEmpty {
                     c.name = newName.trimmingCharacters(in: .whitespaces)
                     c.backup = false
                     store.update(c)
                 }
             }
-            Button("Cancel", role: .cancel) {}
+            Button(L("Cancel"), role: .cancel) {}
         }
         .sheet(item: $sharing) { config in
             ShareConfigSheet(config: config, client: store.client) { id, dropped in
                 var c = config
                 c.sharedID = id
                 store.update(c)
-                store.message = "Shared. Others can find it under Community → Newest."
-                    + (dropped.isEmpty ? "" : " Left out: " + dropped.joined(separator: ", ") + ".")
+                store.message = L("Shared. Others can find it under Community → Newest.")
+                    + (dropped.isEmpty ? "" : LF(" Left out: %@.", dropped.joined(separator: ", ")))
                 tab = "community"
                 sort = .new
                 Task { await store.load(sort: .new, onlyThisMac: onlyThisMac) }
@@ -190,29 +209,37 @@ struct CommunityPresets: View {
 
     // MARK: Community
 
+    private var sortPicker: some View {
+        Picker(L("Sort"), selection: $sort) {
+            ForEach(CommunitySort.allCases) { Text(L($0.label)).tag($0) }
+        }.labelsHidden()
+    }
+
     private var community: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 14) {
-                Picker("Sort", selection: $sort) {
-                    ForEach(CommunitySort.allCases) { Text($0.label).tag($0) }
-                }.pickerStyle(.segmented).labelsHidden().fixedSize()
-                Toggle("Only Macs like this one", isOn: $onlyThisMac).toggleStyle(.switch)
-                    .help("Same GPU family (\(hw.family.map(String.init) ?? "?")) and \(MacHardware.ramGB) GB, or sets for any Mac.")
+                ViewThatFits(in: .horizontal) {
+                    sortPicker.pickerStyle(.segmented).fixedSize()
+                    sortPicker.pickerStyle(.menu).fixedSize()
+                }
+                Toggle(L("Only Macs like this one"), isOn: $onlyThisMac).toggleStyle(.switch).fixedSize()
+                    .help(LF("Same GPU family (%@) and %@ GB, or sets for any Mac.",
+                             hw.family.map(String.init) ?? "?", String(MacHardware.ramGB)))
                 Spacer()
                 if store.loading { ProgressView().controlSize(.small) }
                 Button { Task { await store.load(sort: sort, onlyThisMac: onlyThisMac) } } label: {
                     Image(systemName: "arrow.clockwise")
-                }.help("Load the newest configs")
+                }.help(L("Load the newest configs")).accessibilityLabel(L("Load the newest configs"))
             }
             if !store.online {
-                Text("The community list cannot be reached, so the built-in configs are shown. Prefer and share need a connection.")
+                Text(L("The community list cannot be reached, so the built-in configs are shown. Prefer and share need a connection."))
                     .font(.callout).foregroundStyle(.orange)
             }
             if store.configs.isEmpty && !store.loading {
                 Panel {
                     Text(onlyThisMac
-                         ? "No configs for Macs like this one yet. Turn off “Only Macs like this one” to see all, or share yours from My configs."
-                         : "No configs yet.").foregroundStyle(.secondary)
+                         ? L("No configs for Macs like this one yet. Turn off “Only Macs like this one” to see all, or share yours from My configs.")
+                         : L("No configs yet.")).foregroundStyle(.secondary)
                 }
             }
             ForEach(store.configs) { card($0) }
@@ -224,10 +251,10 @@ struct CommunityPresets: View {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
-                        Text(c.name).font(.title3.bold())
-                        if c.verified { pill("Maintainer tested", color: .blue) }
-                        if c.isNew() { pill("New", color: mint) }
-                        if c.mine { pill("Yours", color: .purple) }
+                        Text(c.displayName).font(.title3.bold())
+                        if c.verified { pill(L("Maintainer tested"), color: .blue) }
+                        if c.isNew() { pill(L("New"), color: mint) }
+                        if c.mine { pill(L("Yours"), color: .purple) }
                     }
                     Text(byline(c)).font(.callout).foregroundStyle(.secondary)
                 }
@@ -237,52 +264,54 @@ struct CommunityPresets: View {
                         .foregroundStyle(c.preferred ? mint : .primary)
                 }
                 .disabled(!store.online || c.mine)
-                .help(c.mine ? "Your own config" : c.preferred ? "You prefer this config. Click to take it back."
-                      : "Prefer: tell others this config works well for you. Once per Mac.")
+                .help(c.mine ? L("Your own config") : c.preferred ? L("You prefer this config. Click to take it back.")
+                      : L("Prefer: tell others this config works well for you. Once per Mac."))
             }
             HStack(spacing: 6) {
-                pill(c.chipTag, color: mint)
-                pill(c.ramTag, color: .orange)
+                pill(c.hardware.chip ?? L("All Macs"), color: mint)
+                pill(c.hardware.ramGB == nil ? L("Any RAM") : c.ramTag, color: .orange)
                 if let macos = c.hardware.macos { pill("macOS " + macos, color: .secondary) }
                 if let fps = c.fps { pill(String(format: "%g fps", fps), color: .orange) }
             }
             lineBox(c.line)
             if !c.note.isEmpty {
-                Text(c.note).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text(c.displayNote).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: 10) {
-                Button("Apply…") { applying = c }.disabled(s.running)
-                    .help(s.running ? "Stop the game first." : "Use these settings for your next launch.")
+                Button(L("Apply…")) { applying = c }.disabled(s.running)
+                    .help(s.running ? L("Stop the game first.") : L("Use these settings for your next launch."))
                 copyButton(id: c.id, text: c.line)
-                Button("Save to My configs") {
+                Button(L("Save to My configs")) {
                     store.save(SavedConfig(name: c.name, switches: c.switches))
-                    store.message = "Saved “\(c.name)” to My configs."
+                    store.message = LF("Saved “%@” to My configs.", c.displayName)
                 }
                 Spacer()
                 Menu {
-                    Button("Copy link") { copy(store.client.link(c.id).absoluteString) }
-                    if store.online && !c.mine { Button("Report…") { reporting = c } }
-                    if c.mine { Button("Remove from community", role: .destructive) { Task { await store.unshare(c) } } }
+                    Button(L("Copy link")) { copy(store.client.link(c.id).absoluteString) }
+                    if store.online && !c.mine { Button(L("Report…")) { reporting = c } }
+                    if c.mine { Button(L("Remove from community"), role: .destructive) { Task { await store.unshare(c) } } }
                 } label: { Image(systemName: "ellipsis.circle") }
-                    .menuStyle(.borderlessButton).fixedSize()
+                    .menuStyle(.borderlessButton).fixedSize().accessibilityLabel(L("More actions"))
             }
         }
     }
 
     private func byline(_ c: CommunityConfig) -> String {
         var parts: [String] = []
-        if !c.author.isEmpty { parts.append("shared by " + c.author) }
+        if !c.author.isEmpty { parts.append(LF("shared by %@", c.displayAuthor)) }
         if let date = c.created {
-            parts.append(RelativeDateTimeFormatter().localizedString(for: date, relativeTo: Date()))
+            let formatter = RelativeDateTimeFormatter()
+            formatter.locale = communityLocale
+            parts.append(formatter.localizedString(for: date, relativeTo: Date()))
         }
-        parts.append(c.prefers == 1 ? "1 player prefers it" : "\(c.prefers) players prefer it")
+        parts.append(c.prefers == 1 ? L("1 player prefers it") : LF("%@ players prefer it", String(c.prefers)))
         return parts.joined(separator: " · ")
     }
 
     private func apply(_ c: CommunityConfig) {
         store.save(SavedConfig(name: "Before \(c.name)", from: s.settings, backup: true))
         s.settings = ConfigMapping.apply(c.switches, to: s.settings)
-        store.message = "Applied “\(c.name)”. Your previous launch options are in My configs."
+        store.message = LF("Applied “%@”. Your previous launch options are in My configs.", c.displayName)
     }
 
     // MARK: My configs
@@ -290,33 +319,33 @@ struct CommunityPresets: View {
     private var mine: some View {
         VStack(alignment: .leading, spacing: 16) {
             Panel {
-                Text("Save the current launch options").font(.headline)
+                Text(L("Save the current launch options")).font(.headline)
                 HStack {
-                    TextField("Name, e.g. Quiet 720p for travel", text: $saveName).textFieldStyle(.roundedBorder)
-                    Button("Save") {
+                    TextField(L("Name, e.g. Quiet 720p for travel"), text: $saveName).textFieldStyle(.roundedBorder)
+                    Button(L("Save")) {
                         store.save(SavedConfig(name: saveName.trimmingCharacters(in: .whitespaces), from: s.settings))
                         saveName = ""
                     }.disabled(saveName.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
                 Divider()
-                Text("Or paste a line of switches").font(.headline)
+                Text(L("Or paste a line of switches")).font(.headline)
                 HStack(alignment: .top) {
                     TextField("RAYS='1' WINMAC_OUTPUT='1920x1080' …", text: $importText, axis: .vertical)
                         .lineLimit(1...4).textFieldStyle(.roundedBorder).font(.system(.caption, design: .monospaced))
-                    Button("Import") {
+                    Button(L("Import")) {
                         let switches = SwitchLine.parse(importText)
                         guard !switches.isEmpty else {
-                            store.message = "No switches found. Paste KEY='value' pairs such as RAYS='1'."
+                            store.message = L("No switches found. Paste KEY='value' pairs such as RAYS='1'.")
                             return
                         }
-                        let name = "Imported " + Date().formatted(date: .abbreviated, time: .shortened)
+                        let name = LF("Imported %@", Date().formatted(.dateTime.year().month().day().hour().minute().locale(communityLocale)))
                         store.save(SavedConfig(name: name, switches: switches))
                         importText = ""
                     }.disabled(importText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
             if store.saved.isEmpty {
-                Panel { Text("No saved configs yet.").foregroundStyle(.secondary) }
+                Panel { Text(L("No saved configs yet.")).foregroundStyle(.secondary) }
             }
             ForEach(store.saved) { savedCard($0) }
         }
@@ -326,26 +355,26 @@ struct CommunityPresets: View {
         let line = SwitchLine.format(c.switches)
         return Panel {
             HStack(spacing: 8) {
-                Text(c.name).font(.title3.bold())
-                if c.backup { pill("Backup", color: .orange) }
-                if c.sharedID != nil { pill("Shared", color: mint) }
+                Text(c.displayName).font(.title3.bold())
+                if c.backup { pill(L("Backup"), color: .orange) }
+                if c.sharedID != nil { pill(L("Shared"), color: mint) }
                 Spacer()
-                Text(c.created.formatted(date: .abbreviated, time: .shortened)).foregroundStyle(.secondary)
+                Text(c.created.formatted(.dateTime.year().month().day().hour().minute().locale(communityLocale))).foregroundStyle(.secondary)
             }
-            lineBox(line.isEmpty ? "Launcher defaults" : line)
+            lineBox(line.isEmpty ? L("Launcher defaults") : line)
             HStack(spacing: 10) {
-                Button("Apply…") { restoring = c }.disabled(s.running)
+                Button(L("Apply…")) { restoring = c }.disabled(s.running)
                 copyButton(id: c.id.uuidString, text: line).disabled(line.isEmpty)
-                Button("Share…") { sharing = c }
+                Button(L("Share…")) { sharing = c }
                     .disabled(line.isEmpty || c.sharedID != nil || !store.online)
-                    .help(c.sharedID != nil ? "Already shared." : "Share with the community.")
+                    .help(c.sharedID != nil ? L("Already shared.") : L("Share with the community."))
                 Spacer()
                 Menu {
-                    Button("Rename…") { newName = c.name; renaming = c }
-                    if let id = c.sharedID { Button("Copy community link") { copy(store.client.link(id).absoluteString) } }
-                    Button("Delete", role: .destructive) { store.remove(c) }
+                    Button(L("Rename…")) { newName = c.name; renaming = c }
+                    if let id = c.sharedID { Button(L("Copy community link")) { copy(store.client.link(id).absoluteString) } }
+                    Button(L("Delete"), role: .destructive) { store.remove(c) }
                 } label: { Image(systemName: "ellipsis.circle") }
-                    .menuStyle(.borderlessButton).fixedSize()
+                    .menuStyle(.borderlessButton).fixedSize().accessibilityLabel(L("More actions"))
             }
         }
     }
@@ -362,7 +391,7 @@ struct CommunityPresets: View {
     }
 
     private func copyButton(id: String, text: String) -> some View {
-        Button(copiedID == id ? "Copied" : "Copy line") {
+        Button(copiedID == id ? L("Copied") : L("Copy line")) {
             copy(text)
             copiedID = id
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { if copiedID == id { copiedID = nil } }
@@ -406,30 +435,31 @@ struct ShareConfigSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Share with the community").font(.title2.bold())
-            TextField("Name", text: $name).textFieldStyle(.roundedBorder)
-            TextField("Your name (optional)", text: $author).textFieldStyle(.roundedBorder)
-            TextField("What it is good for, what you measured (optional)", text: $note, axis: .vertical)
+            Text(L("Share with the community")).font(.title2.bold())
+            TextField(L("Name"), text: $name).textFieldStyle(.roundedBorder)
+            TextField(L("Your name (optional)"), text: $author).textFieldStyle(.roundedBorder)
+            TextField(L("What it is good for, what you measured (optional)"), text: $note, axis: .vertical)
                 .lineLimit(2...5).textFieldStyle(.roundedBorder)
             HStack {
-                TextField("Average fps (optional)", text: $fps).textFieldStyle(.roundedBorder).frame(width: 190)
-                Picker("Suggest for", selection: $scope) {
+                TextField(L("Average fps (optional)"), text: $fps).textFieldStyle(.roundedBorder).frame(width: 190)
+                Picker(L("Suggest for"), selection: $scope) {
                     Text("\(MacHardware.chipName) · \(MacHardware.ramGB) GB").tag(0)
-                    Text("Any Mac with \(MacHardware.ramGB) GB").tag(1)
-                    Text("Any Mac").tag(2)
+                    Text(LF("Any Mac with %@ GB", String(MacHardware.ramGB))).tag(1)
+                    Text(L("Any Mac")).tag(2)
                 }.fixedSize()
             }
             Text(SwitchLine.format(config.switches))
                 .font(.system(.caption, design: .monospaced)).textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading).padding(10)
                 .background(ink.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
-            Text("Shared publicly with macOS \(MacHardware.macOS). Controls, folders and paths are never shared. Do not add links, file hashes or build numbers: the server refuses them.")
+            Text(LF("Shared publicly with macOS %@. Controls, folders and paths are never shared. Do not add links, file hashes or build numbers: the server refuses them.",
+                    MacHardware.macOS))
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if let error { Text(error).foregroundStyle(.red) }
             HStack {
                 Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Share") { Task { await send() } }
+                Button(L("Cancel")) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(L("Share")) { Task { await send() } }
                     .keyboardShortcut(.defaultAction)
                     .disabled(sending || name.trimmingCharacters(in: .whitespaces).count < 3)
             }
@@ -443,7 +473,7 @@ struct ShareConfigSheet: View {
         defer { sending = false }
         let measured = Double(fps.replacingOccurrences(of: ",", with: "."))
         if !fps.isEmpty && measured == nil {
-            error = "Enter the frame rate as a number, or leave it empty."
+            error = L("Enter the frame rate as a number, or leave it empty.")
             return
         }
         do {

@@ -47,7 +47,8 @@ enum SavesFolder {
         p.waitUntilExit()
         guard p.terminationStatus != 0 else { return nil }
         let message = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        return message.isEmpty ? "The saves folder could not be changed (exit \(p.terminationStatus))." : message
+        return message.isEmpty ? LF("The saves folder could not be changed (exit %@).", String(p.terminationStatus))
+            : message.components(separatedBy: "\n").map { L($0) }.joined(separator: "\n")
     }
 }
 
