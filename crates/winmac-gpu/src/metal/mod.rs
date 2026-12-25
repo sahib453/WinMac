@@ -1150,7 +1150,13 @@ impl Metal {
             ..Default::default()
         };
         // SAFETY: the entry's struct.
-        unsafe { self.bridge.call(Call::Present, &mut args) };
+        let status = unsafe { self.bridge.call(Call::Present, &mut args) };
+        // The bridge has stopped presenting after Metal revoked access.
+        // Leave the hitch watch on the last real attempt and stop counting FPS.
+        const STATUS_DEVICE_REMOVED: i32 = 0xc00002b6_u32 as i32;
+        if status == STATUS_DEVICE_REMOVED {
+            return;
+        }
         let now = Instant::now();
         LAST_PRESENT_NS.store(now.duration_since(epoch()).as_nanos().max(1) as u64, Ordering::Relaxed);
         let since = *p.since.get_or_insert(now);

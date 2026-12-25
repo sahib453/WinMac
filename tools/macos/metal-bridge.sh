@@ -2340,8 +2340,12 @@ static BOOL fg_drawable_fallback(void)
 }
 
 static void mfx_prewarm(void);
+#include "command-errors.h"
+
 static NTSTATUS present(void *p)
 {
+    // STATUS_DEVICE_REMOVED. Do not acquire more drawables on a revoked device.
+    if (atomic_load(&present_revoked)) return 0xc00002b6u;
     if (tl_on()) { os_unfair_lock_lock(&tl_lock); double nowt = tl_now();
         if (tl_phead && nowt - tl_pres[(tl_phead - 1) % 32] > 0.045 && nowt - tl_slow_at > 6.0 && nowt - tl_last_dump > 2.0) { tl_slow = 1; tl_slow_at = nowt; }
         tl_pres[tl_phead++ % 32] = nowt; os_unfair_lock_unlock(&tl_lock); }
@@ -2913,6 +2917,7 @@ static NTSTATUS present(void *p)
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             defer_unresident_drain(pres_defer_unres);
             if (done.status == MTLCommandBufferStatusError) {
+                note_present_error(done.error);
                 static _Atomic u64 psaid;
                 if (atomic_fetch_add(&psaid, 1) < 4)
                     fprintf(stderr, "winmac_metal: present command buffer failed: code %ld, %s\n",
@@ -5488,13 +5493,8 @@ static int error_encoders(void)
 }
 static void report_error(id<MTLCommandBuffer> done, u64 serial, NSDictionary<NSString *, NSString *> *notes)
 {
-    static _Atomic u64 said, said_code1;
     NSError *e = done.error;
-    if (e.code == 1) {
-        if (atomic_fetch_add(&said_code1, 1) >= 4) return;
-    } else if (atomic_fetch_add(&said, 1) >= 10) {
-        return;
-    }
+    if (!should_report_error(e)) return;
     say_memory("a GPU error");
     fprintf(stderr, "winmac_metal: command buffer %llu failed: code %ld, %s\n", serial, (long)e.code,
             e.localizedDescription.UTF8String ?: "?");

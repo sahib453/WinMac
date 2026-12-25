@@ -696,8 +696,8 @@ impl MetalPipeline {
             dump_compute(&shaders[0].hash, &c, host[0].0);
             return match m.compute_pipeline(&c) {
                 Ok(p) => {
-                    // With the bridge's GPU times: which program a pipeline it names is.
-                    if names_handles() {
+                    // Compute fault notes also name handles, even without GPU timing.
+                    if names_handles() || encoder_handles() {
                         tracing::info!(handle = format_args!("{:#x}", p.handle), ?shaders, threads = ?p.threads, "metal: compute pipeline made");
                     }
                     let barrier_after = barrier_after_pipes().contains(&shaders[0].hash.to_ascii_lowercase());
@@ -964,6 +964,14 @@ fn names_handles() -> bool {
     *ON.get_or_init(|| {
         std::env::var_os("WINMAC_METAL_GPU_TIMES").is_some()
             || std::env::var("WINMAC_METAL_FRAME_LEVELS").as_deref() == Ok("2")
+    })
+}
+
+// Match error_encoders() in the bridge, including an explicit opt-out.
+fn encoder_handles() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("WINMAC_METAL_ERROR_ENCODERS").is_some_and(|v| !v.is_empty() && v != "0")
     })
 }
 

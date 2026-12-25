@@ -296,6 +296,16 @@ If you see new GPU errors, crashes at start, flickering or wrong colours, add th
 - **Black patches on faces and necks** with the Series X profile at 2304 × 1440 and Quality are gone: that size now renders at 1552 × 970.
 - **Native ARM64 setup** no longer stops with `Undefined symbols: _thread_set_x86_64_compat` where Xcode's SDK lacks that function (#649). Checked by linking only, not with the Xcode version it was reported on. Run the ARM64 setup again after updating.
 
+### Video freezes while audio continues after GPU hangs
+
+Applies to all Apple families using the Metal 3 presentation path. Observed on M4 Pro only.
+If the log shows repeated GPU hangs followed by rejected submissions, close the game and restart it.
+Unsaved progress may be lost. For diagnosis, set `WINMAC_METAL_ERROR_ENCODERS=1` to log compute
+pipeline identities (more logging and encoder tracking). With `WINMAC_METAL_REVOKE_GUARD=1` a
+Metal access revocation on the presentation buffer stops further presentation attempts and frame
+counting. The game can still accept input with a frozen picture. This cannot restore GPU access
+or prevent the initial hang.
+
 ### The game closes at the start on M1 and M2 (v0.1.10)
 
 **Applies to:** Apple families 7 and 8 (M1 and M2, every variant), on v0.1.10 only. Families 9 and 10 (M3, M4, M5) are not affected.
