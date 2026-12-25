@@ -215,6 +215,16 @@ Each entry says which Macs it applies to, by chip and Apple GPU family: M1 is fa
 
 **If an AI agent is setting WinMac up for you:** it must read this section, find your chip, and tell you which entries apply to your Mac before the first start.
 
+### Audio breaks up when playback restarts
+
+**Applies to:** native ARM64 Wine on Apple family 9. Tested offline on M4 Pro only.
+
+With the rebuilt audio driver, `WINMAC_AUDIO_SHARED_CLOCK=1` keeps shared playback
+from changing the hardware buffer size when the client and device sample rates
+differ. This leaves the timer and cushion unchanged, so an overloaded device
+can still underrun. Leave it unset for the original behavior. Playback and impact on frame times
+still need in-game verification.
+
 ### Coloured speckles on water, and fringes on edges in dark scenes
 
 **Applies to:** seen on Apple family 10 (M5 Air, M5 Pro, M5 Max, with temporal upscaling) and on an M6; other families are not measured.
