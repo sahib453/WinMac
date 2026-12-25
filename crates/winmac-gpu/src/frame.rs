@@ -52,8 +52,8 @@ pub(crate) fn timing_tests() -> std::sync::MutexGuard<'static, ()> {
 /// title's own frame-rate setting, from which the title makes both the interval it asks for and the least step
 /// of its game clock, so the world keeps its speed at any limit. The clock takes the limit at once, and for
 /// [`CAP_WINDOW`] frames after a change it ignores what the title asks (it reads its old value just before it
-/// takes the new one). After that, the title's 60 Hz request (a display commit) keeps the limit; any other
-/// request (a cutscene's own rate) is the title's.
+/// takes the new one). After that, the title's 60 Hz request (a display commit) and any request faster than the
+/// limit keep the limit; a slower one (a cutscene's own rate) is the title's.
 #[derive(Clone, Copy)]
 struct Cap {
     interval: Duration,
@@ -78,7 +78,7 @@ fn interval_of(fps: u32) -> Duration {
 /// The interval the clock runs at when the title asks for `requested` at `frame`.
 fn capped_interval(cap: Option<Cap>, requested: Duration, frame: u64) -> Duration {
     match cap {
-        Some(c) if frame <= c.until || requested == SIXTIETH => c.interval,
+        Some(c) if frame <= c.until || requested == SIXTIETH || requested < c.interval => c.interval,
         _ => requested,
     }
 }
@@ -313,6 +313,9 @@ mod tests {
         // After it, a 60 Hz display commit keeps the limit; a cutscene's 30 is the title's.
         assert_eq!(capped_interval(cap, SIXTIETH, 11), interval_of(45));
         assert_eq!(capped_interval(cap, thirtieth, 11), thirtieth);
+        // A limit below what the title asks for is kept.
+        let slow = Some(Cap { interval: interval_of(15), until: 10 });
+        assert_eq!(capped_interval(slow, thirtieth, 11), interval_of(15));
         // No limit: the title's request.
         assert_eq!(capped_interval(None, SIXTIETH, 0), SIXTIETH);
     }
