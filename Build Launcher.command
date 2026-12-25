@@ -9,7 +9,17 @@ bundle=WinMac.app/Contents
 work=target/launcher
 mkdir -p "$bundle/MacOS" "$bundle/Resources" "$work/WinMac.iconset"
 export CLANG_MODULE_CACHE_PATH="$PWD/target/launcher-cache"
-swiftc -target arm64-apple-macosx15.0 -O "$src"/{Launch,Bindings,Controls,Update,Session,Style,SetupGuide,DualSense,App,CommunityModel,Community}.swift -o "$work/WinMac"
+sources=("$src"/{Launch,Bindings,Controls,Update,Session,Style,SetupGuide,DualSense,App,CommunityModel,Community}.swift)
+# The Command Line Tools' macOS 27 SDK declares SwiftUI's @State as a macro whose plugin only Xcode has; then the
+# newest SDK they hold that builds the app is used.
+if ! swiftc -target arm64-apple-macosx15.0 -O "${sources[@]}" -o "$work/WinMac" 2> "$work/swiftc.log"; then
+  built=
+  for sdk in $(ls -d "$(xcode-select -p)"/SDKs/MacOSX[0-9]*.sdk 2> /dev/null | sort -rV); do
+    swiftc -sdk "$sdk" -target arm64-apple-macosx15.0 -O "${sources[@]}" -o "$work/WinMac" 2> /dev/null && { built=$sdk; break; }
+  done
+  [[ -n $built ]] || { cat "$work/swiftc.log" >&2; exit 1; }
+  echo "The default SDK does not build the launcher; built with ${built##*/}"
+fi
 swift "$src/Icon.swift" "$work/WinMac.iconset"
 iconutil -c icns "$work/WinMac.iconset" -o "$bundle/Resources/WinMac.icns"
 # Reflect changes to documented switches and script defaults on each build.
