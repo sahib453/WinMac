@@ -44,6 +44,15 @@ struct CommunityTests {
         precondition(onM1.first?.id == "c_m1max32bal")
         precondition(m1.matchScore(chip: "M2", family: 8, ram: 16) < any16.matchScore(chip: "M2", family: 8, ram: 16))
 
+        // Switches that name this Mac's folders and files stay when a config is applied, and are never shared.
+        let local = ["WINMAC_DATA_DIR": "/Volumes/Games/saves", "WINMAC_SAVES_FOLDER": "0", "WINMAC_CONFIG": "mine.toml"]
+        var tied = Settings()
+        tied.extra = local
+        let foreign = m5.switches.merging(["WINMAC_DATA_DIR": "x", "WINMAC_SAVES_FOLDER": "1", "WINMAC_CONFIG": "x.toml"]) { $1 }
+        precondition(ConfigMapping.apply(foreign, to: tied).extra == local, "this Mac's folders must stay")
+        precondition(SavedConfig(name: "Saved", switches: foreign).apply(to: tied).extra == local, "this Mac's folders must stay")
+        precondition(ConfigMapping.switches(from: tied).keys.allSatisfy { local[$0] == nil }, "this Mac's folders must not be shared")
+
         // Applying the maintainer's set: FSR 4 Lite and Balanced are the launcher's defaults, so they stay unset.
         var mine = Settings()
         mine.exe = "/game.exe"
