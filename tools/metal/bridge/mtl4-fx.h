@@ -685,6 +685,8 @@ static BOOL present_mtl4_body_impl(
     mtl4_check_queue_health_locked();
     mtl4_check_disp_queue_health_locked(&mtl4_disp_queue, &mtl4_disp_fence, &mtl4_disp_fence_armed, &mtl4_disp_done_val);
     if (atomic_load(&mtl4_gpu_halted)) {
+        hdr_ui_reset();
+        fg_composite_target = nil;
         pthread_mutex_unlock(&submit_lock);
         a->width = target.width;
         a->height = target.height;
@@ -707,9 +709,11 @@ static BOOL present_mtl4_body_impl(
             || ((fg_composite_target.parentTexture ?: fg_composite_target) == (src.parentTexture ?: src)
                 && fg_composite_target.width == src.width && fg_composite_target.height == src.height
                 && fg_composite_target.pixelFormat == src.pixelFormat));
+    if (hdr_ui.final && (!a->pq || a->overlay)) split = NO;
     if (before_fg && mfx_fg_enabled && mfx_fg_ok && !(a->frame % 120))
         fprintf(stderr, "pace32 projection frame=%llu enabled=%d failed=%d captured=%d split=%d overlay=%d\n",
                 a->frame, (int)fg_project_enabled, (int)fg_project_failed, fg_composite_target != nil, (int)split, !!a->overlay);
+    hdr_ui_next(src, a->pq && !a->overlay);
     fg_composite_target = nil;
 
     int fg_seeded_this_frame = 0;

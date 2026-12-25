@@ -189,7 +189,10 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     @autoreleasepool {
         const u64 *w = (const u64 *)(uintptr_t)a->stream;
         pthread_mutex_lock(&submit_lock);
-        if (fg_composite_target && fg_tail_target_write_op(fg_composite_target, w, 0, a->words)) fg_composite_target = nil;
+        if (fg_composite_target && fg_tail_target_write_op(fg_composite_target, w, 0, a->words)) {
+            fg_composite_target = nil;
+            hdr_ui.saved = hdr_ui.final = NO;
+        }
         mtl4_check_queue_health_locked();
 
         if (atomic_load(&mtl4_gpu_halted)) {
@@ -1343,12 +1346,40 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                     ce4_stages_dirty |= MTLStageBlit;
                                     [cb_retain addObject:cur_c];
                                     fg_composite_target = t;
+                                    hdr_ui.saved = hdr_ui.final = NO;
                                 }
                             }
                         }
                     }
                 }
                 M4_END_R4();
+                // Metal 4, family 9: take a PQ copy before the HUD is blended into the linear scene.
+                if (hdr_ui.width && mfx_fg_enabled && o[0] && !fg_composite_target
+                    && hdr_ui_pass(OBJ(o[0]), o, w, at + len, a->words)
+                    && atomic_load_explicit(&fg_snap_valid, memory_order_acquire) && hdr_ui_prepare()) {
+                    id<MTLTexture> scene = OBJ(o[0]);
+                    if (!cb_retain) cb_retain = [NSMutableArray new];
+                    id<MTLTexture> clean = mfx_ensure_private_tex(
+                        &fg_curr_color, &fg_curr_w, &fg_curr_h, &fg_curr_fmt, &fg_curr_usage,
+                        scene.width, scene.height, hdr_ui.fmt,
+                        MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | fg_ui_color_extra_usage, cb_retain);
+                    if (clean) {
+                        M4_PREP_DISPATCH();
+                        if (ok) {
+                            if (compute_dirty) [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                                                            visibilityOptions:MTL4VisibilityOptionDevice];
+                            [ce4 setComputePipelineState:hdr_ui_encode];
+                            M4_RESET_C();
+                            [at_c setTexture:scene.gpuResourceID atIndex:0];
+                            [at_c setTexture:clean.gpuResourceID atIndex:1];
+                            [ce4 dispatchThreads:MTLSizeMake(scene.width, scene.height, 1) threadsPerThreadgroup:hdr_ui_group_size()];
+                            ce4_stages_dirty |= MTLStageDispatch;
+                            compute_dirty = 1;
+                            [cb_retain addObjectsFromArray:@[scene, clean]];
+                            hdr_ui.saved = YES;
+                        }
+                    }
+                }
                 // Pre-overwrite render-pass depth/MV snapshot for opt-in FG pass capture.
                 {
                     struct fg_pass_targets *ow_slot = NULL;
@@ -3451,6 +3482,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         free(rect_offs);
 
         if (!ok) {
+            hdr_ui_reset();
+            fg_composite_target = nil;
             if (cb_open) [cb4 endCommandBuffer];
             if (mid_committed) {
                 u64 err_serial = ++last_serial;

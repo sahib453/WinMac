@@ -31,6 +31,87 @@ int main(void)
         OP(K_END_PASS, 1), OP(K_BARRIER, 1)
     };
     assert(fg_composite_pipeline(pass, stream, 0, 11) == 9);
+    assert(hdr_ui_one_draw(stream, 0, 11));
+    assert(!hdr_ui_one_draw(stream, 0, 9));
+    // Exercise the M3 Max HDR path with real textures and a synthetic command stream.
+    @autoreleasepool {
+        device = MTLCreateSystemDefaultDevice();
+        if (device && winmac_family(device) == 1009) {
+            gpu_family = 1009;
+            // Exercise full and partial groups on both axes.
+            enum { width = 37, height = 9 };
+            id<MTLTexture> (^tex)(MTLPixelFormat) = ^id<MTLTexture>(MTLPixelFormat fmt) {
+                MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                    width:width height:height mipmapped:NO];
+                d.storageMode = MTLStorageModeShared;
+                d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+                if (fmt == MTLPixelFormatRGB10A2Unorm) d.usage |= MTLTextureUsageShaderWrite;
+                return [device newTextureWithDescriptor:d];
+            };
+            id<MTLTexture> scene = tex(MTLPixelFormatRG11B10Float), layer = tex(MTLPixelFormatRGBA8Unorm);
+            id<MTLTexture> pq = tex(MTLPixelFormatRGB10A2Unorm);
+            assert(scene && layer && pq);
+            hdr_ui_next(pq, YES);
+            assert(!hdr_ui.width);
+            fg_ui_split_enabled = YES;
+            gpu_family = 1010;
+            hdr_ui_next(pq, YES);
+            assert(!hdr_ui.width);
+            gpu_family = 1009;
+            hdr_ui_next(layer, YES);
+            assert(!hdr_ui.width);
+            hdr_ui_next(pq, NO);
+            assert(!hdr_ui.width);
+            hdr_ui_next(pq, YES);
+            assert(!hdr_ui_pass(scene, pass, stream, 0, 11));
+            assert(!hdr_ui_pass(scene, pass, stream, 0, 11));
+            pass[2] = 1;
+            assert(!hdr_ui_pass(layer, pass, stream, 0, 11));
+            pass[2] = 0;
+            assert(!hdr_ui_pass(tex(MTLPixelFormatRG11B10Float), pass, stream, 0, 11));
+            assert(!hdr_ui_pass(scene, pass, stream, 0, 11));
+            pass[2] = 1;
+            assert(!hdr_ui_pass(layer, pass, stream, 0, 11));
+            pass[2] = 0;
+            assert(hdr_ui_pass(scene, pass, stream, 0, 11));
+            hdr_ui.saved = YES;
+            assert(!hdr_ui_pass(pq, pass, stream, 0, 11));
+            assert(hdr_ui.final && fg_composite_target == pq);
+            u64 copy[16] = {OP(K_COPY_TEXTURE, 16)};
+            copy[10] = (u64)(__bridge void *)layer;
+            assert(!fg_tail_target_write_op(pq, copy, 0, 16));
+            copy[10] = (u64)(__bridge void *)pq;
+            assert(fg_tail_target_write_op(pq, copy, 0, 16) == K_COPY_TEXTURE);
+            hdr_ui_next(pq, YES);
+            assert(!hdr_ui.saved && !hdr_ui.final && !hdr_ui.scene);
+            assert(!fg_composite_target);
+            hdr_ui_reset();
+            fg_ui_split_enabled = NO;
+            assert(hdr_ui_prepare());
+            uint32_t pixels[width * height];
+            for (int i = 0; i < width * height; ++i) pixels[i] = i ? ((15u<<6) | (15u<<17) | (15u<<27)) : 0;
+            MTLRegion r = MTLRegionMake2D(0, 0, width, height);
+            [scene replaceRegion:r mipmapLevel:0 withBytes:pixels bytesPerRow:sizeof(uint32_t) * width];
+            id<MTLCommandQueue> q = [device newCommandQueue];
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+            [ce setComputePipelineState:hdr_ui_encode];
+            [ce setTexture:scene atIndex:0];
+            [ce setTexture:pq atIndex:1];
+            [ce dispatchThreads:MTLSizeMake(width,height,1) threadsPerThreadgroup:hdr_ui_group_size()];
+            [ce endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.status == MTLCommandBufferStatusCompleted);
+            [pq getBytes:pixels bytesPerRow:sizeof(uint32_t) * width fromRegion:r mipmapLevel:0];
+            assert(pixels[0] == 0xc0000000u);
+            for (int i = 1; i < width * height; ++i) {
+                assert(pixels[i] >> 30 == 3);
+                for (int c = 0; c < 3; ++c) assert(abs((int)((pixels[i] >> (10*c)) & 1023) - 153) <= 1);
+            }
+            puts("HDR UI pass sequence, copy destination and GPU PQ values passed");
+        }
+    }
     for (unsigned i = 0; i < 10; ++i) assert(!fg_composite_pipeline(pass, stream, 0, i));
     // Mip, actions, second target, depth, stencil, multisampling, layers.
     unsigned fields[] = {1, 2, 5, 40, 44, 50, 51};
@@ -70,6 +151,7 @@ int main(void)
     u64 twice[] = {OP(K_RENDER_PIPELINE, 3), 9, 0, OP(K_DRAW, 6), 3, 0, 6, 1, 0,
                    OP(K_DRAW, 6), 3, 0, 6, 1, 0, OP(K_END_PASS, 1)};
     assert(!fg_composite_pipeline(pass, twice, 0, 16));
+    assert(!hdr_ui_one_draw(twice, 0, 16));
     // Single-plane UI split is decoupled from M5-only projection and is opt-in.
     assert(!fg_ui_split_env(NO, NULL));
     assert(!fg_ui_split_env(NO, ""));

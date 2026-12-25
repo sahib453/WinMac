@@ -194,6 +194,7 @@ static int mfx_fg_enabled;
 // Immutable after device setup. Pipeline creation can run on worker threads.
 static BOOL fg_project_enabled;
 static BOOL fg_ui_split_enabled;
+static void hdr_ui_reset(void);
 static char fg_composite_tag;
 static BOOL fg_ui_split_env(BOOL proj, const char *uopt)
 {
@@ -1281,6 +1282,7 @@ static void fg_motion_result(BOOL fast)
 }
 static void fg_drop_projection(void)
 {
+    hdr_ui_reset();
     fg_composite_target = nil;
     fg_project_ready = fg_prev_split = fg_was_projected = NO;
 }
@@ -2381,6 +2383,7 @@ static NTSTATUS present(void *p)
                     atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
                     fg_need_reset = 1;
                 } else if (fg_ui_split_enabled) {
+                    hdr_ui_reset();
                     fg_composite_target = nil;
                 }
                 if (fg_pass_capture_enabled()) fg_pass_reset_frame();
@@ -2423,6 +2426,7 @@ static NTSTATUS present(void *p)
                 return 0;
             }
         }
+        hdr_ui_reset();
         id<MTLTexture> src = a->texture ? OBJ(a->texture) : nil;
         int filter = pipeline ? present_filter() : 0;
         id<MTLTexture> present_src = src;
@@ -4413,6 +4417,7 @@ enum {
 };
 
 #include "fg-ui-split.h"
+#include "fg-hdr-scene.h"
 
 // Indirect records are clamped on the GPU before they run, as the D3D12
 // path clamps them (src/indirect-clamp.hlsl, the same rules): vertex and
