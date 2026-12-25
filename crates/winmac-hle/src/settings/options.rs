@@ -27,6 +27,11 @@ pub enum Target {
     /// The frame-rate counter in the window's corner (`winmac_gpu::live`):
     /// 0 off, 1 on.
     FrameCounter,
+    /// The title's own frame-rate limit (its settings block, `video.frameRateLimit`): frames a second,
+    /// from which the title makes its frame interval and its game clock's least step.
+    FrameRate,
+    /// How far world detail is drawn, as a part of the title's own distance (`crate::population::ask_detail`).
+    DetailDistance,
     /// First-person camera view (`crate::firstperson`): 0 off, 1 on (also toggled with F7).
     FirstPerson,
     /// First-person horizontal FOV in degrees (70..=120, 0 = title default).
@@ -196,6 +201,30 @@ pub const SETTINGS: &[Setting] = &[
         about: "The counter in the window's top left corner, all of it: the frame rate and frame time (with frame generation making frames, the rate shown, marked FG), the Mac's CPU and the program's memory, and while Metal pipelines are being built, how many are pending and done.",
         target: Target::FrameCounter,
         choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "frame_rate",
+        page: Page::Picture,
+        label: "Frame-rate limit",
+        about: "The most frames a second the title makes. It is the title's own setting, so the world keeps its speed at any limit (physics, driving and animation follow it). Set it only as high as your Mac holds steadily.",
+        target: Target::FrameRate,
+        choices: &[
+            c("20", 20.0), c("25", 25.0), c("30", 30.0), c("35", 35.0), c("40", 40.0), c("45", 45.0),
+            c("50", 50.0), c("55", 55.0), c("60", 60.0), c("72", 72.0), c("90", 90.0), c("120", 120.0),
+        ],
+        when: When::Now,
+    },
+    Setting {
+        key: "detail_distance",
+        page: Page::Picture,
+        label: "Object detail distance",
+        about: "How far away buildings, trees and objects keep their detail, against the title's own distance (1). Lower shows them later and saves GPU time and memory; higher costs both.",
+        target: Target::DetailDistance,
+        choices: &[
+            c("0.5", 0.5), c("0.6", 0.6), c("0.7", 0.7), c("0.8", 0.8), c("0.9", 0.9), c("1", 1.0), c("1.25", 1.25),
+            c("1.5", 1.5),
+        ],
         when: When::Now,
     },
     Setting {

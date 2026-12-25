@@ -247,6 +247,8 @@ mod shader_replace;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod postfx;
 pub mod photo;
+// mac: native HDR10 output (`WINMAC_HDR=1`); its policy is plain std, so its tests run everywhere.
+pub mod hdr;
 #[cfg(windows)]
 mod shadow;
 #[cfg(any(windows, test))]
@@ -557,6 +559,11 @@ pub use winmac_pipeline::make_dir;
 #[cfg(windows)]
 pub fn promote_current_thread_qos(realtime: bool) -> (bool, i32, i64, i64) {
     metal::bridge::promote_current_thread_qos(realtime)
+}
+
+/// Whether `[at, at + len)` is mapped and writable, without Wine's memory lock; `None`: Wine must be asked.
+pub fn memory_writable(at: usize, len: usize) -> Option<bool> {
+    metal::bridge::memory_writable(at, len)
 }
 
 #[cfg(test)]

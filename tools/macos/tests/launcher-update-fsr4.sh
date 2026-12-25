@@ -33,6 +33,15 @@ cat > "$release/tools/macos/metal-bridge.sh" <<'BUILD'
 #!/bin/sh
 set -eu
 printf '%s\n' "$1" >> "$CASE_DIR/builds"
+if [ "${WINMAC_BRIDGE_ARCH:-}" = arm64 ]; then
+    # Run the selected compiler from the staged release, as the real bridge build does.
+    "$2"
+    mkdir -p "$1/aarch64-unix" "$1/aarch64-windows" "$1/arm64-unix"
+    echo new-so > "$1/aarch64-unix/winmac_metal.so"
+    echo new-dll > "$1/aarch64-windows/winmac_metal.dll"
+    echo new-dylib > "$1/arm64-unix/winmac_metal.dylib"
+    exit 0
+fi
 if [ "$1" = target/metal-fsr4 ]; then
     test "$WINMAC_BUILD_FSR4" = 1
     if [ "$UPDATE_CASE" = noted-root ]; then
@@ -42,7 +51,7 @@ if [ "$1" = target/metal-fsr4 ]; then
     fi
     if [ "$UPDATE_CASE" = build-failure ]; then exit 1; fi
 fi
-mkdir -p "$1/x86_64-unix" "$1/x86_64-windows"
+mkdir -p "$1/x86_64-unix" "$1/x86_64-windows" "$1/arm64-unix"
 echo new-family > "$1/gpu-family"
 case "$UPDATE_CASE/$1" in
     metal-failure/target/metal|speaker-failure/target/metal-speaker-trial|optional-rollback/target/metal-speaker-trial) exit 1 ;;
@@ -52,14 +61,16 @@ case "$UPDATE_CASE/$1" in
 esac
 echo new-so > "$1/x86_64-unix/winmac_metal.so"
 echo new-dll > "$1/x86_64-windows/winmac_metal.dll"
+echo new-dylib > "$1/arm64-unix/winmac_metal.dylib"
 BUILD
 
 seed_bridge() {
-    mkdir -p "$1/x86_64-unix" "$1/x86_64-windows"
+    mkdir -p "$1/x86_64-unix" "$1/x86_64-windows" "$1/arm64-unix"
     echo old-family > "$1/gpu-family"
     echo old-volume > "$1/x86_64-unix/dualsense-volume"
     echo old-so > "$1/x86_64-unix/winmac_metal.so"
     echo old-dll > "$1/x86_64-windows/winmac_metal.dll"
+    echo old-dylib > "$1/arm64-unix/winmac_metal.dylib"
 }
 
 run_case() {
@@ -70,6 +81,17 @@ run_case() {
     cp -p "$release/.winmac-root" "$release/setup.sh" "$live/"
     touch "$live/WinMac.app/old" "$case_dir/builds"
     local bridge="$live/target/metal-fsr4"
+    if [[ $name == arm64-local ]]; then
+        local cc="$live/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang"
+        mkdir -p "${cc%/*}"
+        printf '#!/bin/sh\nexit 0\n' > "$cc"
+        chmod +x "$cc"
+        for variant in metal-arm64 metal-arm64-fsr4; do
+            mkdir -p "$live/target/$variant/aarch64-windows" "$live/target/$variant/arm64-unix"
+            echo old-dylib > "$live/target/$variant/arm64-unix/winmac_metal.dylib"
+            echo old-dll > "$live/target/$variant/aarch64-windows/winmac_metal.dll"
+        done
+    fi
     seed_bridge "$bridge"
     # install.sh notes the runtime folder it used beside the bridge: the rebuild is against that folder.
     if [[ $name == noted-root ]]; then
@@ -88,6 +110,7 @@ run_case() {
         linked-bridge) link="$bridge" ;;
         linked-unix) link="$bridge/x86_64-unix" ;;
         linked-windows) link="$bridge/x86_64-windows" ;;
+        linked-native) link="$bridge/arm64-unix" ;;
     esac
     if [[ -n $link ]]; then
         mv "$link" "$shared/original"
@@ -100,6 +123,9 @@ run_case() {
             expected_builds=$'target/metal\ntarget/metal-speaker-trial\ntarget/metal-fsr4'
             if [[ $name == optional-rollback ]]; then expected_status=1; else expected_file=new; fi ;;
         metal-failure) expected_builds=target/metal; expected_status=1 ;;
+        arm64-local)
+            expected_builds=$'target/metal-fsr4\ntarget/metal-arm64\ntarget/metal-arm64-fsr4'
+            expected_file=new ;;
         fsr4-only|noted-root) expected_builds=target/metal-fsr4; expected_file=new ;;
         build-failure) expected_builds=target/metal-fsr4 ;;
         rollback) expected_builds=target/metal-fsr4; expected_status=1 ;;
@@ -129,6 +155,7 @@ run_case() {
     if [[ $name != guard-failure ]]; then test "$(cat "$bridge/x86_64-unix/dualsense-volume")" = "$expected_file-volume"; fi
     test "$(cat "$bridge/x86_64-unix/winmac_metal.so")" = "$expected_file-so"
     test "$(cat "$bridge/x86_64-windows/winmac_metal.dll")" = "$expected_file-dll"
+    test "$(cat "$bridge/arm64-unix/winmac_metal.dylib")" = "$expected_file-dylib"
     if [[ $expected_status == 0 ]]; then
         test -f "$live/WinMac.app/new"
     else
@@ -136,10 +163,18 @@ run_case() {
         test ! -e "$live/WinMac.app/new"
     fi
     case "$name" in
+        arm64-local)
+            for variant in metal-arm64 metal-arm64-fsr4; do
+                test "$(cat "$live/target/$variant/aarch64-windows/winmac_metal.dll")" = new-dll
+                test "$(cat "$live/target/$variant/aarch64-unix/winmac_metal.so")" = new-so
+                test "$(cat "$live/target/$variant/arm64-unix/winmac_metal.dylib")" = new-dylib
+            done
+            ;;
         both-bridges)
             for variant in metal metal-speaker-trial; do
                 test "$(cat "$live/target/$variant/gpu-family")" = new-family
                 test "$(cat "$live/target/$variant/x86_64-unix/dualsense-volume")" = new-volume
+                test "$(cat "$live/target/$variant/arm64-unix/winmac_metal.dylib")" = new-dylib
             done
             test "$(cat "$live/target/metal/x86_64-windows/winmac_metal.dll")" = new-dll
             test "$(cat "$live"/.winmac-backup-*/files/target/metal-fsr4/x86_64-windows/winmac_metal.dll)" = old-dll
@@ -154,6 +189,7 @@ run_case() {
             test "$(cat "$live/target/metal/x86_64-windows/winmac_metal.dll")" = new-dll
             test ! -e "$live/target/metal-speaker-trial/x86_64-windows/winmac_metal.dll"
             test ! -e "$live/target/metal-speaker-trial/x86_64-unix/winmac_metal.so"
+            test ! -e "$live/target/metal-speaker-trial/arm64-unix/winmac_metal.dylib"
             test ! -e "$live/target/metal-speaker-trial/gpu-family" ;;
         metal-failure|optional-rollback)
             for variant in metal metal-speaker-trial; do
@@ -170,7 +206,7 @@ run_case() {
 }
 
 for scenario in both-bridges guard-failure speaker-failure metal-failure optional-rollback \
-    fsr4-only noted-root build-failure rollback linked-bridge linked-unix linked-windows \
+    arm64-local fsr4-only noted-root build-failure rollback linked-bridge linked-unix linked-windows linked-native \
     linked-target-with-metal linked-target; do
     (run_case "$scenario")
 done
