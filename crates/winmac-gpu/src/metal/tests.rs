@@ -241,12 +241,13 @@ fn run_binding(m: &Metal, container: &[u8], name: &str) {
         m.wrap(data.at, data.len).unwrap(),
     );
     let at = |offset: u64| wd.gpu + offset;
+    const SAMPLER_SLOT: usize = 3;
     // SAFETY: both heaps hold well over 8 entries of 24 bytes.
     unsafe {
         let views = heap.at.cast::<Entry>();
         views.add(5).write(Entry { gpu: 0, view: texture.resource_id, metadata: 0 });
         views.add(7).write(Entry { gpu: at(0x2000), view: 0, metadata: 256 });
-        samplers.at.cast::<Entry>().add(3).write(Entry { gpu: sampler.resource_id, view: 0, metadata: 0 });
+        samplers.at.cast::<Entry>().add(SAMPLER_SLOT).write(Entry { gpu: sampler.resource_id, view: 0, metadata: 0 });
     }
     let words = data.words();
     words[0x5000 / 4] = 10;
@@ -258,12 +259,18 @@ fn run_binding(m: &Metal, container: &[u8], name: &str) {
     // The top-level argument buffer, as the converter's reflection lays it
     // out: 16 user-data dwords, then each root view's GPU address.
     let mut arguments = [0u8; 128];
-    for (i, v) in [5u32, 3, 7].iter().enumerate() {
+    for (i, v) in [5u32, SAMPLER_SLOT as u32, 7].iter().enumerate() {
         arguments[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
     }
-    for (i, offset) in [0x5000u64, 0x6000, 0x3000, 0x8000, 0x4000, 0x7000].iter().enumerate() {
+    let views = [0x5000u64, 0x6000, 0x3000, 0x8000, 0x4000, 0x7000];
+    for (i, offset) in views.iter().enumerate() {
         arguments[64 + i * 8..72 + i * 8].copy_from_slice(&at(*offset).to_le_bytes());
     }
+    // The converter appends a table pointer after the root views. The one
+    // static sampler can share the linear sampler used by the heap lookup.
+    let table = ws.gpu + (SAMPLER_SLOT * size_of::<Entry>()) as u64;
+    let start = 64 + size_of_val(&views);
+    arguments[start..start + 8].copy_from_slice(&table.to_le_bytes());
     let mut s = Stream::default();
     s.dispatch(pipeline.handle, pipeline.threads, (wh.handle, ws.handle), &arguments, [1, 1, 1]);
     let serial = m.submit(&mut s).expect("submit");
