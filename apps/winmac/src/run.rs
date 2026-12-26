@@ -256,7 +256,8 @@ pub fn run(
                 let at = |rva: u32| image.base() as usize + rva as usize;
                 let sites = patches.iter().map(|(rva, ..)| *rva);
                 if let (Some(first), Some(last)) = (sites.clone().min(), sites.max()) {
-                    winmac_loader::note_hang_check(at(first)..at(last));
+                    // The last jump lands just past itself: its crash path counts too.
+                    winmac_loader::note_hang_check(at(first)..at(last) + 0x20);
                 }
             }
             _ if !off => {}
