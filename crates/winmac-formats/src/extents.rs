@@ -3,7 +3,7 @@
 //! reaches by its bytes only the copies that can hold them, not every
 //! copy flushed.
 
-/// `(start, end, key)` of a copy's memory.
+/// `(start, end, key)` of a copy's memory, with `start < end`.
 type Entry = (usize, usize, usize);
 
 /// The memory extents of copies, each named by the key its holder is
@@ -109,8 +109,11 @@ const SHARE: usize = 2;
 
 impl Extents {
     /// A copy that flushed, its memory `[start, end)` filed under `key`.
+    /// Empty and reversed ranges are ignored.
     pub fn flushed(&mut self, key: usize, start: usize, end: usize) {
-        self.fresh.push((start, end, key));
+        if start < end {
+            self.fresh.push((start, end, key));
+        }
     }
 
     /// Nothing is held any more: as the holders are cleared.
@@ -161,7 +164,7 @@ impl Extents {
 
     /// The keys whose memory can overlap `[from, to)`, in no particular
     /// order. The rest hold none of the window's bytes, whatever is taken
-    /// out of the ones named.
+    /// out of the ones named. Empty and reversed windows return no keys.
     pub fn overlapping(&mut self, from: usize, to: usize) -> impl Iterator<Item = usize> + '_ {
         self.build();
         self.main.walk(from, to).chain(self.tail.walk(from, to))
@@ -198,6 +201,54 @@ mod tests {
         assert_eq!(keys(&mut extents, 0, 0x100), vec![4]);
         assert_eq!(keys(&mut extents, 0x40, 0x40), Vec::<usize>::new());
         assert_eq!(keys(&mut extents, 0x2_0000, 0), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn empty_and_reversed_extents_are_ignored() {
+        let mut extents = Extents::default();
+        extents.flushed(1, 15, 15);
+        extents.flushed(2, 18, 12);
+        assert!(extents.fresh.is_empty());
+        assert!(keys(&mut extents, 10, 20).is_empty());
+        assert!(extents.main.entries.is_empty());
+        assert!(extents.tail.entries.is_empty());
+
+        extents.flushed(3, 0, 20);
+        assert_eq!(keys(&mut extents, 10, 20), [3]);
+        assert!(keys(&mut extents, 15, 15).is_empty());
+        assert!(keys(&mut extents, 18, 12).is_empty());
+    }
+
+    #[test]
+    fn boundaries_survive_tail_promotion_and_clear() {
+        let mut extents = Extents::default();
+        for (key, start, end) in [(1, 10, 30), (2, 10, 20), (3, 20, 30), (4, 40, 50)] {
+            extents.flushed(key, start, end);
+        }
+        assert_eq!(keys(&mut extents, 19, 20), [1, 2]);
+
+        extents.flushed(5, 15, 18);
+        assert_eq!(keys(&mut extents, 15, 18), [1, 2, 5]);
+        assert_eq!(extents.tail.entries.len(), 1);
+
+        extents.flushed(6, 20, 25);
+        extents.flushed(7, 5, 10);
+        extents.flushed(8, 20, 20);
+        extents.flushed(9, 25, 15);
+        assert_eq!(keys(&mut extents, 14, 26), [1, 2, 3, 5, 6]);
+        assert_eq!(extents.main.entries.len(), 7);
+        assert!(extents.tail.entries.is_empty());
+        assert_eq!(keys(&mut extents, 5, 10), [7]);
+        assert_eq!(keys(&mut extents, 20, 25), [1, 3, 6]);
+        assert_eq!(keys(&mut extents, 25, 30), [1, 3]);
+
+        extents.flushed(10, 30, 40);
+        assert_eq!(keys(&mut extents, 30, 40), [10]);
+        assert_eq!(extents.tail.entries.len(), 1);
+        extents.flushed(11, 50, 60);
+        extents.clear();
+        extents.flushed(12, 20, 25);
+        assert_eq!(keys(&mut extents, 0, 60), [12]);
     }
 
     /// Pushed after a lookup and cleared, the extents answer from what
@@ -241,7 +292,12 @@ mod tests {
             };
             for _ in 0..(next() % 40) as usize {
                 let start = base + (next() % 0x100_0000) as usize;
-                let end = start + (next() % 0x4_0000) as usize + 1;
+                let len = (next() % 0x4_0000) as usize + 1;
+                let end = match key % 8 {
+                    0 => start,
+                    1 => start.saturating_sub(len),
+                    _ => start + len,
+                };
                 all.push((start, end, key));
                 extents.flushed(key, start, end);
                 key += 1;
@@ -249,11 +305,10 @@ mod tests {
             for _ in 0..8 {
                 let from = (next() % 0x180_0000) as usize;
                 let to = from + (next() % 0x2_0000) as usize + 1;
-                let mut reached: Vec<_> = extents.overlapping(from, to).collect();
-                reached.sort_unstable();
+                let reached = keys(&mut extents, from, to);
                 let mut walked: Vec<_> = all
                     .iter()
-                    .filter(|&&(start, end, _)| start < to && end > from)
+                    .filter(|&&(start, end, _)| start < end && start.max(from) < end.min(to))
                     .map(|&(_, _, key)| key)
                     .collect();
                 walked.sort_unstable();
