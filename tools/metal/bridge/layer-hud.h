@@ -5,6 +5,28 @@
 
 #include <notify.h>
 
+// `WINMAC_METAL_QUIT_KEY=1` makes Command-Q end the game at once (`_exit`; the launcher's wrappers see the process end
+// and tidy up), where Wine's own Quit asks the title, which may not answer. Unsaved progress is lost, as with a force
+// quit. Main thread only.
+static void install_quit_key_main(void)
+{
+    static int installed;
+    if (installed) return;
+    installed = 1;
+    const char *quit = getenv("WINMAC_METAL_QUIT_KEY");
+    if (!quit || strcmp(quit, "1") != 0) return;
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
+        NSEventModifierFlags mods = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+        if ((mods & NSEventModifierFlagCommand) && !(mods & (NSEventModifierFlagControl | NSEventModifierFlagOption))
+            && [event.charactersIgnoringModifiers caseInsensitiveCompare:@"q"] == NSOrderedSame) {
+            fprintf(stderr, "winmac_metal: Command-Q: the game ends now\n");
+            fflush(stderr);
+            _exit(0);
+        }
+        return event;
+    }];
+}
+
 // 2: a Metal layer on window `hwnd`'s client area, through winemac.
 struct layer_args { u64 hwnd, ok, width, height; char err[128]; };
 static NTSTATUS make_layer(void *p)
@@ -58,6 +80,7 @@ static NTSTATUS make_layer(void *p)
 #if defined(__aarch64__)
                 sync_arm64_metal_view(metal_view);
 #endif
+                install_quit_key_main();
                 install_mouse_monitor_main();
             });
         }

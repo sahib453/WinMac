@@ -54,6 +54,7 @@ let display = [
     Option("METALFX_FG_CLEAN", "Motion clean-up"),
     Option("METAL_ASPECT_16_9", "Aspect ratio", "0:Stretch to fill", "Fit keeps the picture in proportion with black bars where needed. Stretch fills the window or fullscreen display."),
     Option("METAL_PRESENT_FILTER", "Scaling filter", "nearest:Nearest|linear:Linear|metalfx:MetalFX"),
+    Option("METAL_QUIT_KEY", "Command-Q quits at once", "1:On|0:Off", "Ends the game immediately, like Force Quit. Unsaved progress is lost."),
     Option("METAL_RETINA", "Retina resolution", "1:On|0:Off", "Try Off if the window stays black."),
     Option("HDR", "HDR (HDR10)", "1:On|0:Off",
            "Off by default. On a screen with HDR (EDR) headroom, such as a MacBook Pro's XDR display, the game renders HDR10 and highlights go brighter than white. Stays SDR on other screens. Not yet tested with frame generation; if the picture freezes at the start, turn it off."),
