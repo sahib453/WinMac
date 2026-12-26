@@ -291,8 +291,9 @@ impl MenuRelease {
 /// The host actions held before filtering, including the View + Menu chord.
 fn menu_actions(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> u32 {
     use crate::settings as menu;
-    // Virtual keys: F10, the arrows, Enter, Escape, Tab, Page Up, Page Down.
-    const KEYS: [(u8, u32); 10] = [
+    // Virtual keys: F4 (Mod Menu), F10 (Settings), arrows, Enter, Escape, Tab, Page Up, Page Down.
+    const KEYS: [(u8, u32); 11] = [
+        (0x73, menu::TOGGLE_MODS),
         (0x79, menu::TOGGLE),
         (0x26, menu::UP),
         (0x28, menu::DOWN),
@@ -1009,6 +1010,11 @@ impl Hub {
             }
             if f7 {
                 keys.retain(|k| k.virtual_key != 0x76);
+            }
+            // The in-game Mod Menu (`WINMAC_TRAINER=1`): F4 (VK_F4 = 0x73) opens/closes the menu;
+            // strip F4 so the title never sees it.
+            if crate::trainer::enabled() {
+                keys.retain(|k| k.virtual_key != 0x73);
             }
         }
         #[cfg(windows)]

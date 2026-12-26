@@ -25,6 +25,8 @@ pub const BACK: u32 = 0x20;
 pub const PREV_PAGE: u32 = 0x40;
 pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
+/// Opens or closes the in-game Mod Menu directly (`F4` when `WINMAC_TRAINER=1`).
+pub const TOGGLE_MODS: u32 = 0x200;
 
 const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 /// A direction held repeats after this, then this often.
@@ -71,6 +73,32 @@ pub(super) struct Menu {
     /// The keys and mouse buttons down at the last poll, and those pressed since the one before.
     raw: Vec<u8>,
     fresh: Vec<u8>,
+    /// True when showing the in-game Mod Menu (`F4`, or tabbed to `[Mods]` from `F10`).
+    mods_view: bool,
+    /// True when showing the scrollable `[NPCs]` Character & Wildlife Browser tab.
+    npcs_view: bool,
+    /// True when showing the scrollable `[Clothes]` Modular Wardrobe Editor tab.
+    clothes_view: bool,
+    /// Cursor row inside the `[Mods]` tab.
+    mod_cursor: usize,
+    /// Active category index inside `[NPCs]` (`0..NpcCategory::ALL.len()`).
+    npc_cat: usize,
+    /// Selected row inside the filtered `[NPCs]` list.
+    npc_cursor: usize,
+    /// First visible row inside the filtered `[NPCs]` list.
+    npc_top: usize,
+    /// Loaded character & wildlife roster (`ped_roster.tsv` + `npc_catalog.csv`).
+    npc_roster: Vec<crate::trainer::NpcRosterEntry>,
+    /// Active category index inside `[Clothes]` (`0..ClothingCategory::ALL.len()`).
+    cloth_cat: usize,
+    /// Selected row inside the filtered `[Clothes]` list.
+    cloth_cursor: usize,
+    /// First visible row inside the filtered `[Clothes]` list.
+    cloth_top: usize,
+    /// Loaded modular clothing catalog (`clothing_items.tsv`).
+    cloth_catalog: Vec<crate::trainer::ClothingEntry>,
+    /// Seed incremented on each Randomize Full Outfit press.
+    cloth_rng: u64,
 }
 
 // Every per-page array is sized by this list (the cursor and the first row shown), so a page added here has its slots.
@@ -132,6 +160,7 @@ const KEY_LINES: &[(&str, &str)] = &[
     ("Map: left drag", "move the map; a click picks"),
     ("Map: right click", "set the waypoint"),
     ("Map: scroll", "zoom in and out"),
+    ("F4", "Mod Menu (God Mode, NPC switcher, Clothes)"),
     ("F10", "this menu"),
 ];
 const XBOX_KEYS: &[(&str, &str)] = &[
@@ -235,9 +264,12 @@ fn page_name(page: usize) -> &'static str {
 
 /// The title row's tabs: each page's name, the one shown in brackets, from `column` on.
 fn tabs(pages: &[Option<Page>], page: usize) -> Vec<(u16, String, bool)> {
-    let texts: Vec<(String, bool)> = (0..pages.len())
+    let mut texts: Vec<(String, bool)> = (0..pages.len())
         .map(|i| if i == page { (format!("[{}]", page_name(i)), true) } else { (format!(" {} ", page_name(i)), false) })
         .collect();
+    if crate::trainer::enabled() {
+        texts.push((" Mods ".into(), false));
+    }
     // Right-aligned in the panel; each tab takes its text and 2 columns.
     let width: u16 = texts.iter().map(|(t, _)| t.len() as u16 + 2).sum();
     let mut column = COLUMNS.saturating_sub(width).max(12);
@@ -301,11 +333,24 @@ fn poll(s: &mut State, held: u32, dualsense: bool) -> bool {
         }
     }
     let fresh = std::mem::take(&mut s.menu.fresh);
-    if pressed & TOGGLE != 0 {
-        if s.menu.open {
+    if pressed & TOGGLE_MODS != 0 && crate::trainer::enabled() {
+        if s.menu.open && (s.menu.mods_view || s.menu.npcs_view || s.menu.clothes_view) {
             close(s);
         } else {
             s.menu.open = true;
+            open_mods_tab(s);
+            show(s);
+        }
+        return true;
+    }
+    if pressed & TOGGLE != 0 {
+        if s.menu.open && !s.menu.mods_view && !s.menu.npcs_view && !s.menu.clothes_view {
+            close(s);
+        } else {
+            s.menu.open = true;
+            s.menu.mods_view = false;
+            s.menu.npcs_view = false;
+            s.menu.clothes_view = false;
             s.menu.binds = crate::modules::gameinput::key_bindings().unwrap_or_default();
             show(s);
         }
@@ -367,7 +412,12 @@ fn poll(s: &mut State, held: u32, dualsense: bool) -> bool {
     if s.menu.open {
         let usb = winmac_gpu::dualsense::usb_status();
         let speaker = winmac_gpu::dualsense::speaker_status();
-        if act != 0 || (PAGES[s.menu.page] == Some(Page::DualSense) && (usb != s.menu.usb || speaker != s.menu.speaker)) {
+        if act != 0
+            || s.menu.mods_view
+            || s.menu.npcs_view
+            || s.menu.clothes_view
+            || (PAGES[s.menu.page] == Some(Page::DualSense) && (usb != s.menu.usb || speaker != s.menu.speaker))
+        {
             if speaker != s.menu.speaker {
                 s.menu.note = None;
             }
@@ -381,6 +431,9 @@ fn poll(s: &mut State, held: u32, dualsense: bool) -> bool {
 
 fn close(s: &mut State) {
     s.menu.open = false;
+    s.menu.mods_view = false;
+    s.menu.npcs_view = false;
+    s.menu.clothes_view = false;
     s.menu.capture = false;
     s.menu.edit = None;
     s.menu.repeat = None;
@@ -396,7 +449,20 @@ fn inactive(target: Target) -> bool {
 }
 
 fn act_on(s: &mut State, act: u32) {
+    if s.menu.clothes_view {
+        act_on_clothes(s, act);
+        return;
+    }
+    if s.menu.npcs_view {
+        act_on_npcs(s, act);
+        return;
+    }
+    if s.menu.mods_view {
+        act_on_mods(s, act);
+        return;
+    }
     let page = s.menu.page;
+    let mods_tab = crate::trainer::enabled();
     if page == KEYS_PAGE && keys_editable(s) {
         let n = s.menu.binds.len();
         let at = s.menu.cursor[page].min(n - 1);
@@ -408,7 +474,12 @@ fn act_on(s: &mut State, act: u32) {
         } else if act & (LEFT | PREV_PAGE) != 0 {
             s.menu.page = page - 1;
         } else if act & (RIGHT | NEXT_PAGE) != 0 {
-            s.menu.page = (page + 1) % s.menu.pages().len();
+            let count = s.menu.pages().len();
+            if mods_tab && page + 1 == count {
+                open_mods_tab(s);
+                return;
+            }
+            s.menu.page = (page + 1) % count;
         } else if act & CONFIRM != 0 {
             s.menu.capture = true;
         } else if act & BACK != 0 {
@@ -434,7 +505,12 @@ fn act_on(s: &mut State, act: u32) {
         } else if act & (LEFT | PREV_PAGE) != 0 {
             s.menu.page = page - 1;
         } else if act & (RIGHT | NEXT_PAGE) != 0 {
-            s.menu.page = (page + 1) % s.menu.pages().len();
+            let count = s.menu.pages().len();
+            if mods_tab && page + 1 == count {
+                open_mods_tab(s);
+                return;
+            }
+            s.menu.page = (page + 1) % count;
         } else if act & BACK != 0 {
             close(s);
         }
@@ -464,9 +540,18 @@ fn act_on(s: &mut State, act: u32) {
         s.menu.cursor[page] = (at + 1) % list.len();
     } else if act & (LEFT | PREV_PAGE) != 0 {
         let count = s.menu.pages().len();
+        if mods_tab && page == 0 {
+            open_clothes_tab(s);
+            return;
+        }
         s.menu.page = (page + count - 1) % count;
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
-        s.menu.page = (page + 1) % s.menu.pages().len();
+        let count = s.menu.pages().len();
+        if mods_tab && page + 1 == count {
+            open_mods_tab(s);
+            return;
+        }
+        s.menu.page = (page + 1) % count;
     } else if act & CONFIRM != 0 {
         if inactive(s.opts[o].def.target) {
             return;
@@ -568,6 +653,18 @@ fn dualsense_heading(usb: winmac_gpu::dualsense::UsbStatus, temporary_volume: bo
 
 /// The panel for the menu as it stands, shown from the next present.
 fn show(s: &State) {
+    if s.menu.clothes_view {
+        show_clothes(s);
+        return;
+    }
+    if s.menu.npcs_view {
+        show_npcs(s);
+        return;
+    }
+    if s.menu.mods_view {
+        show_mods(s);
+        return;
+    }
     let page = s.menu.page;
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
@@ -726,6 +823,920 @@ fn show_bindings(s: &State, mut rows: Vec<Row>) {
         "Up/Down move   Enter rebind   Backspace default   Delete unbind   Esc close"
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
+    overlay::show(Panel { columns: COLUMNS, rows });
+}
+
+// ---------------------------------------------------------------------------
+// In-Game Mod Menu (`F4`, or `[Mods]` / `[NPCs]` / `[Clothes]` from `F10`)
+// ---------------------------------------------------------------------------
+
+const MOD_ITEMS: usize = 6;
+
+fn open_mods_tab(s: &mut State) {
+    s.menu.mods_view = true;
+    s.menu.npcs_view = false;
+    s.menu.clothes_view = false;
+    s.menu.edit = None;
+    s.menu.capture = false;
+    s.menu.note = None;
+    if s.menu.npc_roster.is_empty() {
+        s.menu.npc_roster = crate::trainer::discover_npc_roster();
+    }
+    if s.menu.cloth_catalog.is_empty() {
+        s.menu.cloth_catalog = crate::trainer::discover_clothing_catalog();
+    }
+}
+
+fn open_npcs_tab(s: &mut State) {
+    s.menu.mods_view = false;
+    s.menu.npcs_view = true;
+    s.menu.clothes_view = false;
+    s.menu.edit = None;
+    s.menu.capture = false;
+    s.menu.note = None;
+    s.menu.npc_roster = crate::trainer::discover_npc_roster();
+    let count = filtered_npc_indices(&s.menu).len();
+    if count == 0 {
+        s.menu.npc_cursor = 0;
+        s.menu.npc_top = 0;
+    } else if s.menu.npc_cursor >= count {
+        s.menu.npc_cursor = count - 1;
+        s.menu.npc_top = s.menu.npc_cursor.saturating_sub(VISIBLE - 1);
+    }
+}
+
+fn open_clothes_tab(s: &mut State) {
+    s.menu.mods_view = false;
+    s.menu.npcs_view = false;
+    s.menu.clothes_view = true;
+    s.menu.edit = None;
+    s.menu.capture = false;
+    s.menu.note = None;
+    if s.menu.cloth_catalog.is_empty() {
+        s.menu.cloth_catalog = crate::trainer::discover_clothing_catalog();
+    }
+    clamp_clothes_cursor(&mut s.menu);
+}
+
+fn mod_tab_bar(pages: &[Option<Page>], active_mod_tab: usize) -> Vec<(u16, String, bool)> {
+    let compact = pages.len() > 3;
+    let mut items: Vec<(String, bool)> = (0..pages.len())
+        .map(|i| {
+            let nm = if compact {
+                match PAGES[i] {
+                    Some(Page::Picture) => "Pic",
+                    Some(Page::Controls) => "Ctrl",
+                    Some(Page::DualSense) => "Pad",
+                    None => "Keys",
+                }
+            } else {
+                page_name(i)
+            };
+            (format!(" {nm} "), false)
+        })
+        .collect();
+    for (idx, name) in ["Mods", "NPCs", "Clothes"].iter().enumerate() {
+        if idx == active_mod_tab {
+            items.push((format!("[{name}]"), true));
+        } else {
+            items.push((format!(" {name} "), false));
+        }
+    }
+    let width: u16 = items.iter().map(|(t, _)| t.len() as u16 + 1).sum();
+    let mut col = COLUMNS.saturating_sub(width).max(13);
+    items
+        .into_iter()
+        .map(|(text, on)| {
+            let at = col;
+            col += text.len() as u16 + 1;
+            (at, text, on)
+        })
+        .collect()
+}
+
+fn fit_chars(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_owned();
+    }
+    if max <= 1 {
+        return String::new();
+    }
+    let mut out: String = text.chars().take(max - 1).collect();
+    out.push('…');
+    out
+}
+
+fn filtered_npc_indices(menu: &Menu) -> Vec<usize> {
+    use crate::trainer::NpcCategory;
+    let cat = NpcCategory::ALL[menu.npc_cat % NpcCategory::ALL.len()];
+    menu.npc_roster
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| {
+            let keep = match cat {
+                NpcCategory::All => true,
+                NpcCategory::Logged => e.logged_nearby || e.category == NpcCategory::Logged,
+                other => e.category == other,
+            };
+            keep.then_some(i)
+        })
+        .collect()
+}
+
+fn act_on_mods(s: &mut State, act: u32) {
+    use crate::trainer::{self, ModAction};
+
+    if act & BACK != 0 {
+        close(s);
+        return;
+    }
+    if act & PREV_PAGE != 0 {
+        s.menu.mods_view = false;
+        s.menu.page = s.menu.pages().len() - 1;
+        s.menu.note = None;
+        return;
+    }
+    if act & NEXT_PAGE != 0 {
+        open_npcs_tab(s);
+        return;
+    }
+    if act & UP != 0 {
+        s.menu.mod_cursor = (s.menu.mod_cursor + MOD_ITEMS - 1) % MOD_ITEMS;
+        s.menu.note = None;
+        return;
+    }
+    if act & DOWN != 0 {
+        s.menu.mod_cursor = (s.menu.mod_cursor + 1) % MOD_ITEMS;
+        s.menu.note = None;
+        return;
+    }
+    let delta = if act & LEFT != 0 { -1isize } else if act & RIGHT != 0 { 1 } else { 0 };
+    if delta == 0 && act & CONFIRM == 0 {
+        return;
+    }
+
+    match s.menu.mod_cursor {
+        0 => {
+            let on = trainer::toggle_god();
+            s.menu.note = Some(if on {
+                "God Mode enabled — you are invincible.".into()
+            } else {
+                "God Mode disabled.".into()
+            });
+        }
+        1 => {
+            open_npcs_tab(s);
+        }
+        2 => {
+            open_clothes_tab(s);
+        }
+        3 => {
+            trainer::request_action(ModAction::SwitchNearbyNpc);
+            s.menu.note = Some("Switching into the closest nearby NPC...".into());
+        }
+        4 => {
+            trainer::request_action(ModAction::RestoreOriginalNpc);
+            s.menu.note = Some("Restoring your original character...".into());
+        }
+        5 => {
+            trainer::request_action(ModAction::ScanNpcCatalog);
+            s.menu.note = Some("Scanning all nearby NPCs into npc_catalog.csv...".into());
+        }
+        _ => {}
+    }
+}
+
+fn show_mods(s: &State) {
+    use crate::trainer;
+
+    let mut rows = Vec::new();
+    let mut title = vec![span(1, "Mod Menu", Tone::Heading)];
+    for (col, text, on) in mod_tab_bar(s.menu.pages(), 0) {
+        title.push(span(col, text, if on { Tone::Value } else { Tone::Dim }));
+    }
+    rows.push(row(Band::Title, title));
+    rows.push(row(
+        Band::Plain,
+        vec![span(1, "God Mode, character/NPC switching, and modular clothes editor.", Tone::Dim)],
+    ));
+    rows.push(row(
+        Band::Plain,
+        vec![span(1, "Use Tab/RB to open [NPCs] or [Clothes] directly.", Tone::Dim)],
+    ));
+    rows.push(rule());
+
+    let god_on = trainer::god();
+    let npc_now = trainer::npc_status();
+    let npc_total = s.menu.npc_roster.len();
+    let npc_logged = trainer::npc_catalog_count();
+    let cloth_total = s.menu.cloth_catalog.len();
+    let cloth_now = trainer::wardrobe_status();
+
+    let entries: [(&str, String, Tone, &str, Tone, String); MOD_ITEMS] = [
+        (
+            "God Mode",
+            if god_on { "On".into() } else { "Off".into() },
+            if god_on { Tone::Now } else { Tone::Value },
+            "toggle",
+            Tone::Dim,
+            "Makes your active character invincible and immune to damage.".into(),
+        ),
+        (
+            "Browse All Characters",
+            if npc_total > 0 { format!("Open [NPCs] ({npc_total} models)") } else { "Open [NPCs] tab".into() },
+            Tone::Value,
+            "tab",
+            Tone::Now,
+            "Pick any story character, civilian, animal, bird, or fish from the [NPCs] tab.".into(),
+        ),
+        (
+            "Modular Clothes",
+            if cloth_total > 0 { format!("Open [Clothes] ({cloth_total} items)") } else { format!("Open [Clothes] ({cloth_now})") },
+            Tone::Value,
+            "tab",
+            Tone::Now,
+            "Swap tops, jackets, hoodies, pants, shorts, shoes, hats, shades, and remove slots live.".into(),
+        ),
+        (
+            "Switch to Nearby NPC",
+            format!("Next ({})", fit_chars(&npc_now, 22)),
+            Tone::Value,
+            "switch",
+            Tone::Dim,
+            "Take direct control of the closest living NPC around you; press repeatedly to cycle.".into(),
+        ),
+        (
+            "Restore Original Char",
+            "Press Enter to switch back".into(),
+            Tone::Later,
+            "restore",
+            Tone::Dim,
+            "Return control to your original protagonist character.".into(),
+        ),
+        (
+            "NPC Catalog Logger",
+            format!("{npc_logged} logged (Enter: scan now)"),
+            Tone::Value,
+            "auto",
+            Tone::Dim,
+            "Passively logs nearby NPC model hashes into npc_catalog.csv beside winmac.exe.".into(),
+        ),
+    ];
+
+    for slot in 0..VISIBLE {
+        let Some((label, val, vtone, tag, ttone, _)) = entries.get(slot) else {
+            rows.push(row(Band::Plain, Vec::new()));
+            continue;
+        };
+        let selected = slot == s.menu.mod_cursor;
+        rows.push(row(
+            if selected { Band::Selected } else { Band::Plain },
+            vec![
+                span(LABEL_AT, *label, if selected { Tone::Heading } else { Tone::Text }),
+                span(28, fit_chars(val, 30), *vtone),
+                span(WHEN_AT, *tag, *ttone),
+            ],
+        ));
+    }
+
+    rows.push(rule());
+    let desc = entries.get(s.menu.mod_cursor).map_or("", |e| e.5.as_str());
+    let mut about = wrap(desc, (COLUMNS - 2) as usize);
+    about.resize(ABOUT_ROWS, String::new());
+    for line in about.into_iter().take(ABOUT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
+    }
+    for _ in 0..EFFECT_ROWS {
+        rows.push(row(Band::Plain, Vec::new()));
+    }
+    rows.push(row(
+        Band::Plain,
+        vec![span(1, fit_chars(&s.menu.note.clone().unwrap_or_default(), (COLUMNS - 2) as usize), Tone::Now)],
+    ));
+    rows.push(rule());
+    rows.push(row(
+        Band::Plain,
+        vec![span(1, "Up/Down move   Left/Right/Enter change   Tab/LB/RB page   Esc/B/F4 close", Tone::Dim)],
+    ));
+    overlay::show(Panel { columns: COLUMNS, rows });
+}
+
+fn act_on_npcs(s: &mut State, act: u32) {
+    use crate::trainer::{self, NpcCategory};
+
+    if act & BACK != 0 {
+        close(s);
+        return;
+    }
+    if act & PREV_PAGE != 0 {
+        open_mods_tab(s);
+        return;
+    }
+    if act & NEXT_PAGE != 0 {
+        open_clothes_tab(s);
+        return;
+    }
+    if act & (LEFT | RIGHT) != 0 {
+        let total = NpcCategory::ALL.len() as isize;
+        let step: isize = if act & LEFT != 0 { -1 } else { 1 };
+        s.menu.npc_cat = ((s.menu.npc_cat as isize + step).rem_euclid(total)) as usize;
+        s.menu.npc_cursor = 0;
+        s.menu.npc_top = 0;
+        s.menu.note = None;
+        return;
+    }
+
+    let list = filtered_npc_indices(&s.menu);
+    if list.is_empty() {
+        return;
+    }
+    let n = list.len();
+    let cur = s.menu.npc_cursor.min(n - 1);
+    if act & UP != 0 {
+        s.menu.npc_cursor = (cur + n - 1) % n;
+        s.menu.note = None;
+    } else if act & DOWN != 0 {
+        s.menu.npc_cursor = (cur + 1) % n;
+        s.menu.note = None;
+    } else if act & CONFIRM != 0 {
+        let entry = &s.menu.npc_roster[list[cur]];
+        trainer::request_npc_model(entry.model, entry.display_name.clone());
+        s.menu.note = Some(format!("Spawning & switching to {}...", entry.display_name));
+    }
+
+    let at = s.menu.npc_cursor;
+    if at < s.menu.npc_top {
+        s.menu.npc_top = at;
+    } else if at >= s.menu.npc_top + VISIBLE {
+        s.menu.npc_top = at + 1 - VISIBLE;
+    }
+}
+
+fn show_npcs(s: &State) {
+    use crate::trainer::NpcCategory;
+
+    let mut rows = Vec::new();
+    let mut title = vec![span(1, "NPC Browser", Tone::Heading)];
+    for (col, text, on) in mod_tab_bar(s.menu.pages(), 1) {
+        title.push(span(col, text, if on { Tone::Value } else { Tone::Dim }));
+    }
+    rows.push(row(Band::Title, title));
+
+    let cat = NpcCategory::ALL[s.menu.npc_cat % NpcCategory::ALL.len()];
+    let list = filtered_npc_indices(&s.menu);
+    let total = list.len();
+    let pos_str = if total == 0 {
+        "0/0".into()
+    } else {
+        format!("{}/{}", s.menu.npc_cursor.min(total - 1) + 1, total)
+    };
+    rows.push(row(
+        Band::Plain,
+        vec![
+            span(1, format!("Category: < {} ({total}) >", cat.label()), Tone::Now),
+            span(COLUMNS.saturating_sub(pos_str.len() as u16 + 1), pos_str, Tone::Dim),
+        ],
+    ));
+    rows.push(row(
+        Band::Plain,
+        vec![span(1, "Left/Right filter category   Up/Down scroll   Enter turn into NPC", Tone::Dim)],
+    ));
+    rows.push(rule());
+
+    if list.is_empty() {
+        rows.push(row(
+            Band::Plain,
+            vec![span(2, "No models in this category (place ped_roster.tsv beside winmac.exe).", Tone::Later)],
+        ));
+        for _ in 1..VISIBLE {
+            rows.push(row(Band::Plain, Vec::new()));
+        }
+    } else {
+        let cur = s.menu.npc_cursor.min(total - 1);
+        let top = s.menu.npc_top.min(total.saturating_sub(1));
+        for slot in 0..VISIBLE {
+            let idx = top + slot;
+            let Some(&roster_i) = list.get(idx) else {
+                rows.push(row(Band::Plain, Vec::new()));
+                continue;
+            };
+            let entry = &s.menu.npc_roster[roster_i];
+            let selected = idx == cur;
+            let badge = if entry.logged_nearby && cat != NpcCategory::Logged {
+                "nearby"
+            } else {
+                entry.category.badge()
+            };
+            let short_hex = format!("0x{:08X}..", (entry.model >> 32) as u32);
+            rows.push(row(
+                if selected { Band::Selected } else { Band::Plain },
+                vec![
+                    span(2, fit_chars(&entry.display_name, 42), if selected { Tone::Heading } else { Tone::Text }),
+                    span(47, short_hex, Tone::Dim),
+                    span(64, badge, if selected { Tone::Now } else { Tone::Value }),
+                ],
+            ));
+        }
+    }
+
+    rows.push(rule());
+    let detail_lines = if let Some(&ri) = list.get(s.menu.npc_cursor) {
+        let e = &s.menu.npc_roster[ri];
+        (
+            format!("Model: {}", fit_chars(&e.raw_name, (COLUMNS - 9) as usize)),
+            format!("Hash:  0x{:016X}   Category: {}", e.model, e.category.label()),
+        )
+    } else {
+        (String::new(), String::new())
+    };
+    rows.push(row(Band::Plain, vec![span(1, detail_lines.0, Tone::Text)]));
+    rows.push(row(Band::Plain, vec![span(1, detail_lines.1, Tone::Dim)]));
+    for _ in 0..EFFECT_ROWS {
+        rows.push(row(Band::Plain, Vec::new()));
+    }
+    rows.push(row(
+        Band::Plain,
+        vec![span(1, fit_chars(&s.menu.note.clone().unwrap_or_default(), (COLUMNS - 2) as usize), Tone::Now)],
+    ));
+    rows.push(rule());
+    rows.push(row(
+        Band::Plain,
+        vec![span(1, "Up/Down scroll   Left/Right category   Enter switch   Tab/LB/RB page   Esc close", Tone::Dim)],
+    ));
+    overlay::show(Panel { columns: COLUMNS, rows });
+}
+
+// ---------------------------------------------------------------------------
+// In-Game Modular Clothes / Wardrobe Editor (`[Clothes]` tab)
+// ---------------------------------------------------------------------------
+
+struct QuickClothAction {
+    label: &'static str,
+    badge: &'static str,
+    desc: &'static str,
+}
+
+const QUICK_CLOTH_ACTIONS: &[QuickClothAction] = &[
+    QuickClothAction {
+        label: "Body Rig Filter",
+        badge: "filter",
+        desc: "Switch between Auto (matches your character), Male rig (MR1), Female rig (FR1), or All clothing.",
+    },
+    QuickClothAction {
+        label: "Randomize Full Outfit",
+        badge: "mix",
+        desc: "Combine a fresh random top, bottoms, shoes, and optional jacket/shades matching your character rig.",
+    },
+    QuickClothAction {
+        label: "Copy Nearest NPC's Outfit",
+        badge: "copy",
+        desc: "Wear the closest nearby NPC's modular outfit on your character while keeping your own face and head.",
+    },
+    QuickClothAction {
+        label: "Reset to Base Outfit",
+        badge: "reset",
+        desc: "Restore your character's default base outfit.",
+    },
+    QuickClothAction {
+        label: "Remove Hat / Helmet",
+        badge: "clear",
+        desc: "Take off any hat, cap, beanie, helmet, or bandana currently equipped.",
+    },
+    QuickClothAction {
+        label: "Remove Glasses / Shades",
+        badge: "clear",
+        desc: "Take off sunglasses, glasses, or goggles.",
+    },
+    QuickClothAction {
+        label: "Remove Mask",
+        badge: "clear",
+        desc: "Take off any equipped mask or face bandana.",
+    },
+    QuickClothAction {
+        label: "Remove Jacket / Coat",
+        badge: "clear",
+        desc: "Take off outerwear jackets, coats, vests, and gilets.",
+    },
+    QuickClothAction {
+        label: "Remove Hoodie / Sweatshirt",
+        badge: "clear",
+        desc: "Take off hoodies and sweatshirts.",
+    },
+    QuickClothAction {
+        label: "Remove Top / Shirt",
+        badge: "clear",
+        desc: "Take off shirts, t-shirts, tank tops, hoodies, jackets, and full-body tops.",
+    },
+    QuickClothAction {
+        label: "Remove Pants / Shorts / Skirt",
+        badge: "clear",
+        desc: "Remove lower-body garments (pants, shorts, skirts, dresses, swimwear).",
+    },
+    QuickClothAction {
+        label: "Remove Shoes / Boots",
+        badge: "clear",
+        desc: "Take off shoes, sneakers, boots, and socks.",
+    },
+    QuickClothAction {
+        label: "Remove Armor / Backpack",
+        badge: "clear",
+        desc: "Take off torso armor and backpacks.",
+    },
+    QuickClothAction {
+        label: "Remove Jewelry & Accessories",
+        badge: "clear",
+        desc: "Take off necklaces, watches, bracelets, gloves, headphones, and neckwear.",
+    },
+];
+
+fn effective_clothing_rig() -> char {
+    use crate::trainer::{ClothingRigFilter, clothing_rig_filter, player_rig};
+    match clothing_rig_filter() {
+        ClothingRigFilter::Auto => player_rig(),
+        ClothingRigFilter::Male => 'M',
+        ClothingRigFilter::Female => 'F',
+        ClothingRigFilter::All => 'A',
+    }
+}
+
+fn filtered_clothing_indices(menu: &Menu) -> Vec<usize> {
+    use crate::trainer::ClothingCategory;
+    let cat = ClothingCategory::ALL[menu.cloth_cat % ClothingCategory::ALL.len()];
+    if cat == ClothingCategory::QuickActions {
+        return Vec::new();
+    }
+    let rig = effective_clothing_rig();
+    menu.cloth_catalog
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| {
+            let cat_ok = cat == ClothingCategory::All || e.category == cat;
+            let rig_ok = rig == 'A' || e.rig == 'A' || e.rig == rig;
+            (cat_ok && rig_ok).then_some(i)
+        })
+        .collect()
+}
+
+fn clamp_clothes_cursor(menu: &mut Menu) {
+    use crate::trainer::ClothingCategory;
+    let cat = ClothingCategory::ALL[menu.cloth_cat % ClothingCategory::ALL.len()];
+    let count = if cat == ClothingCategory::QuickActions {
+        QUICK_CLOTH_ACTIONS.len()
+    } else {
+        filtered_clothing_indices(menu).len()
+    };
+    if count == 0 {
+        menu.cloth_cursor = 0;
+        menu.cloth_top = 0;
+    } else {
+        if menu.cloth_cursor >= count {
+            menu.cloth_cursor = count - 1;
+        }
+        if menu.cloth_cursor < menu.cloth_top {
+            menu.cloth_top = menu.cloth_cursor;
+        } else if menu.cloth_cursor >= menu.cloth_top + VISIBLE {
+            menu.cloth_top = menu.cloth_cursor + 1 - VISIBLE;
+        }
+    }
+}
+
+fn pick_random_outfit_items(menu: &mut Menu) -> Vec<u32> {
+    use crate::trainer::ClothingCategory;
+    menu.cloth_rng = menu.cloth_rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    let mut seed = menu.cloth_rng ^ 0x9E37_79B9_7F4A_7C15;
+    let mut next_usize = |len: usize| -> usize {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        ((seed >> 16) as usize) % len
+    };
+    let rig = effective_clothing_rig();
+    let rig = if rig == 'A' { 'M' } else { rig };
+    let slots: &[&[ClothingCategory]] = &[
+        &[ClothingCategory::Tops, ClothingCategory::Shirts, ClothingCategory::Hoodies],
+        &[ClothingCategory::Pants, ClothingCategory::Shorts],
+        &[ClothingCategory::Shoes],
+        &[ClothingCategory::Jackets, ClothingCategory::Eyewear, ClothingCategory::Hats],
+    ];
+    let mut picks = Vec::new();
+    for group in slots {
+        let pool: Vec<u32> = menu
+            .cloth_catalog
+            .iter()
+            .filter(|e| group.contains(&e.category) && (e.rig == rig || e.rig == 'A'))
+            .map(|e| e.hash)
+            .collect();
+        if !pool.is_empty() {
+            picks.push(pool[next_usize(pool.len())]);
+        }
+    }
+    picks
+}
+
+fn act_on_clothes(s: &mut State, act: u32) {
+    use crate::trainer::{self, ClothingCategory, ClothingRequest, ClothingRigFilter};
+
+    if act & BACK != 0 {
+        close(s);
+        return;
+    }
+    if act & PREV_PAGE != 0 {
+        open_npcs_tab(s);
+        return;
+    }
+    if act & NEXT_PAGE != 0 {
+        s.menu.clothes_view = false;
+        s.menu.npcs_view = false;
+        s.menu.mods_view = false;
+        s.menu.page = 0;
+        s.menu.note = None;
+        return;
+    }
+    if act & (LEFT | RIGHT) != 0 {
+        let total = ClothingCategory::ALL.len() as isize;
+        let step: isize = if act & LEFT != 0 { -1 } else { 1 };
+        s.menu.cloth_cat = ((s.menu.cloth_cat as isize + step).rem_euclid(total)) as usize;
+        s.menu.cloth_cursor = 0;
+        s.menu.cloth_top = 0;
+        s.menu.note = None;
+        return;
+    }
+
+    let cat = ClothingCategory::ALL[s.menu.cloth_cat % ClothingCategory::ALL.len()];
+    if cat == ClothingCategory::QuickActions {
+        let n = QUICK_CLOTH_ACTIONS.len();
+        let cur = s.menu.cloth_cursor.min(n - 1);
+        if act & UP != 0 {
+            s.menu.cloth_cursor = (cur + n - 1) % n;
+            s.menu.note = None;
+        } else if act & DOWN != 0 {
+            s.menu.cloth_cursor = (cur + 1) % n;
+            s.menu.note = None;
+        } else if act & CONFIRM != 0 {
+            match cur {
+                0 => {
+                    let all = ClothingRigFilter::ALL;
+                    let idx = all.iter().position(|&f| f == trainer::clothing_rig_filter()).unwrap_or(0);
+                    let next = all[(idx + 1) % all.len()];
+                    trainer::set_clothing_rig_filter(next);
+                    s.menu.note = Some(format!("Body rig filter: {}.", next.label(trainer::player_rig())));
+                }
+                1 => {
+                    let items = pick_random_outfit_items(&mut s.menu);
+                    if items.is_empty() {
+                        s.menu.note = Some("No clothing_items.tsv catalog loaded beside winmac.exe.".into());
+                    } else {
+                        trainer::request_clothing(ClothingRequest::RandomOutfit { items });
+                        s.menu.note = Some("Building & applying a random modular outfit...".into());
+                    }
+                }
+                2 => {
+                    trainer::request_clothing(ClothingRequest::CopyNearbyNpcOutfit);
+                    s.menu.note = Some("Copying the closest nearby NPC's outfit...".into());
+                }
+                3 => {
+                    trainer::request_clothing(ClothingRequest::ResetBaseOutfit);
+                    s.menu.note = Some("Restoring character's base outfit...".into());
+                }
+                4 => {
+                    trainer::request_clothing(ClothingRequest::RemoveSlot {
+                        tags: vec![0x9925_C067, 0x119F_1244, 0xB8F8_D0AE],
+                        label: "Hat / Helmet".into(),
+                    });
+                    s.menu.note = Some("Removing hat / helmet...".into());
+                }
+                5 => {
+                    trainer::request_clothing(ClothingRequest::RemoveSlot {
+                        tags: vec![0xD49A_5421, 0xAA76_2282, 0x7A4C_DFC3],
+                        label: "Glasses / Shades".into(),
+                    });
+                    s.menu.note = Some("Removing glasses / shades...".into());
+                }
+                6 => {
+                    trainer::request_clothing(ClothingRequest::RemoveSlot {
+                        tags: vec![0x7505_EF42, 0xB8F8_D0AE],
+                        label: "Mask".into(),
+                    });
+                    s.menu.note = Some("Removing mask...".into());
+                }
+                7 => {
+                    trainer::request_clothing(ClothingRequest::RemoveSlot {
+                        tags: vec![0xB82D_0DBA, 0xAC64_1C9A, 0x485E_E834],
+                        label: "Jacket / Coat".into(),
+                    });
+                    s.menu.note = Some("Removing jacket / coat...".into());
+                }
+                8 => {
+                    trainer::request_clothing(ClothingRequest::RemoveSlot {
+                        tags: vec![0x70D4_BE6A, 0x690F_FEE0],
+                        label: "Hoodie / Sweatshirt".into(),
+                    });
+                    s.menu.note = Some("Removing hoodie / sweatshirt...".into());
+                }
+                9 => {
+                    trainer::request_clothing(ClothingRequest::RemoveSlot {
+                        tags: vec![0xB717_4333, 0x1B3E_549C, 0x3F50_F104],
+                        label: "Top / Shirt".into(),
+                    });
+                    s.menu.note = Some("Removing top / shirt...".into());
+                }
+                10 => {
+                    trainer::request_clothing(ClothingRequest::RemoveSlot {
+                        tags: vec![0x1D4C_528A, 0x9173_11A8, 0xA0E3_AB7F, 0xE067_789F, 0xAC82_AD6B, 0x1FA3_2872],
+                        label: "Bottoms".into(),
+                    });
+                    s.menu.note = Some("Removing bottoms...".into());
+                }
+                11 => {
+                    trainer::request_clothing(ClothingRequest::RemoveSlot {
+                        tags: vec![0xD7C6_BADD, 0x777E_C6EF, 0x7B42_0F92],
+                        label: "Shoes / Boots".into(),
+                    });
+                    s.menu.note = Some("Removing shoes / boots...".into());
+                }
+                12 => {
+                    trainer::request_clothing(ClothingRequest::RemoveSlot {
+                        tags: vec![0xF8BB_65BE, 0xA0D2_7180],
+                        label: "Armor / Backpack".into(),
+                    });
+                    s.menu.note = Some("Removing armor / backpack...".into());
+                }
+                13 => {
+                    trainer::request_clothing(ClothingRequest::RemoveSlot {
+                        tags: vec![0x284F_1925, 0x7FE8_4E9E, 0xE42F_A6F7, 0xEABE_0032, 0xBCC9_A791, 0x5FC2_9285],
+                        label: "Accessories".into(),
+                    });
+                    s.menu.note = Some("Removing jewelry & accessories...".into());
+                }
+                _ => {}
+            }
+        }
+        clamp_clothes_cursor(&mut s.menu);
+        return;
+    }
+
+    let list = filtered_clothing_indices(&s.menu);
+    if list.is_empty() {
+        return;
+    }
+    let n = list.len();
+    let cur = s.menu.cloth_cursor.min(n - 1);
+    if act & UP != 0 {
+        s.menu.cloth_cursor = (cur + n - 1) % n;
+        s.menu.note = None;
+    } else if act & DOWN != 0 {
+        s.menu.cloth_cursor = (cur + 1) % n;
+        s.menu.note = None;
+    } else if act & CONFIRM != 0 {
+        let e = &s.menu.cloth_catalog[list[cur]];
+        trainer::request_clothing(ClothingRequest::EquipItem {
+            hash: e.hash,
+            tag: e.tag,
+            category: e.category,
+            name: e.display_name.clone(),
+        });
+        s.menu.note = Some(format!("Equipping {}...", e.display_name));
+    }
+    clamp_clothes_cursor(&mut s.menu);
+}
+
+fn show_clothes(s: &State) {
+    use crate::trainer::{self, ClothingCategory};
+
+    let mut rows = Vec::new();
+    let mut title = vec![span(1, "Wardrobe", Tone::Heading)];
+    for (col, text, on) in mod_tab_bar(s.menu.pages(), 2) {
+        title.push(span(col, text, if on { Tone::Value } else { Tone::Dim }));
+    }
+    rows.push(row(Band::Title, title));
+
+    let cat = ClothingCategory::ALL[s.menu.cloth_cat % ClothingCategory::ALL.len()];
+    let rig_label = trainer::clothing_rig_filter().label(trainer::player_rig());
+    let list = filtered_clothing_indices(&s.menu);
+    let total = if cat == ClothingCategory::QuickActions {
+        QUICK_CLOTH_ACTIONS.len()
+    } else {
+        list.len()
+    };
+    let pos_str = if total == 0 {
+        "0/0".into()
+    } else {
+        format!("{}/{}", s.menu.cloth_cursor.min(total - 1) + 1, total)
+    };
+    rows.push(row(
+        Band::Plain,
+        vec![
+            span(1, format!("Slot: < {} ({total}) >", cat.label()), Tone::Now),
+            span(COLUMNS.saturating_sub(pos_str.len() as u16 + 1), pos_str, Tone::Dim),
+        ],
+    ));
+    rows.push(row(
+        Band::Plain,
+        vec![span(
+            1,
+            fit_chars(
+                &format!("Rig: {rig_label}   Left/Right slot   Up/Down scroll   Enter equip"),
+                (COLUMNS - 2) as usize,
+            ),
+            Tone::Dim,
+        )],
+    ));
+    rows.push(rule());
+
+    if cat == ClothingCategory::QuickActions {
+        let cur = s.menu.cloth_cursor.min(QUICK_CLOTH_ACTIONS.len() - 1);
+        let top = s.menu.cloth_top.min(QUICK_CLOTH_ACTIONS.len().saturating_sub(1));
+        for slot in 0..VISIBLE {
+            let idx = top + slot;
+            let Some(item) = QUICK_CLOTH_ACTIONS.get(idx) else {
+                rows.push(row(Band::Plain, Vec::new()));
+                continue;
+            };
+            let selected = idx == cur;
+            let val = if idx == 0 {
+                format!("< {rig_label} >")
+            } else {
+                "Press Enter".into()
+            };
+            rows.push(row(
+                if selected { Band::Selected } else { Band::Plain },
+                vec![
+                    span(2, fit_chars(item.label, 34), if selected { Tone::Heading } else { Tone::Text }),
+                    span(38, fit_chars(&val, 24), if idx == 0 { Tone::Now } else { Tone::Value }),
+                    span(65, item.badge, if selected { Tone::Now } else { Tone::Dim }),
+                ],
+            ));
+        }
+    } else if list.is_empty() {
+        rows.push(row(
+            Band::Plain,
+            vec![span(2, "No items for this slot/rig (place clothing_items.tsv beside winmac.exe).", Tone::Later)],
+        ));
+        for _ in 1..VISIBLE {
+            rows.push(row(Band::Plain, Vec::new()));
+        }
+    } else {
+        let cur = s.menu.cloth_cursor.min(total - 1);
+        let top = s.menu.cloth_top.min(total.saturating_sub(1));
+        for slot in 0..VISIBLE {
+            let idx = top + slot;
+            let Some(&ci) = list.get(idx) else {
+                rows.push(row(Band::Plain, Vec::new()));
+                continue;
+            };
+            let entry = &s.menu.cloth_catalog[ci];
+            let selected = idx == cur;
+            let rig_tag = match entry.rig {
+                'M' => "MR1",
+                'F' => "FR1",
+                _ => "ALL",
+            };
+            rows.push(row(
+                if selected { Band::Selected } else { Band::Plain },
+                vec![
+                    span(2, fit_chars(&entry.display_name, 54), if selected { Tone::Heading } else { Tone::Text }),
+                    span(58, rig_tag, Tone::Dim),
+                    span(64, entry.category.badge(), if selected { Tone::Now } else { Tone::Value }),
+                ],
+            ));
+        }
+    }
+
+    rows.push(rule());
+    let detail_lines = if cat == ClothingCategory::QuickActions {
+        let desc = QUICK_CLOTH_ACTIONS
+            .get(s.menu.cloth_cursor)
+            .map_or("", |a| a.desc);
+        let mut w = wrap(desc, (COLUMNS - 2) as usize);
+        w.resize(2, String::new());
+        (w[0].clone(), w[1].clone())
+    } else if let Some(&ci) = list.get(s.menu.cloth_cursor) {
+        let e = &s.menu.cloth_catalog[ci];
+        (
+            format!("Item: {}", fit_chars(&e.display_name, (COLUMNS - 8) as usize)),
+            format!(
+                "Hash: 0x{:08X}   Rig: {}   Last: {}",
+                e.hash,
+                if e.rig == 'M' { "Male" } else if e.rig == 'F' { "Female" } else { "All" },
+                fit_chars(&trainer::wardrobe_status(), 30)
+            ),
+        )
+    } else {
+        (String::new(), format!("Status: {}", trainer::wardrobe_status()))
+    };
+    rows.push(row(Band::Plain, vec![span(1, detail_lines.0, Tone::Text)]));
+    rows.push(row(Band::Plain, vec![span(1, detail_lines.1, Tone::Dim)]));
+    for _ in 0..EFFECT_ROWS {
+        rows.push(row(Band::Plain, Vec::new()));
+    }
+    rows.push(row(
+        Band::Plain,
+        vec![span(1, fit_chars(&s.menu.note.clone().unwrap_or_default(), (COLUMNS - 2) as usize), Tone::Now)],
+    ));
+    rows.push(rule());
+    rows.push(row(
+        Band::Plain,
+        vec![span(1, "Up/Down scroll   Left/Right slot   Enter equip/action   Tab/LB/RB page   Esc close", Tone::Dim)],
+    ));
     overlay::show(Panel { columns: COLUMNS, rows });
 }
 

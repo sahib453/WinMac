@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use options::{MotionBlur, SETTINGS, ScreenEffect, Setting, Target};
 
-pub use menu::{BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input, raw_keys};
+pub use menu::{BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, TOGGLE_MODS, UP, input, raw_keys};
 
 /// An option's value: one of its choices, or `None`, its default (what its
 /// environment variable says).

@@ -866,6 +866,8 @@ pub fn run(
         );
     }
     crate::hooks::first_person(image.base());
+    // `WINMAC_TRAINER=1`: F4 Mod Menu (God Mode, character/NPC switcher, modular wardrobe).
+    crate::trainer::install(image.base(), image.info().size_of_image as usize);
     crate::hooks::aim_vignette(image.base());
     crate::hooks::title_settings(image.base());
     crate::gi_ultra::install(image.base(), image.info().size_of_image as usize);

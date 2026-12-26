@@ -19,6 +19,7 @@ mod registry;
 pub mod runtime;
 pub mod settings;
 mod title_fields;
+pub mod trainer;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

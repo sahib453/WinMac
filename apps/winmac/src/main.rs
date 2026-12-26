@@ -31,6 +31,8 @@ mod subrender;
 mod tables;
 #[cfg(any(windows, target_os = "macos"))]
 mod translate;
+#[cfg(windows)]
+mod trainer;
 mod handle_table;
 mod title_fixes;
 #[cfg(windows)]
