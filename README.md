@@ -272,6 +272,12 @@ If you see new GPU errors, crashes at start, flickering or wrong colours, add th
 - Flicker, missing shadows or reflections: `WINMAC_METAL_BARRIER_FILTER=0 WINMAC_METAL_SCOPED_BARRIERS=0 WINMAC_METAL_SERIAL_COMPUTE=1`.
 - Wrong colours, black spots or NaN-looking pixels: `WINMAC_DXIL_FAST_MATH=0 WINMAC_FAST_LEGACY_MUL=0 WINMAC_FAST_MATH=0`.
 
+### Capturing consecutive freezes (#535)
+
+With `WINMAC_METAL_HITCH_MS` enabled on any Apple family, a second freeze can now produce
+stack dumps even when the first freeze lowered the measured frame rate below 12 fps.
+The observer captures at most two freezes per run, at five and ten seconds each.
+
 ### A MacBook screen with no black bars, and Series X defaults (v0.1.14)
 
 **Applies to:** every Apple family. Played on family 10 (M5 Pro) only; not checked on families 7, 8 and 9.
