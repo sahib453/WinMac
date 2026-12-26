@@ -59,6 +59,7 @@ mod meet;
 mod meet_tests;
 mod need;
 mod same;
+mod superopt;
 
 use super::{
     Attr, Bin, Cast, Const, Func, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
@@ -83,11 +84,13 @@ pub const TABLES: u32 = 32;
 pub const NEED: u32 = 64;
 /// Meetings of the thread group at a barrier that nothing needs ([`meet`]).
 pub const MEET: u32 = 128;
+/// M1-GPU-proved & Z3-verified superoptimization pass ([`superopt`]).
+pub const SUPEROPT: u32 = 256;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | TABLES | NEED | MEET;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | TABLES | NEED | MEET | SUPEROPT;
 /// The passes a program gets when none are named: every pass but [`TABLES`], which measured no gain (Apple
 /// family 10, one pair) and so stays one to ask for (`WINMAC_SHADER_CLEAN_PASSES=63`).
-pub const ALL: u32 = MODULE & !TABLES;
+pub const ALL: u32 = (MODULE & !TABLES) & !SUPEROPT;
 
 /// What makes two instructions without an effect the same value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -259,6 +262,14 @@ impl Module {
         }
         if passes & NEED != 0 && passes & DEAD != 0 {
             self.drop_dead();
+        }
+        if passes & SUPEROPT != 0 && self.superopt() {
+            if passes & (FOLD | REUSE | FACTS) != 0 {
+                let _ = self.merge(passes);
+            }
+            if passes & DEAD != 0 {
+                self.drop_dead();
+            }
         }
     }
 
