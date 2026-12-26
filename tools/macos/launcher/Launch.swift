@@ -569,9 +569,14 @@ struct Settings: Codable {
 
     var arguments: [String] { ["tools/macos/repro-native.sh", exe] }
 
+    // A shell that used FSR 4 earlier must not turn it back on for an explicit MetalFX choice.
+    private var ignoredParentOverrides: [String] {
+        ignoredOverrides + (values[upscaler.id] == "temporal" ? ["WINMAC_FSR4", "WINMAC_FSR4_MODE"] : [])
+    }
+
     var command: String {
         func quote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
-        let unset = ignoredOverrides.isEmpty ? [] : ["env"] + ignoredOverrides.flatMap { ["-u", $0] }
+        let unset = ignoredParentOverrides.isEmpty ? [] : ["env"] + ignoredParentOverrides.flatMap { ["-u", $0] }
         return (unset + environment.sorted { $0.key < $1.key }.map { $0.key + "=" + quote($0.value) }
             + arguments.map(quote)).joined(separator: " ")
     }
@@ -664,7 +669,7 @@ struct Settings: Codable {
         p.executableURL = root.appendingPathComponent(arguments[0])
         p.arguments = Array(arguments.dropFirst())
         var base = Self.baseEnvironment
-        for key in ignoredOverrides { base.removeValue(forKey: key) }
+        for key in ignoredParentOverrides { base.removeValue(forKey: key) }
         var launch = base.merging(environment) { _, new in new }
         if let mode = prewarmMode {
             launch["WINMAC_PREWARM"] = mode
@@ -689,25 +694,62 @@ struct Settings: Codable {
 
     /// The runtime folder the FSR 4 bridge was built against: install.sh notes it beside the bridge. An install
     /// from before that used the port's folder.
-    static func fsrRuntime(root: URL) -> URL {
-        let noted = (try? String(contentsOf: root.appendingPathComponent("target/metal-fsr4/fsr4-root"), encoding: .utf8))?
-            .split(separator: "\n").first.map(String.init) ?? ""
+    static func fsrRuntime(root: URL, arm64: Bool = false) -> URL {
+        // As in repro-native.sh, prefer the native bridge's own note when it has one.
+        func note(_ dir: String) -> String? {
+            try? String(contentsOf: root.appendingPathComponent("target/\(dir)/fsr4-root"), encoding: .utf8)
+                .trimmingCharacters(in: .newlines)
+        }
+        let noted = (arm64 ? note("metal-arm64-fsr4") : nil) ?? note("metal-fsr4") ?? ""
         return noted.hasPrefix("/") ? URL(fileURLWithPath: noted)
             : URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support/fsr4-native-macos")
     }
 
     /// Whether the optional FSR 4 upscaler is ready: its bridge in the checkout and its runtime folder.
     static func fsrInstalled(root: URL, runtime: URL? = nil, arm64: Bool = false) -> Bool {
+        let runtime = runtime ?? fsrRuntime(root: root, arm64: arm64)
+        return fsrBridgeInstalled(root: root, arm64: arm64)
+            && FileManager.default.fileExists(atPath: runtime.appendingPathComponent("build/fsr412_native_1080").path)
+    }
+
+    /// The installer builds only Lite at 2160. Its graphs and weights can fail independently of 1080.
+    func fsr2160Choices(root: URL, arm64: Bool) -> Set<String> {
+        guard Self.fsrBridgeInstalled(root: root, arm64: arm64) else { return [] }
+        let path = extra["WINMAC_FSR4_ROOT"] ?? ProcessInfo.processInfo.environment["WINMAC_FSR4_ROOT"] ?? ""
+        let runtime = path.isEmpty ? Self.fsrRuntime(root: root, arm64: arm64) : URL(fileURLWithPath: path, relativeTo: root)
+        let build = runtime.appendingPathComponent("build")
         let fm = FileManager.default
-        let runtime = runtime ?? fsrRuntime(root: root)
+        func present(_ path: String) -> Bool {
+            let file = build.appendingPathComponent(path).path
+            guard let attrs = try? fm.attributesOfItem(atPath: file), attrs[.type] as? FileAttributeType == .typeRegular else { return false }
+            return (attrs[.size] as? Int ?? 0) > 0 && fm.isReadableFile(atPath: file)
+        }
+        for file in ["manifest.json", "weights.bin", "params.bin"] {
+            if !present("fsr412_native_2160/fsr411_native_" + file) { return [] }
+        }
+        // Match fsr4/build.sh. A graph left over from an older runtime cannot be used by a new bridge.
+        var choices = Set<String>()
+        let v5 = fm.fileExists(atPath: runtime.appendingPathComponent("src/fsr41x/fsr411_runtime.h").path)
+        let graph = "fsr412_2160_di1_lm1_jm0_cs0_ae1_o1_up0_pc1_" + (v5 ? "v5" : "v3")
+        if present(graph + "/bindings.json") { choices.insert("fsr4-lite") }
+        if present(graph + "_px2/bindings.json") { choices.insert("fsr4-lite-pixfix") }
+        if v5, choices.contains("fsr4-lite"), Self.fsrReducedGrid(root: root, runtime: runtime),
+           present("rg_heads_lite_normal.bin"),
+           fm.isReadableFile(atPath: runtime.appendingPathComponent("src/fsr41x/shaders/fsr41x_reduced_grid.metal").path) {
+            choices.insert("fsr4-lite-rg")
+        }
+        return choices
+    }
+
+    private static func fsrBridgeInstalled(root: URL, arm64: Bool) -> Bool {
+        let fm = FileManager.default
         let dir = arm64 ? "target/metal-arm64-fsr4" : "target/metal-fsr4"
         let win = arm64 ? "aarch64-windows" : "x86_64-windows"
         let unix = arm64 ? "aarch64-unix" : "x86_64-unix"
         // A bridge older than its sources is refused by repro-native.sh, so it does not count as installed.
         func modified(_ url: URL) -> Date? { (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date }
         guard let dll = modified(root.appendingPathComponent("\(dir)/\(win)/winmac_metal.dll")),
-              let so = modified(root.appendingPathComponent("\(dir)/\(unix)/winmac_metal.so")),
-              fm.fileExists(atPath: runtime.appendingPathComponent("build/fsr412_native_1080").path) else { return false }
+              let so = modified(root.appendingPathComponent("\(dir)/\(unix)/winmac_metal.so")) else { return false }
         let built = min(dll, so)
         for source in ["tools/macos/metal-bridge.sh", "tools/macos/fsr4/build.sh",
                        "tools/metal/fg-projection/projected.h"] {

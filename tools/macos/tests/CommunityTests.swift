@@ -3,7 +3,60 @@ import Foundation
 
 @main
 struct CommunityTests {
+    static func highFidelity() {
+        var expected = [
+            "WINMAC_CONSOLE": "series-x", "WINMAC_OUTPUT": "3456x2160", "RAYS": "1",
+            "WINMAC_UPSCALER_MODE": "quality", "WINMAC_FIDELITYFX_METALFX": "temporal",
+            "WINMAC_FSR4": "412", "WINMAC_FSR4_MODE": "lite", "WINMAC_METAL_RETINA": "1",
+            "WINMAC_HDR": "1", "WINMAC_METALFX_FG": "0", "WINMAC_CONSERVATIVE_GRID": "1",
+            "WINMAC_CROWD_DENSITY": "1.0", "WINMAC_TRAFFIC_DENSITY": "1.0",
+            "WINMAC_DRAW_SCALE": "1.0", "WINMAC_FRAME_RATE": "240",
+        ]
+        if !Settings.frameGeneration { expected["WINMAC_METALFX_FG"] = nil }
+        let fsr: Set<String> = ["fsr4-lite", "fsr4-lite-pixfix", "fsr4-lite-rg"]
+        let fresh = ConfigMapping.highFidelity(on: Settings(), fsr: fsr)
+        precondition(ConfigMapping.switches(from: fresh) == expected)
+
+        // No optional install needed. Both temporal paths get the same size, render quality and lighting.
+        let metal = ConfigMapping.highFidelity(on: Settings(), fsr: [])
+        precondition(metal.values[upscaler.id] == "temporal")
+        precondition(metal.command.contains("-u WINMAC_FSR4 -u WINMAC_FSR4_MODE"))
+        let root = URL(fileURLWithPath: "/")
+        let env = metal.process(root: root).environment!
+        precondition(env["WINMAC_FSR4"] == nil && env["WINMAC_FSR4_MODE"] == nil)
+        var explicit = metal
+        explicit.extra["WINMAC_FSR4"] = "0"
+        precondition(explicit.process(root: root).environment!["WINMAC_FSR4"] == "0")
+        precondition(ConfigMapping.switches(from: metal) == expected.filter { !$0.key.hasPrefix("WINMAC_FSR4") })
+        precondition(ConfigMapping.highFidelity(on: metal, fsr: fsr).fsrMode == nil)
+        precondition(ConfigMapping.highFidelity(on: fresh, fsr: fsr, choice: "temporal").environment == metal.environment)
+        for choice in fsr {
+            let selected = ConfigMapping.highFidelity(on: metal, fsr: fsr, choice: choice)
+            precondition(selected.fsrMode == String(choice.dropFirst(5)))
+            precondition(ConfigMapping.highFidelity(on: selected, fsr: fsr).environment == selected.environment)
+            precondition(ConfigMapping.highFidelity(on: selected, fsr: []).environment == metal.environment)
+        }
+
+        var old = Settings(exe: "/game", folder: "/data", profile: "/profile", keepLog: true)
+        old.values = [wineRuntime.id: "arm64-crossarch", "WINMAC_KEYMAP": "xbox", "RAYS": "compute",
+                      upscaler.id: "spatial", "WINMAC_METAL_ASPECT_16_9": "0", "WINMAC_METALFX_FG": "1",
+                      "WINMAC_METAL_TEX_MIP_DROP": "1"]
+        old.extra = ["WINMAC_RENDER_SIZE": "1280x720", "WINMAC_RENDER_SCALE": "0.5", "WINMAC_UPSCALER": "own",
+                     "WINMAC_FSR4": "0", "WINMAC_HDR": "0", "WINMAC_FRAME_RATE": "30",
+                     "WINMAC_RAY_QUERIES": "0", "WINMAC_METALFX_AUTO_EXPOSURE": "0", "WINEMSYNC": "1"]
+        let backup = SavedConfig(name: "Before High Fidelity", from: old, backup: true)
+        let next = ConfigMapping.highFidelity(on: old, fsr: fsr, choice: "fsr4-lite")
+        precondition(next.exe == old.exe && next.folder == old.folder && next.profile == old.profile && next.keepLog)
+        precondition(next.xboxLayout && next.values[wineRuntime.id] == "arm64-crossarch" && next.extra["WINEMSYNC"] == "1")
+        expected["WINEMSYNC"] = "1"
+        precondition(ConfigMapping.switches(from: next) == expected)
+        precondition(ConfigMapping.highFidelity(on: next, fsr: fsr).environment == next.environment)
+        let restored = backup.apply(to: next)
+        precondition(restored.values == old.values && restored.extra == old.extra)
+    }
+
     static func main() {
+        highFidelity()
         // The built-in sets mirror tools/community/seed.sql: ids unique, every switch shareable and shell-safe.
         precondition(!builtinConfigs.isEmpty, "built-in configs are missing")
         precondition(Set(builtinConfigs.map(\.id)).count == builtinConfigs.count, "duplicate config id")
