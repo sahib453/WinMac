@@ -1,0 +1,227 @@
+winebus: bound queued input reports and coalesce SDL axis reports.
+
+winebus.sys appends every HID input report to ext->reports and never
+drops one. SDL reports each changed axis or button as its own SDL event,
+and the SDL backend queues a full HID report for each; a moving Bluetooth
+controller produces several reports per poll. When reports come in faster
+than XInput reads them, the queue grows without bound and the title sees
+older and older input (delayed, then queued; only drains when the pad
+stops sending). Native HID keeps a 32-report ring instead.
+
+Keep at most 32 unread reports in ext->reports, dropping the oldest, and
+coalesce consecutive SDL absolute-axis events per device into one report
+in the SDL backend before returning them. Buttons, hats, ball motion and
+device events still queue their own reports, in order.
+
+Measured on Apple family 9 (M4 Pro, 24 GB, macOS 27.3) only: with a
+Gulikit TT Max in XInput mode, the delayed and queued controller input
+stopped.
+
+Like Wine, this patch is under the LGPL 2.1 or later. Applied by
+tools/macos/build-crossover-wine.sh.
+--- a/dlls/winebus.sys/main.c
++++ b/dlls/winebus.sys/main.c
+@@ -75,6 +75,10 @@
+ #define HIDRAW_FIXUP_DUALSHOCK_BT 0x1
+ #define HIDRAW_FIXUP_DUALSENSE_BT 0x2
+ 
++/* Native HID keeps at most 32 unread input reports; older ones are dropped so a busy
++ * device cannot build up an ever older backlog. */
++#define MAX_QUEUED_REPORTS 32
++
+ struct device_extension
+ {
+     struct list entry;
+@@ -715,6 +719,13 @@
+     }
+ 
+     list_add_tail(&ext->reports, &report->entry);
++    while (list_count(&ext->reports) > MAX_QUEUED_REPORTS)
++    {
++        struct hid_report *old = LIST_ENTRY(list_head(&ext->reports), struct hid_report, entry);
++
++        list_remove(&old->entry);
++        RtlFreeHeap(GetProcessHeap(), 0, old);
++    }
+ 
+     memcpy(last_report->buffer, report_buf, report_len);
+ 
+--- a/dlls/winebus.sys/bus_sdl.c
++++ b/dlls/winebus.sys/bus_sdl.c
+@@ -80,6 +80,7 @@
+ MAKE_FUNCPTR(SDL_JoystickNumAxes);
+ MAKE_FUNCPTR(SDL_JoystickOpen);
+ MAKE_FUNCPTR(SDL_WaitEventTimeout);
++MAKE_FUNCPTR(SDL_PollEvent);
+ MAKE_FUNCPTR(SDL_JoystickNumButtons);
+ MAKE_FUNCPTR(SDL_JoystickNumBalls);
+ MAKE_FUNCPTR(SDL_JoystickNumHats);
+@@ -142,6 +143,8 @@
+     SDL_GameController *sdl_controller;
+     SDL_JoystickID id;
+     BOOL started;
++    /* An absolute-axis report is due for this device; consecutive axis events coalesce into one. */
++    BOOL axis_dirty;
+ 
+     DWORD effect_support;
+     SDL_Haptic *sdl_haptic;
+@@ -815,11 +818,19 @@
+     pthread_mutex_unlock(&sdl_cs);
+ }
+ 
+-static BOOL set_report_from_joystick_event(struct sdl_device *impl, SDL_Event *event)
++static void queue_input_report(struct sdl_device *impl)
+ {
+     struct unix_device *iface = &impl->unix_device;
+     struct hid_device_state *state = &iface->hid_device_state;
+ 
++    impl->axis_dirty = FALSE;
++    bus_event_queue_input_report(&event_queue, iface, state->report_buf, state->report_len);
++}
++
++static BOOL set_report_from_joystick_event(struct sdl_device *impl, SDL_Event *event)
++{
++    struct unix_device *iface = &impl->unix_device;
++
+     if (impl->sdl_controller) return TRUE; /* use controller events instead */
+ 
+     switch (event->type)
+@@ -830,7 +841,7 @@
+             SDL_JoyButtonEvent *ie = &event->jbutton;
+ 
+             hid_device_set_button(iface, ie->button, ie->state);
+-            bus_event_queue_input_report(&event_queue, iface, state->report_buf, state->report_len);
++            queue_input_report(impl);
+             break;
+         }
+         case SDL_JOYAXISMOTION:
+@@ -838,7 +849,7 @@
+             SDL_JoyAxisEvent *ie = &event->jaxis;
+ 
+             if (!hid_device_set_abs_axis(iface, ie->axis, ie->value)) break;
+-            bus_event_queue_input_report(&event_queue, iface, state->report_buf, state->report_len);
++            impl->axis_dirty = TRUE;
+             break;
+         }
+         case SDL_JOYBALLMOTION:
+@@ -847,7 +858,7 @@
+ 
+             if (!hid_device_set_rel_axis(iface, 2 * ie->ball, ie->xrel)) break;
+             hid_device_set_rel_axis(iface, 2 * ie->ball + 1, ie->yrel);
+-            bus_event_queue_input_report(&event_queue, iface, state->report_buf, state->report_len);
++            queue_input_report(impl);
+             break;
+         }
+         case SDL_JOYHATMOTION:
+@@ -855,7 +866,7 @@
+             SDL_JoyHatEvent *ie = &event->jhat;
+ 
+             set_hat_value(iface, ie->hat, ie->value);
+-            bus_event_queue_input_report(&event_queue, iface, state->report_buf, state->report_len);
++            queue_input_report(impl);
+             break;
+         }
+         default:
+@@ -869,7 +880,6 @@
+ static BOOL set_report_from_controller_event(struct sdl_device *impl, SDL_Event *event)
+ {
+     struct unix_device *iface = &impl->unix_device;
+-    struct hid_device_state *state = &iface->hid_device_state;
+ 
+     switch (event->type)
+     {
+@@ -905,7 +915,7 @@
+             if (button == 13) hid_device_move_hatswitch(iface, 0, ie->state ? -1 : +1, 0);
+             if (button == 11) hid_device_move_hatswitch(iface, 0, ie->state ? +1 : -1, 0);
+             hid_device_set_button(iface, button, ie->state);
+-            bus_event_queue_input_report(&event_queue, iface, state->report_buf, state->report_len);
++            queue_input_report(impl);
+             break;
+         }
+         case SDL_CONTROLLERAXISMOTION:
+@@ -916,7 +926,7 @@
+                 ie->value = -ie->value - 1; /* match XUSB / GIP protocol */
+ 
+             hid_device_set_abs_axis(iface, ie->axis, ie->value);
+-            bus_event_queue_input_report(&event_queue, iface, state->report_buf, state->report_len);
++            impl->axis_dirty = TRUE;
+             break;
+         }
+         default:
+@@ -1006,6 +1016,7 @@
+         impl->sdl_joystick = joystick;
+         impl->sdl_controller = controller;
+         impl->id = id;
++        impl->axis_dirty = FALSE;
+         impl->axis_offset = axis_offset;
+ 
+         if (impl->sdl_controller) status = build_controller_report_descriptor(&impl->unix_device);
+@@ -1038,7 +1049,11 @@
+     {
+         id = ((SDL_JoyDeviceEvent *)event)->which;
+         impl = find_device_from_id(id);
+-        if (impl) bus_event_queue_device_removed(&event_queue, &impl->unix_device);
++        if (impl)
++        {
++            impl->axis_dirty = FALSE;
++            bus_event_queue_device_removed(&event_queue, &impl->unix_device);
++        }
+         else WARN("Failed to find device with id %d\n", id);
+     }
+     else if (event->type == SDL_JOYAXISMOTION && options->split_controllers)
+@@ -1104,6 +1119,7 @@
+     LOAD_FUNCPTR(SDL_JoystickNumAxes);
+     LOAD_FUNCPTR(SDL_JoystickOpen);
+     LOAD_FUNCPTR(SDL_WaitEventTimeout);
++    LOAD_FUNCPTR(SDL_PollEvent);
+     LOAD_FUNCPTR(SDL_JoystickNumButtons);
+     LOAD_FUNCPTR(SDL_JoystickNumBalls);
+     LOAD_FUNCPTR(SDL_JoystickNumHats);
+@@ -1196,10 +1212,31 @@
+     return STATUS_UNSUCCESSFUL;
+ }
+ 
++/* One report per device for the absolute-axis changes collected before this wait returns. */
++static void queue_pending_axis_reports(void)
++{
++    struct sdl_device *impl;
++
++    pthread_mutex_lock(&sdl_cs);
++    LIST_FOR_EACH_ENTRY(impl, &device_list, struct sdl_device, unix_device.entry)
++    {
++        if (impl->started && impl->axis_dirty)
++        {
++            struct unix_device *iface = &impl->unix_device;
++            struct hid_device_state *state = &iface->hid_device_state;
++
++            impl->axis_dirty = FALSE;
++            bus_event_queue_input_report(&event_queue, iface, state->report_buf, state->report_len);
++        }
++    }
++    pthread_mutex_unlock(&sdl_cs);
++}
++
+ NTSTATUS sdl_bus_wait(void *args)
+ {
+     struct bus_event *result = args;
+     SDL_Event event;
++    unsigned int drained;
+ 
+     /* cleanup previously returned event */
+     bus_event_cleanup(result);
+@@ -1207,7 +1244,14 @@
+     do
+     {
+         if (bus_event_queue_pop(&event_queue, result)) return STATUS_PENDING;
+-        if (pSDL_WaitEventTimeout(&event, 10) != 0) process_device_event(&event);
++        if (pSDL_WaitEventTimeout(&event, 10) != 0)
++        {
++            process_device_event(&event);
++            /* Take events already pending, so their axis updates become one report. */
++            for (drained = 0; event.type != quit_event && drained < 255 && pSDL_PollEvent(&event); drained++)
++                process_device_event(&event);
++            queue_pending_axis_reports();
++        }
+         else check_all_devices_effects_state();
+     } while (event.type != quit_event);
+ 

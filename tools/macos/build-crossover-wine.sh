@@ -93,12 +93,13 @@ fi
 # CoreAudio and Mac driver Unix libraries, ntdll.dll and the mmdevapi and setupapi DLLs, which
 # D3DMetal does not replace. Patches must still touch only the server, ntdll (its Unix
 # library and sync.c of its DLL), setupapi, the CoreAudio driver, mmdevapi's
-# spatial audio and the Mac driver's window.c; the HID bus rebuild adds SDL2 support.
+# spatial audio, the Mac driver's window.c, and the HID bus (its Unix library, unixlib.h,
+# main.c and bus_sdl.c); the HID bus rebuild adds SDL2 support.
 installed=0
 if [[ -x $PREFIX/bin/wine ]]; then
   installed=1
   outside=($(grep -h '^+++ ' "${PATCHES[@]}" /dev/null | awk '{sub(/^b\//, "", $2); print $2}' |
-    grep -v -e '^server/' -e '^dlls/ntdll/unix/' -e '^dlls/ntdll/sync\.c$' -e '^dlls/winebus.sys/unixlib.h$' -e '^dlls/winecoreaudio\.drv/coreaudio\.c$' -e '^dlls/mmdevapi/spatialaudio\.c$' -e '^dlls/setupapi/' -e '^dlls/winemac\.drv/window\.c$' || true))
+    grep -v -e '^server/' -e '^dlls/ntdll/unix/' -e '^dlls/ntdll/sync\.c$' -e '^dlls/winebus\.sys/unixlib\.h$' -e '^dlls/winebus\.sys/main\.c$' -e '^dlls/winebus\.sys/bus_sdl\.c$' -e '^dlls/winecoreaudio\.drv/coreaudio\.c$' -e '^dlls/mmdevapi/spatialaudio\.c$' -e '^dlls/setupapi/' -e '^dlls/winemac\.drv/window\.c$' || true))
   (( ${#outside} == 0 )) || { echo "the patches change ${outside[*]}: remove $PREFIX and build Wine again" >&2; exit 1; }
 fi
 
@@ -164,7 +165,8 @@ fi
 if (( installed )); then
   echo "rebuilding the server, ntdll, HID bus, CoreAudio, Mac driver, mmdevapi and setupapi of the installed CrossOver Wine"
   x86 make -j"$(sysctl -n hw.ncpu)" server/wineserver dlls/ntdll/ntdll.so dlls/ntdll/x86_64-windows/ntdll.dll \
-    dlls/winebus.sys/winebus.so dlls/winecoreaudio.drv/winecoreaudio.so dlls/winemac.drv/winemac.so \
+    dlls/winebus.sys/winebus.so dlls/winebus.sys/x86_64-windows/winebus.sys \
+    dlls/winecoreaudio.drv/winecoreaudio.so dlls/winemac.drv/winemac.so \
     dlls/mmdevapi/x86_64-windows/mmdevapi.dll \
     dlls/setupapi/x86_64-windows/setupapi.dll > make.log 2>&1 || {
       grep -E 'error:|\*\*\*' make.log | grep -v Wno-error | head -5
@@ -174,6 +176,7 @@ if (( installed )); then
   install -m 755 dlls/ntdll/ntdll.so "$PREFIX/lib/wine/x86_64-unix/ntdll.so"
   install -m 644 dlls/ntdll/x86_64-windows/ntdll.dll "$PREFIX/lib/wine/x86_64-windows/ntdll.dll"
   install -m 755 dlls/winebus.sys/winebus.so "$PREFIX/lib/wine/x86_64-unix/winebus.so"
+  install -m 644 dlls/winebus.sys/x86_64-windows/winebus.sys "$PREFIX/lib/wine/x86_64-windows/winebus.sys"
   install -m 755 dlls/winecoreaudio.drv/winecoreaudio.so "$PREFIX/lib/wine/x86_64-unix/winecoreaudio.so"
   install -m 755 dlls/winemac.drv/winemac.so "$PREFIX/lib/wine/x86_64-unix/winemac.so"
   install -m 644 dlls/mmdevapi/x86_64-windows/mmdevapi.dll "$PREFIX/lib/wine/x86_64-windows/mmdevapi.dll"
@@ -182,6 +185,10 @@ if (( installed )); then
   # in place of the installed one.
   [[ -f $ALIAS/target/wineprefix-play/drive_c/windows/system32/mmdevapi.dll ]] &&
     install -m 644 dlls/mmdevapi/x86_64-windows/mmdevapi.dll "$ALIAS/target/wineprefix-play/drive_c/windows/system32/mmdevapi.dll"
+  if [[ -f $ALIAS/target/wineprefix-play/drive_c/windows/system32/drivers/winebus.sys ]]; then
+    install -m 644 dlls/winebus.sys/x86_64-windows/winebus.sys \
+      "$ALIAS/target/wineprefix-play/drive_c/windows/system32/drivers/winebus.sys"
+  fi
   # Replace the inode so Rosetta cannot retain an old cached code signature.
   install -m 755 "$DEPS/lib/libSDL2-2.0.0.dylib" "$PREFIX/lib/"
 else
