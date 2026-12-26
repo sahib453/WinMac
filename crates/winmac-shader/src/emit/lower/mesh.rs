@@ -59,7 +59,7 @@ const CLIP_KEY: &str = "\u{0}soft-clip";
 const IDLE_KEY: &str = "\u{0}idle-clip";
 /// The semantic of clip distances passed as an ordinary element; its index
 /// is four times the row plus the element's first column.
-pub(super) const CLIP_NAME: &str = "VCLIP";
+pub(crate) const CLIP_NAME: &str = "VCLIP";
 
 /// macOS port (Metal's 32 KiB mesh output limit): marks in `keep` the rows
 /// of `outputs` that hold two or more arbitrary elements once pruned, all of
