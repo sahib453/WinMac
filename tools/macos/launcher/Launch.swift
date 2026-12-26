@@ -36,7 +36,8 @@ struct Option: Identifiable {
 let quick = [
     Option("CONSOLE", "Console profile", "series-x:Series X", "Series X needs more memory and GPU power."),
     Option("OUTPUT", "Output size", "1280x720:1280 × 720|1664x936:1664 × 936|1728x1080:1728 × 1080 (16:10)|1920x1080:1920 × 1080|2304x1440:2304 × 1440 (16:10)|2560x1440:2560 × 1440|3840x2160:3840 × 2160", "Series S normally outputs 1920 × 1080. The 16:10 sizes fill a MacBook screen with no black bars; At 2304 × 1440 on Series S, set Render quality to 44% to keep most of the frame rate. 2560 × 1440 and 3840 × 2160 need the Series X profile."),
-    Option("RAYS", "Lighting", "0:No rays (fill)|1:Hardware rays|compute:Compute rays|hybrid:Hybrid (experimental)")
+    Option("RAYS", "Lighting", "0:No rays (fill)|1:Hardware rays|compute:Compute rays|hybrid:Hybrid (experimental)"),
+    Option("APP", "Game as its own app", "1:On|0:Off", "macOS turns Game Mode on for the game in full screen. Screen recording and agents can also select it by name. On native ARM64 Wine this needs a loader such as CrossOver Preview's.")
 ]
 let renderQuality = Option("UPSCALER_MODE", "Render quality",
     "quality:Quality|" + (44...66).reversed().filter { $0 != 58 }.map { "\($0)%" }.joined(separator: "|"),
