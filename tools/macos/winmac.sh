@@ -179,12 +179,21 @@ if [ -z "${CARGO_BUILD_JOBS:-}" ] && [ "$mem_gb" -le 16 ] 2>/dev/null; then
     cargo_jobs_env="CARGO_BUILD_JOBS=4"
 fi
 
+# cargo for the builds below, without SDKROOT and CPATH. /usr/bin/python3, make and git are xcrun shims that hand
+# both to everything they start, and cargo redoes the C build of a dependency (mimalloc's, through cc) whenever
+# either changes, with every crate above it. A start from under such a tool rebuilt winmac.exe, and the next start
+# from the launcher, which has neither, rebuilt it again: over a minute with nothing on the screen. The Windows
+# target's clang takes no macOS SDK, and the host's cc finds its own.
+build_cargo() {
+    env -u SDKROOT -u CPATH ${cargo_jobs_env:+$cargo_jobs_env} cargo "$@"
+}
+
 ensure_windows_build() {
     [ -z "${_WINMAC_WIN_BUILT:-}" ] || return 0
     if [ "${WINMAC_DIAGNOSTICS:-0}" = 1 ]; then
-        env ${cargo_jobs_env:+$cargo_jobs_env} cargo build --quiet --release -p winmac --features diagnostics --target "$TARGET"
+        build_cargo build --quiet --release -p winmac --features diagnostics --target "$TARGET"
     else
-        env ${cargo_jobs_env:+$cargo_jobs_env} cargo build --quiet --release -p winmac --target "$TARGET"
+        build_cargo build --quiet --release -p winmac --target "$TARGET"
     fi
     _WINMAC_WIN_BUILT=1
 }
@@ -214,7 +223,7 @@ ensure_native_prebuilder() {
         [ -f "$_msc" ] && export WINMAC_MSC_LIB="$_msc"
     fi
     if [ -z "${_WINMAC_NATIVE_BUILT:-}" ]; then
-        env ${cargo_jobs_env:+$cargo_jobs_env} cargo build --quiet --release -p winmac || return 1
+        build_cargo build --quiet --release -p winmac || return 1
         _WINMAC_NATIVE_BUILT=1
     fi
     [ -x "$target_dir/release/winmac" ] || return 1
@@ -476,7 +485,7 @@ fi
 ensure_windows_build
 set --  "$WINE" "$target_dir/$TARGET/release/winmac.exe" "$@"
 if [ "${WINMAC_METAL:-0}" = 1 ]; then
-    cargo build --quiet --release -p winmac-metal-host --target x86_64-apple-darwin
+    build_cargo build --quiet --release -p winmac-metal-host --target x86_64-apple-darwin
     export WINMAC_METAL_BOX="$target_dir/metal-box.txt"
     rm -f "$WINMAC_METAL_BOX" "${WINMAC_METAL_BOX%.txt}.claimed"
     set -- /usr/bin/env DYLD_INSERT_LIBRARIES="$target_dir/x86_64-apple-darwin/release/libwinmac_metal_host.dylib" "$@"

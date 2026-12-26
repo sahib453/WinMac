@@ -148,7 +148,7 @@ version_out=$(tools/macos/winmac.sh --version) || {
   die "WinMac failed to build or start under Wine. Run tools/macos/winmac.sh --version to see why"
 }
 # Native ARM64 CLI for zero-Wine offline shader warming and pipeline prebuilding.
-cargo build --quiet --release -p winmac || echo "Native ARM64 prebuilder build failed; offline prebuild will fall back to Wine." >&2
+env -u SDKROOT -u CPATH cargo build --quiet --release -p winmac || echo "Native ARM64 prebuilder build failed; offline prebuild will fall back to Wine." >&2
 
 # 8. The native Metal bridge includes the controller implementation.
 # Track both halves of the bridge and exclude the separate test fixtures.

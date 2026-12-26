@@ -53,9 +53,9 @@ WINE="${WINE:-$HOME/Library/Caches/winmac-macos/target/wine-cx/bin/wine}"
 [ -x "$WINE" ] || { echo "no Wine at $WINE: run tools/macos/build-crossover-wine.sh first" >&2; exit 1; }
 [ $# -ge 1 ] || { echo "usage: tools/macos/replay.sh <capture folder> [replay arguments]" >&2; exit 1; }
 if [ "${WINMAC_DIAGNOSTICS:-0}" = 1 ]; then
-    cargo build --quiet --release -p winmac --features diagnostics --target x86_64-pc-windows-gnullvm
+    env -u SDKROOT -u CPATH cargo build --quiet --release -p winmac --features diagnostics --target x86_64-pc-windows-gnullvm
 else
-    cargo build --quiet --release -p winmac --target x86_64-pc-windows-gnullvm
+    env -u SDKROOT -u CPATH cargo build --quiet --release -p winmac --target x86_64-pc-windows-gnullvm
 fi
 export WINEPREFIX="${WINEPREFIX:-$ROOT/target/wineprefix-replay}"
 export WINEDEBUG="${WINEDEBUG:--all}"
