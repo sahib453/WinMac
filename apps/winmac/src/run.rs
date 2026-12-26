@@ -246,9 +246,10 @@ pub fn run(
         let (count, found) = winmac_loader::amd_sites::translate_insertq_found(image.base() as usize, image.info());
         println!("insertq        {count} of {} found translated to SSE2 {}", found.len(), sites(&found));
     }
-    // The title's hang watchdog off, for world loads from slow storage.
+    // The title's hang watchdog off, for world loads from slow storage; left on, a crash report names it.
     #[cfg(windows)]
-    if std::env::var_os("WINMAC_NO_HANG_WATCHDOG").is_some_and(|v| v != "0") {
+    {
+        let off = std::env::var_os("WINMAC_NO_HANG_WATCHDOG").is_some_and(|v| v != "0");
         // All of them or none: every site is compared before the first is written.
         let (patches, origin) = crate::tables::hang_watchdog(None);
         let size = image.info().size_of_image as usize;
@@ -260,6 +261,15 @@ pub fn run(
                 || unsafe { std::slice::from_raw_parts((image.base() + *rva as usize) as *const u8, old.len()) } != &old[..]
         });
         match (patches.is_empty(), differs) {
+            (false, None) if !off => {
+                let at = |rva: u32| image.base() as usize + rva as usize;
+                let sites = patches.iter().map(|(rva, ..)| *rva);
+                if let (Some(first), Some(last)) = (sites.clone().min(), sites.max()) {
+                    // The last jump lands just past itself: its crash path counts too.
+                    winmac_loader::note_hang_check(at(first)..at(last) + 0x20);
+                }
+            }
+            _ if !off => {}
             (true, _) => println!("hang watchdog  left on: no patch in the table ({origin})"),
             (false, Some((rva, ..))) => println!("hang watchdog  left on: unexpected bytes at +{rva:#x} ({origin})"),
             (false, None) => {
