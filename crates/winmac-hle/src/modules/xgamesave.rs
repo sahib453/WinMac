@@ -353,6 +353,8 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
         }
     }
     out.sort();
+    // A resumed migration and the scan can both find the same committed container.
+    out.dedup();
     out
 }
 
@@ -1341,6 +1343,51 @@ mod tests {
         );
         let v = current_named(&c.dir, "Player").unwrap().unwrap();
         assert_eq!((v.dir.file_name(), v.display.as_str()), (Some("v1".as_ref()), "Chapter 1"));
+    }
+
+    fn interrupted_migration() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let old = root.join("Slot");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join(".display"), b"legacy").unwrap();
+        std::fs::write(old.join("a"), b"stale").unwrap();
+
+        // Stop after publishing the version, before removing the legacy directory.
+        // Give the legacy copy different contents to detect an accidental overwrite.
+        commit(
+            &container_dir(root, "Slot"),
+            1,
+            "Slot",
+            "committed",
+            &[("a", Source::Data(b"current"))],
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn interrupted_migration_enumerates_the_committed_container_once() {
+        let dir = interrupted_migration();
+        let root = dir.path();
+        let expected = [("Slot".into(), container_dir(root, "Slot"))];
+
+        assert_eq!(containers(root), expected);
+        assert!(!root.join("Slot").exists());
+        assert_eq!(containers(root), expected);
+        assert_eq!(
+            state(root),
+            Some(("committed".into(), vec![("a".into(), "current".into())]))
+        );
+    }
+
+    #[test]
+    fn interrupted_migration_counts_the_committed_bytes_once() {
+        let dir = interrupted_migration();
+        let root = dir.path();
+
+        assert_eq!(used_bytes(root), 7);
+        assert_eq!(used_bytes(root), 7);
     }
 
     #[test]
