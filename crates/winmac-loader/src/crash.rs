@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use windows_sys::Win32::Foundation::{
     EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_ILLEGAL_INSTRUCTION,
     EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_STACK_OVERFLOW, HMODULE,
+    INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::WriteFile;
 
@@ -120,6 +121,24 @@ fn write_seh_log_raw(bytes: &[u8]) -> bool {
         APPENDING.store(false, Ordering::Release);
     }
     ok && written as usize == bytes.len()
+}
+
+/// Prints part of a report. Not with `eprint!`: a thread that faults inside a print of its own
+/// still holds std's `RefCell` around stderr, and printing there again panics.
+fn print_raw(text: &str) {
+    use std::os::windows::io::AsRawHandle;
+    let stderr = std::io::stderr().as_raw_handle();
+    let mut rest = text.as_bytes();
+    while !rest.is_empty() && ![null_mut(), INVALID_HANDLE_VALUE].contains(&stderr) {
+        let mut written = 0u32;
+        let len = rest.len().min(u32::MAX as usize) as u32;
+        // SAFETY: `rest` is live for `len` bytes; a handle that is not open only fails the call.
+        let ok = unsafe { WriteFile(stderr, rest.as_ptr(), len, &mut written, null_mut()) };
+        if ok == 0 || written == 0 {
+            break;
+        }
+        rest = &rest[written as usize..];
+    }
 }
 
 /// Read before installing the exception handler.
@@ -1112,9 +1131,10 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     // lines before it), and kept for the file.
     let mut text = String::new();
     let mut line = |l: String| {
-        eprintln!("{l}");
+        let start = text.len();
         text.push_str(&l);
         text.push('\n');
+        print_raw(&text[start..]);
     };
     line(format!(
         "WinMac: {what} {:#010x} at {}{detail}",
@@ -1148,7 +1168,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     }
     if to_file {
         let end = report_end();
-        eprint!("{end}");
+        print_raw(&end);
         text.push_str(&end);
         append_to_log(&text);
     }
@@ -1157,10 +1177,10 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         // SAFETY: the caller of `save_on_crash` named readable memory.
         let bytes = unsafe { std::slice::from_raw_parts(*address as *const u8, *len) };
         let saved = std::fs::write(file, bytes);
-        eprintln!(
-            "  saved {address:#x}+{len:#x} to {} ({saved:?})",
+        print_raw(&format!(
+            "  saved {address:#x}+{len:#x} to {} ({saved:?})\n",
             file.display()
-        );
+        ));
     }
 }
 
