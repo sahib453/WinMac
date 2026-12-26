@@ -716,6 +716,7 @@ Fixes that depend on the chip are marked by Apple GPU family (M1 is 7, M2 is 8, 
 | Skin or other surfaces in one flat colour, `BCPack requests fail` in the log | The BCPack tables did not load: unset `WINMAC_BCPACK_TABLES`, or check the file it names (section 6) |
 | Very slow first minutes | The in-game `Pipelines` row shows pending Metal pipelines. This queue can grow as you encounter new scenes, even after the shader pack scan finishes. |
 | Black window | `WINMAC_METAL_RETINA=0` |
+| Metal assertion at start: "This device does not support ulong texture atomics" (M1, M2) | `WINMAC_RG32_ATOMICS=0` |
 | Runs slow down after hours of play | App Nap or the wire limit: see [SLOW-RUNS.md](SLOW-RUNS.md) |
 | A pad is not seen | [macos.md](macos.md), game controllers |
 | Distant trees or buildings blink out for a frame | `WINMAC_WAIT_FOR_CULL=1`, or **Scenery flicker fix** in WinMac.app. It can lower the frame rate: see [Known issues and fixes](../README.md#known-issues-and-fixes) |

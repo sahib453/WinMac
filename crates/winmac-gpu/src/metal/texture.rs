@@ -2094,6 +2094,13 @@ fn of_old_pool(t: &MetalTexture) -> bool {
 /// Textures replaced by one with more usage (heap slots may still name them).
 static REMADE: Mutex<Vec<Arc<MetalTexture>>> = Mutex::new(Vec::new());
 
+/// `WINMAC_RG32_ATOMICS=0` (or `off`) keeps `ShaderAtomic` off RG32 textures. On by default;
+/// 64-bit texture atomics need Apple 9+, and Metal asserts at startup on an M1 or M2.
+fn rg32_atomics() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("WINMAC_RG32_ATOMICS").as_deref(), Ok("0" | "off")))
+}
+
 /// Returns `MTLTextureUsageShaderAtomic` (`0x20`) when `usage` includes shader
 /// writes (`0x2`), `samples == 1`, and the texture's native (pre-aliasing)
 /// Metal pixel format supports texture atomics (`R32Uint`/`R32Sint`, plus
@@ -2106,7 +2113,8 @@ static REMADE: Mutex<Vec<Arc<MetalTexture>>> = Mutex::new(Vec::new());
 fn atomic_usage(raw_format: u64, samples: u32, usage: u64) -> u64 {
     if (usage & 2) != 0
         && samples == 1
-        && matches!(raw_format, mtl::R32_UINT | mtl::R32_SINT | mtl::RG32_UINT | mtl::RG32_SINT)
+        && (matches!(raw_format, mtl::R32_UINT | mtl::R32_SINT)
+            || (matches!(raw_format, mtl::RG32_UINT | mtl::RG32_SINT) && rg32_atomics()))
     {
         0x20
     } else {
