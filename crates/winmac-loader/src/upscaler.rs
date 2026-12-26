@@ -654,6 +654,7 @@ mod tests {
         assert_eq!(at("balanced", (2304, 1440)), (1344, 840));
         // Not 1536x960: 960 is fifteen rows of 64.
         assert_eq!(at("quality", (2304, 1440)), (1552, 970));
+        assert_eq!(at("quality", (3456, 2160)), (2304, 1440));
         assert_eq!(at("quality", (2560, 1440)), (1728, 972));
         assert_eq!(at("quality", (1920, 1080)), (1280, 720));
         assert_eq!(at("44%", (2304, 1440)), (1008, 630));
@@ -661,7 +662,7 @@ mod tests {
         assert_eq!(at("balanced", (2560, 1440)), (1472, 828));
         assert_eq!(at("balanced", (1728, 1080)), (1008, 630));
         assert_eq!(at("balanced", (1920, 1080)), (1120, 630));
-        for out in [(1920, 1080), (1728, 1080), (2304, 1440), (2560, 1440), (3440, 1440), (3840, 2160)] {
+        for out in [(1920, 1080), (1728, 1080), (2304, 1440), (2560, 1440), (3440, 1440), (3456, 2160), (3840, 2160)] {
             for mode in ["quality", "balanced", "performance", "44%", "47%", "50%", "55%", "62%", "71%", "88%", "99%"] {
                 let (w, h) = at(mode, out);
                 assert_eq!((w % 16, h % 2), (0, 0), "{mode} at {out:?} gave {w}x{h}");

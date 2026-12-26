@@ -62,6 +62,19 @@ struct CommunityTests {
         let env = applied.environment
         precondition(env["WINMAC_FSR4"] == "412" && env["WINMAC_FSR4_MODE"] == "lite" && env[upscaler.id] == "temporal")
 
+        // A custom Series S output can predate the launcher's Series X menu option.
+        let legacy = ConfigMapping.apply(["WINMAC_OUTPUT": "3456x2160"], to: mine)
+        let saved = try! JSONEncoder().encode(legacy)
+        var imported = try! LaunchProfile().restore(saved)
+        imported.selectOption("RAYS", "1")
+        precondition(imported.environment["RAYS"] == "1")
+        precondition(imported.environment["WINMAC_OUTPUT"] == "3456x2160", "lighting edit cleared imported output")
+        imported.selectOption("RAYS", nil)
+        precondition(imported.environment["RAYS"] == nil)
+        precondition(imported.environment["WINMAC_OUTPUT"] == "3456x2160")
+        imported.selectOption("WINMAC_OUTPUT", nil)
+        precondition(imported.environment["WINMAC_OUTPUT"] == nil)
+
         // FSR 4 off becomes MetalFX temporal; unknown switches become Advanced overrides; controls are ignored.
         let off = ConfigMapping.apply(any16.switches.merging(["WINMAC_PROMPTS": "xbox"]) { $1 }, to: Settings())
         precondition(off.values[upscaler.id] == "temporal" && off.environment["WINMAC_FSR4"] == nil)

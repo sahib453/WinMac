@@ -292,6 +292,12 @@ A size that is not 16:9 (640..=7680 by 360..=4320, `crates/winmac-ultrawide`) su
 | MacBook Pro 16" (M1 Pro and later) | 3456x2234 | 1728x1117 | 1728x1080 (3456x2160) | 1920x1200, 1728x1080 |
 | iMac 24" (M1, M3, M4) | 4480x2520 | 2240x1260 | 2240x1260, no notch | the title's own 1920x1080 |
 
+On a 16-inch MacBook Pro (Apple family 10, measured on M5 Max only), **3456 × 2160** with **Retina resolution** and **Fit** left four pixels above and below the picture in a 3456 × 2168 full-screen drawable.
+
+The picker offers **3456 × 2160** on Series X. Switching to Series S resets that size to the game default. If you import a Series S profile that already uses it, changing other settings keeps your output size.
+
+For a 2304 × 1440 render at that output, choose **Series X**, **3456 × 2160** and **Render quality → Quality** in **Settings → Picture** (`WINMAC_CONSOLE=series-x WINMAC_OUTPUT=3456x2160 WINMAC_UPSCALER_MODE=quality`). With FSR 4 Lite or MetalFX temporal, Series X caps the render height at 1440. An explicit `WINMAC_RENDER_SIZE` or `WINMAC_RENDER_SCALE` takes precedence.
+
 Another "looks like" size moves the drawable with it (1710x1112 on the 13-inch Air gives 1710x1074 below the camera); a 16:10 output then leaves at most a few pixels of bar. Measured on a 16 GB M5 MacBook Air 13" at 1710x1112: `WINMAC_OUTPUT=1470x918`, full screen, `WINMAC_METAL_RETINA=0`, drew 1710x1074 with 3-pixel bars above and below (`tools/macos/tests/picture-viewport.sh` holds every row). An external display is fitted the same way, in the output's shape.
 
 The first starts at a new size translate shaders again (about 4,200 programs over two starts at 1280x720 here). The first of them stopped by itself about a minute into play: the title's own hang check, which ends the title when frames stall that long while shaders are translated. Start it again; `WINMAC_NO_HANG_WATCHDOG=1` turns that check off.

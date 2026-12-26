@@ -587,11 +587,27 @@ struct LauncherTests {
             precondition(mode == expected + "\n")
         }
         // A label keeps the colons after the first one (the 16:10 choice once showed as "10)").
-        let wide = quick.first { $0.id == "WINMAC_OUTPUT" }!.choices.first { $0.0 == "1728x1080" }!
-        precondition(wide.1 == "1728 × 1080 (16:10)")
-        // Both 16:10 sizes run on Series S too; the 16:9 sizes above 1920 × 1080 are Series X sizes.
-        var sx = Settings(); precondition(sx.supportsOutput("2304x1440") && sx.supportsOutput("1728x1080") && !sx.supportsOutput("2560x1440"))
-        sx.values["WINMAC_CONSOLE"] = "series-x"; precondition(sx.supportsOutput("2304x1440") && sx.supportsOutput("2560x1440"))
+        let outputs = quick.first { $0.id == "WINMAC_OUTPUT" }!.choices
+        precondition(outputs.first { $0.0 == "1728x1080" }?.1 == "1728 × 1080 (16:10)")
+        precondition(outputs.first { $0.0 == "3456x2160" }?.1 == "3456 × 2160 (16:10)")
+        var sx = Settings(exe: exe.path, folder: temp.path)
+        let seriesXOnly = ["2560x1440", "3456x2160", "3840x2160"]
+        precondition(sx.supportsOutput("2304x1440") && sx.supportsOutput("1728x1080"))
+        precondition(seriesXOnly.allSatisfy { !sx.supportsOutput($0) })
+        sx.selectOption("WINMAC_CONSOLE", "series-x")
+        precondition(sx.supportsOutput("2304x1440") && seriesXOnly.allSatisfy { sx.supportsOutput($0) })
+        sx.selectOption("WINMAC_OUTPUT", "3456x2160")
+        precondition(sx.environment[renderQuality.id] == nil && sx.environment["WINMAC_RENDER_SIZE"] == nil)
+        sx.values[renderQuality.id] = "quality"
+        let sxEnv = sx.process(root: repo).environment!
+        precondition(sxEnv["WINMAC_OUTPUT"] == "3456x2160" && sxEnv[renderQuality.id] == "quality")
+        precondition(sx.command.contains("WINMAC_OUTPUT='3456x2160'"))
+        for size in seriesXOnly + ["2304x1440"] {
+            sx.selectOption("WINMAC_CONSOLE", "series-x")
+            sx.selectOption("WINMAC_OUTPUT", size)
+            sx.selectOption("WINMAC_CONSOLE", nil)
+            precondition(sx.environment["WINMAC_OUTPUT"] == (size == "2304x1440" ? size : nil))
+        }
         let percentages = renderQuality.choices.map(\.0).filter { $0.hasSuffix("%") }
         precondition(percentages == (44...66).reversed().filter { $0 != 58 }.map { "\($0)%" })
         for override in ["quality", "44%", "50%", "57%", "60%", "66%"] {
