@@ -385,6 +385,18 @@ mod tests {
 
     use super::check_policy;
 
+    // The gnullvm build uses clang for mimalloc. Without its Windows startup
+    // hooks the allocator stays in loader mode even after main has started.
+    #[cfg(all(windows, target_abi = "llvm", feature = "mimalloc", not(feature = "diagnostics")))]
+    #[test]
+    fn mimalloc_has_finished_loading() {
+        unsafe extern "C" {
+            fn _mi_preloading() -> bool;
+        }
+        // SAFETY: read the linked allocator's loader flag after process startup.
+        assert!(!unsafe { _mi_preloading() }, "mimalloc startup callback did not run");
+    }
+
     fn outside() -> PathBuf {
         std::env::temp_dir().join("winmac-config-test")
     }

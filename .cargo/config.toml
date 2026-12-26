@@ -17,3 +17,6 @@ AR_x86_64_pc_windows_gnullvm = "/opt/homebrew/opt/llvm/bin/llvm-ar"
 CC_arm64ec_pc_windows_msvc = { value = "tools/macos/arm64ec-cc.sh", relative = true }
 CXX_arm64ec_pc_windows_msvc = { value = "tools/macos/arm64ec-cc.sh", relative = true }
 AR_arm64ec_pc_windows_msvc = "/opt/homebrew/opt/llvm/bin/llvm-ar"
+# clang needs MS extensions to honour mimalloc's const_seg pragmas for
+# process startup and thread teardown in the Windows CRT sections.
+CFLAGS_x86_64_pc_windows_gnullvm = "-fms-extensions"
