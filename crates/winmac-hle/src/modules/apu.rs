@@ -339,6 +339,13 @@ fn current_thread_cpu_100ns() -> Option<u64> {
     {
         use windows_sys::Win32::Foundation::FILETIME;
         use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+
+        // On Darwin, CrossOver 26.3.0's ThreadTimes falls back to process
+        // times for GetCurrentThread(). Even a delta below 100% is ambiguous.
+        static DARWIN_WINE: OnceLock<bool> = OnceLock::new();
+        if *DARWIN_WINE.get_or_init(winmac_gpu::rosetta) {
+            return None;
+        }
         let (mut c, mut e, mut k, mut u) = (
             FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 },
             FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 },

@@ -27,10 +27,13 @@ impl<T: Copy + Eq> MixerCpu<T> {
         let old = std::mem::replace(&mut self.baseline, cpu_100ns.map(|cpu| (at, cpu)));
         let (previous_at, previous_cpu) = old?;
         let elapsed = at.checked_duration_since(previous_at)?;
-        if elapsed.is_zero() {
+        let ticks = cpu_100ns?.checked_sub(previous_cpu)?;
+        // A single thread cannot accrue more CPU time than the wall interval.
+        // Check before rounding, keeping this boundary for the next interval.
+        if elapsed.is_zero() || u128::from(ticks) * 100 > elapsed.as_nanos() {
             return None;
         }
-        let cpu_ms = cpu_100ns?.checked_sub(previous_cpu)? as f64 / 10_000.0;
+        let cpu_ms = ticks as f64 / 10_000.0;
         Some((cpu_ms, cpu_ms / (elapsed.as_secs_f64() * 10.0)))
     }
 }
@@ -42,6 +45,34 @@ mod tests {
 
     fn at(start: Instant, seconds: u64) -> Instant {
         start + Duration::from_secs(seconds)
+    }
+
+    #[test]
+    fn process_sized_delta_is_unavailable_and_next_window_recovers() {
+        let start = Instant::now();
+        let mut cpu = MixerCpu::new();
+        cpu.observe(7);
+        cpu.sample(start, Some(10_000_000));
+        let report = start + Duration::from_millis(2_504);
+        // #50: 14,040 ms of CPU in about 2.5 s on a single reporting thread.
+        assert_eq!(cpu.sample(report, Some(150_400_000)), None);
+        assert_eq!(
+            cpu.sample(at(report, 3), Some(165_400_000)),
+            Some((1_500.0, 50.0))
+        );
+    }
+
+    #[test]
+    fn full_core_is_valid_but_one_extra_cpu_tick_is_not() {
+        let start = Instant::now();
+        let mut cpu = MixerCpu::new();
+        cpu.observe(7);
+        cpu.sample(start, Some(0));
+        assert_eq!(
+            cpu.sample(at(start, 3), Some(30_000_000)),
+            Some((3_000.0, 100.0))
+        );
+        assert_eq!(cpu.sample(at(start, 6), Some(60_000_001)), None);
     }
 
     #[test]
