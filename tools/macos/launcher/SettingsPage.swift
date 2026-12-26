@@ -131,8 +131,7 @@ struct OptionRow: View {
     }
 
     private func set(_ value: String?) {
-        s.settings.values[option.id] = value
-        if let size = s.settings.values["WINMAC_OUTPUT"], !s.settings.supportsOutput(size) { s.settings.values["WINMAC_OUTPUT"] = nil }
+        s.settings.selectOption(option.id, value)
         select?()
     }
 

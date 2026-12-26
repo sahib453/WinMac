@@ -391,6 +391,15 @@ struct Settings: Codable {
         values["WINMAC_CONSOLE"] == "series-x" || !["2560x1440", "3456x2160", "3840x2160"].contains(size)
     }
 
+    mutating func selectOption(_ key: String, _ value: String?) {
+        // Series S can import this 16:10 size even though the picker only offers it on Series X.
+        // Keep it on unrelated edits, but clear it when switching from Series X to Series S.
+        let customOutput = values["WINMAC_CONSOLE"] != "series-x" && values["WINMAC_OUTPUT"] == "3456x2160"
+        values[key] = value
+        if customOutput && key != "WINMAC_OUTPUT" { return }
+        if let size = values["WINMAC_OUTPUT"], !supportsOutput(size) { values["WINMAC_OUTPUT"] = nil }
+    }
+
     var hardwareRays: Bool { values["RAYS"] == "1" }
 
     /// The Upscaler menu says what will run: without the optional FSR 4 component, MetalFX temporal upscales
