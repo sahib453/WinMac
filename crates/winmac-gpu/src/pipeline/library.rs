@@ -42,8 +42,8 @@
 //! world), and loads that waited on it stalled every worker for as long.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 #[cfg(windows)]
 use std::sync::Condvar;
@@ -871,6 +871,18 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+/// Metal saves its prebuilt index even when the early list is clean.
+fn save_without_library(dir: &Path) {
+    if crate::metal::on() {
+        save_metal_prebuilt_in(dir);
+    }
+    match EARLY_LIST.save(dir, false) {
+        Ok(Some(early)) => tracing::info!(early, "saved early pipeline list"),
+        Ok(None) => {}
+        Err(e) => tracing::warn!(error = %e, "early pipeline list not saved"),
+    }
+}
+
 /// Writes the library and the early list if pipelines were added since the
 /// last save and `SAVE_EVERY` has passed (or `now`); the early list alone if
 /// that is all that changed.
@@ -888,42 +900,11 @@ pub(crate) fn save(now: bool) {
         *last = Some(std::time::Instant::now());
     }
     #[cfg(not(windows))]
-    {
-        if crate::metal::on() {
-            save_metal_prebuilt_in(dir);
-        }
-        if !USED_CHANGED.swap(false, Ordering::Relaxed) {
-            return;
-        }
-        let used = used().as_ref().map(Used::list).unwrap_or_default();
-        if let Err(e) = crate::make_dir(dir)
-            .and_then(|()| write_atomically(&dir.join(EARLY_FILE), &[used.join("\n").as_bytes()]))
-        {
-            tracing::warn!(error = %e, "early pipeline list not saved");
-        } else {
-            tracing::info!(early = used.len(), "saved early pipeline list");
-        }
-        return;
-    }
+    save_without_library(dir);
     #[cfg(windows)]
     {
         let Some(library) = library() else {
-            // Metal has no D3D12 ID3D12PipelineLibrary, but still persists the
-            // early-pipelines list and Metal prebuilt index.
-            if crate::metal::on() {
-                save_metal_prebuilt_in(dir);
-            }
-            if !USED_CHANGED.swap(false, Ordering::Relaxed) {
-                return;
-            }
-            let used = used().as_ref().map(Used::list).unwrap_or_default();
-            if let Err(e) = crate::make_dir(dir)
-                .and_then(|()| write_atomically(&dir.join(EARLY_FILE), &[used.join("\n").as_bytes()]))
-            {
-                tracing::warn!(error = %e, "early pipeline list not saved");
-            } else {
-                tracing::info!(early = used.len(), "saved early pipeline list");
-            }
+            save_without_library(dir);
             return;
         };
     let (blob, prebuilt) = {
@@ -936,9 +917,6 @@ pub(crate) fn save(now: bool) {
             // change of it is written alone: serialising the library holds
             // this lock against every worker's stores, for a list of 270 KB
             // at most.
-            if !USED_CHANGED.swap(false, Ordering::Relaxed) {
-                return;
-            }
             (None, None)
         } else {
             // SAFETY: a plain size query on a live library.
@@ -955,9 +933,6 @@ pub(crate) fn save(now: bool) {
                 Ok((staged, tag)) => {
                     l.added = 0;
                     l.prebuilt_changed = false;
-                    // The early list is written below too, so a change of it
-                    // that was waiting is saved here.
-                    USED_CHANGED.store(false, Ordering::Relaxed);
                     // Kept beside the bytes it holds for (also when a run adds
                     // pipelines).
                     let prebuilt = (!l.prebuilt.is_empty()).then(|| list(&tag, &l.prebuilt));
@@ -970,34 +945,38 @@ pub(crate) fn save(now: bool) {
             }
         }
     };
-    let used = used().as_ref().map(Used::list).unwrap_or_default();
+    let force_early = blob.is_some();
     let bytes = blob.as_ref().map_or(0, Staged::len);
-    let written = crate::make_dir(dir)
-        .and_then(|()| match blob {
-            Some(staged) => staged.place(dir),
-            None => Ok(()),
+    let written = blob
+        .map_or(Ok(()), |staged| {
+            crate::make_dir(dir).and_then(|()| staged.place(dir))
         })
-        .and_then(|()| write_atomically(&dir.join(EARLY_FILE), &[used.join("\n").as_bytes()]))
-        .and_then(|()| match &prebuilt {
-            Some(list) => write_atomically(&dir.join(PREBUILT_FILE), &[list.as_bytes()]),
-            None => Ok(()),
+        .and_then(|()| EARLY_LIST.save(dir, force_early))
+        .and_then(|early| {
+            if let Some(list) = &prebuilt {
+                write_atomically(&dir.join(PREBUILT_FILE), &[list.as_bytes()])?;
+            }
+            Ok(early)
         });
-    let (created, distinct) = created();
-    let (shaders_cached, shaders_translated) = crate::shader_cache::counts();
     match written {
-        Ok(()) => tracing::info!(
-            // Zero if only the early list was written.
-            bytes,
-            early = used.len(),
-            made = MADE.load(Ordering::Relaxed),
-            loaded = LOADED.load(Ordering::Relaxed),
-            started_early = EARLY.load(Ordering::Relaxed),
-            created,
-            distinct,
-            shaders_cached,
-            shaders_translated,
-            "host pipeline library saved"
-        ),
+        Ok(Some(early)) => {
+            let (created, distinct) = created();
+            let (shaders_cached, shaders_translated) = crate::shader_cache::counts();
+            tracing::info!(
+                // Zero if only the early list was written.
+                bytes,
+                early,
+                made = MADE.load(Ordering::Relaxed),
+                loaded = LOADED.load(Ordering::Relaxed),
+                started_early = EARLY.load(Ordering::Relaxed),
+                created,
+                distinct,
+                shaders_cached,
+                shaders_translated,
+                "host pipeline library saved"
+            );
+        }
+        Ok(None) => {}
         Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
     }
     }
@@ -1181,12 +1160,12 @@ fn created() -> (u64, usize) {
 
 /// Title pipeline keys drawn or dispatched with: in earlier runs (the
 /// list as loaded), and in this one.
-#[derive(Default)]
 struct Used {
     /// Each earlier key with its place in the list as loaded: the list is
     /// kept most recent run first, so a lower place is a more recent run.
     before: HashMap<String, usize>,
     now: HashSet<String>,
+    changed: bool,
 }
 
 impl Used {
@@ -1200,7 +1179,24 @@ impl Used {
         Used {
             before,
             now: HashSet::new(),
+            changed: false,
         }
+    }
+
+    fn load(dir: Option<&Path>) -> Self {
+        let listed = dir
+            .and_then(|d| {
+                crate::read_file(&d.join(EARLY_FILE))
+                    .ok()
+                    .and_then(|b| String::from_utf8(b).ok())
+            })
+            .unwrap_or_default();
+        let read = Self::read(&listed);
+        tracing::info!(
+            pipelines = read.before.len(),
+            "title pipelines to start early"
+        );
+        read
     }
 
     /// The list to keep: this run's keys, then earlier runs' others, most
@@ -1222,51 +1218,177 @@ impl Used {
     }
 }
 
-static USED: Mutex<Option<Used>> = Mutex::new(None);
-/// Whether a title pipeline was drawn or dispatched with since the early list
-/// was last written.
-static USED_CHANGED: AtomicBool = AtomicBool::new(false);
+static EARLY_LIST: EarlyList = EarlyList::new();
 
-fn used() -> std::sync::MutexGuard<'static, Option<Used>> {
-    let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
-    if used.is_none() {
-        let listed = DIR
-            .get()
-            .and_then(|d| {
-                crate::read_file(&d.join(EARLY_FILE))
-                    .ok()
-                    .and_then(|b| String::from_utf8(b).ok())
-            })
-            .unwrap_or_default();
-        let read = Used::read(&listed);
-        tracing::info!(
-            pipelines = read.before.len(),
-            "title pipelines to start early"
-        );
-        *used = Some(read);
+struct EarlyList {
+    used: Mutex<Option<Used>>,
+    // Keep the snapshot and its publication in order across saves.
+    saving: Mutex<()>,
+}
+
+impl EarlyList {
+    const fn new() -> Self {
+        Self {
+            used: Mutex::new(None),
+            saving: Mutex::new(()),
+        }
     }
-    used
+
+    fn with_used<T>(&self, dir: Option<&Path>, f: impl FnOnce(&mut Used) -> T) -> T {
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        f(used.get_or_insert_with(|| Used::load(dir)))
+    }
+
+    fn note_used(&self, dir: Option<&Path>, key: &str) {
+        self.with_used(dir, |used| used.changed |= used.now.insert(key.to_owned()));
+    }
+
+    fn save(&self, dir: &Path, force: bool) -> std::io::Result<Option<usize>> {
+        self.save_with(dir, force, |data| {
+            crate::make_dir(dir).and_then(|()| write_atomically(&dir.join(EARLY_FILE), &[data]))
+        })
+    }
+
+    fn save_with(
+        &self,
+        dir: &Path,
+        force: bool,
+        write: impl FnOnce(&[u8]) -> std::io::Result<()>,
+    ) -> std::io::Result<Option<usize>> {
+        let _saving = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+        let snapshot = {
+            let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+            if !force && !used.as_ref().is_some_and(|u| u.changed) {
+                return Ok(None);
+            }
+            let used = used.get_or_insert_with(|| Used::load(Some(dir)));
+            used.changed = false;
+            used.list()
+        };
+        // New records can mark the list changed while this snapshot is written.
+        if let Err(e) = write(snapshot.join("\n").as_bytes()) {
+            self.with_used(Some(dir), |used| used.changed = true);
+            return Err(e);
+        }
+        Ok(Some(snapshot.len()))
+    }
 }
 
 /// Reads the early list now if not yet (a pre-build asks for no title
 /// pipeline).
 pub(crate) fn keep_early_list() {
-    drop(used());
+    EARLY_LIST.with_used(DIR.get().map(PathBuf::as_path), |_| ());
 }
 
 /// Whether the title pipeline with `key` was drawn with in an earlier run.
 pub(crate) fn wanted_early(key: &str) -> bool {
-    used().as_ref().is_some_and(|u| u.before.contains_key(key))
+    EARLY_LIST.with_used(DIR.get().map(PathBuf::as_path), |used| {
+        used.before.contains_key(key)
+    })
 }
 
 /// The title pipeline with `key` was drawn or dispatched with.
 pub(crate) fn note_used(key: &str) {
-    if used()
-        .get_or_insert_with(Used::default)
-        .now
-        .insert(key.to_owned())
-    {
-        USED_CHANGED.store(true, Ordering::Relaxed);
+    EARLY_LIST.note_used(DIR.get().map(PathBuf::as_path), key);
+}
+
+#[cfg(test)]
+mod early_list_tests {
+    use super::*;
+
+    #[test]
+    fn early_list_retries_after_directory_creation_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("blocked");
+        let dir = parent.join("cache");
+        std::fs::write(&parent, b"file in place of a directory").unwrap();
+        assert!(crate::make_dir(&dir).is_err());
+        let list = EarlyList::new();
+        list.note_used(Some(&dir), "first");
+        assert!(list.save(&dir, false).is_err());
+
+        std::fs::remove_file(&parent).unwrap();
+        assert_eq!(list.save(&dir, false).unwrap(), Some(1));
+        assert_eq!(std::fs::read(dir.join(EARLY_FILE)).unwrap(), b"first");
+    }
+
+    #[test]
+    fn early_list_retries_after_atomic_replace_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let target = dir.join(EARLY_FILE);
+        std::fs::create_dir(&target).unwrap();
+        let list = EarlyList::new();
+        list.note_used(Some(dir), "first");
+        assert!(list.save(dir, false).is_err());
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+
+        std::fs::remove_dir(&target).unwrap();
+        assert_eq!(list.save(dir, false).unwrap(), Some(1));
+        assert_eq!(std::fs::read(&target).unwrap(), b"first");
+        list.note_used(Some(dir), "first");
+        assert_eq!(list.save(dir, false).unwrap(), None);
+    }
+
+    #[test]
+    fn early_list_keeps_pipeline_added_during_a_save() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let target = dir.join(EARLY_FILE);
+        let list = EarlyList::new();
+        list.note_used(Some(dir), "first");
+        let (snapshot_taken, wait_for_snapshot) = channel();
+        let (finish_write, wait_to_write) = channel();
+        let timeout = Duration::from_secs(10);
+        std::thread::scope(|s| {
+            let (list, target) = (&list, &target);
+            let first = s.spawn(move || {
+                list.save_with(dir, false, |data| {
+                    assert_eq!(data, b"first");
+                    snapshot_taken.send(()).unwrap();
+                    wait_to_write.recv_timeout(timeout).unwrap();
+                    write_atomically(target, &[data])
+                })
+            });
+            wait_for_snapshot.recv_timeout(timeout).unwrap();
+            list.note_used(Some(dir), "second");
+            assert!(list.saving.try_lock().is_err());
+            let second = s.spawn(move || list.save(dir, false));
+            finish_write.send(()).unwrap();
+            assert_eq!(first.join().unwrap().unwrap(), Some(1));
+            assert_eq!(second.join().unwrap().unwrap(), Some(2));
+        });
+        let saved = std::fs::read_to_string(&target).unwrap();
+        assert_eq!(
+            saved.lines().collect::<HashSet<_>>(),
+            HashSet::from(["first", "second"])
+        );
+        assert_eq!(list.save(dir, false).unwrap(), None);
+    }
+
+    #[test]
+    fn failed_snapshot_retries_with_new_keys_only_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let list = EarlyList::new();
+        list.note_used(Some(dir), "first");
+        let failed = list.save_with(dir, false, |data| {
+            assert_eq!(data, b"first");
+            list.note_used(Some(dir), "second");
+            Err(std::io::Error::other("interrupted write"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(list.save(dir, false).unwrap(), Some(2));
+        let saved = std::fs::read_to_string(dir.join(EARLY_FILE)).unwrap();
+        assert_eq!(
+            saved.lines().collect::<HashSet<_>>(),
+            HashSet::from(["first", "second"])
+        );
+        let clean = list.save_with(dir, false, |_| panic!("clean list written again"));
+        assert_eq!(clean.unwrap(), None);
     }
 }
 
@@ -1306,6 +1428,7 @@ mod tests {
         let used = Used {
             before,
             now: keys(EARLY_MAX - 10..EARLY_MAX + 10),
+            changed: false,
         };
         let list = used.list();
         assert_eq!(list.len(), EARLY_MAX);
