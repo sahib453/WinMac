@@ -1802,12 +1802,33 @@ mod tests {
         // A reflection image of another size than the light's.
         let size = [96u32, 54];
         let there_at = |x: u32, y: u32| -> V3 {
-            match (x + 2 * y) % 4 {
+            match (x + 2 * y) % 5 {
                 0 => [40.0, 30.0, 20.0],
                 1 => [0.75, 0.5, 0.25],
                 2 => [0.0078125, 0.015625, 0.0078125],
+                // Exercise the gap between the floor and the cap, even with the floor enabled.
+                3 => [0.125; 3],
                 _ => [0.0; 3],
             }
+        };
+        // Pass::hold sets flat, so the shader samples the point grid bilinearly.
+        let sample = |x: u32, y: u32| -> V3 {
+            let axis = |pixel: u32, extent: u32, count: u32| {
+                let at = (pixel as f32 + 0.5) / extent as f32 * count as f32 - 0.5;
+                let lo = at.floor() as i32;
+                let t = at - at.floor();
+                [(lo, 1.0 - t), (lo + 1, t)].map(|(i, w)| (i.clamp(0, count as i32 - 1) as usize, w))
+            };
+            let mut light = [0.0; 3];
+            for (row, wy) in axis(y, size[1], set::PY) {
+                for (col, wx) in axis(x, size[0], set::PX) {
+                    let point = (row * set::PX as usize + col) * 3;
+                    for (k, channel) in light.iter_mut().enumerate() {
+                        *channel += (wx * wy) * points[point + k][3];
+                    }
+                }
+            }
+            light
         };
         for given in [BASE, set::Pass { reflect_least: 0.15, ..BASE }] {
             let list = host.new_list().unwrap();
@@ -1830,11 +1851,7 @@ mod tests {
                 for x in 0..size[0] {
                     // SAFETY: the copy has run; inside the mapped buffer.
                     let got = reference::unpack(unsafe { data.add((y * pitch + x * 4) as usize).cast::<u32>().read_volatile() });
-                    let q = [0, 1].map(|k| {
-                        (((([x, y][k] as f32 + 0.5) / size[k] as f32) * [set::PX, set::PY][k] as f32) as u32).min([set::PX, set::PY][k] - 1)
-                    });
-                    let point = ((q[1] * set::PX + q[0]) * 3) as usize;
-                    let seen_there = [points[point][3], points[point + 1][3], points[point + 2][3]];
+                    let seen_there = sample(x, y);
                     let was = reference::unpack(reference::pack(there_at(x, y)));
                     let want = reference::hold(was, &given, [mean[0], mean[1], mean[2]], seen_there);
                     assert!(
@@ -1846,7 +1863,7 @@ mod tests {
                     if want == was { kept += 1 } else if more { raised += 1 } else { held += 1 }
                 }
             }
-            assert!(held > 0 && kept > 0, "{held} held, {kept} kept");
+            assert!(held > 0 && kept > 0, "floor {}: {held} held, {kept} kept", given.reflect_least);
             // Unset nothing is raised; set, the black ones are.
             assert_eq!(raised > 0, given.reflect_least > 0.0, "{raised} raised");
         }
