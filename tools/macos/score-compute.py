@@ -14,7 +14,18 @@ from collections import Counter, deque
 from pathlib import Path
 
 
+# Metal 4 reports these stages as compute pipelines (GT_MFX_* in mtl4-fx.h).
+# Temporal scaling may use FSR 4 and frame generation may use projection.
+METAL4_FX = {
+    "0x4f7000": "temporal_upscale",
+    "0x4f7100": "spatial_upscale",
+    "0x4f7200": "frame_generation",
+}
+
+
 def measure(lines, count, details=False, frame_marker=None, skip_last=0, unmixed_only=False, by_dispatches=False):
+    # Accept both the stage name and the numeric marker used by older reports.
+    frame_marker = METAL4_FX.get(frame_marker, frame_marker)
     reports = deque(maxlen=count + skip_last)
     shaders = {}
     binaries = {}
@@ -22,6 +33,7 @@ def measure(lines, count, details=False, frame_marker=None, skip_last=0, unmixed
     # Synthetic pipeline IDs from metal-bridge.sh. GT_ACCEL covers all
     # acceleration structure commands in the encoder, including refits.
     names = {
+        **METAL4_FX,
         "0xa8b103": "ambient_gather", "0xa8b104": "ambient_raise",
         "0xacce10": "metal_acceleration_structures",
         "0xdec0d0": "metal_decode_indices", "0xdec0d1": "metal_decode_positions",

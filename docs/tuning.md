@@ -722,6 +722,17 @@ Fixes that depend on the chip are marked by Apple GPU family (M1 is 7, M2 is 8, 
 
 More switches, and the problems they solve: [macos.md](macos.md).
 
+## Reading Metal 4 compute timings
+
+On Metal 4 the compute total can include upscaling and frame generation (#20).
+`tools/macos/score-compute.py` labels these rows `temporal_upscale` (0x4f7000),
+`spatial_upscale` (0x4f7100) and `frame_generation` (0x4f7200). These identify
+stages, so the same label can cover different implementations. Use
+`--unmixed-only` to avoid attributing an entire multi-program encoder to its
+first pipeline. Before using a stage as a `--frame-marker`, verify it runs
+once per rendered frame in every selected window. Frame generation can
+skip frames. Disable GPU timing when benchmarking FPS.
+
 ## Metal frame pacing diagnostics
 
 Set `WINMAC_PACE_32=1` before launch with a rebuilt Metal bridge. Save
