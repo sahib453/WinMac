@@ -134,7 +134,7 @@ In WinMac.app choose **Controls → Control layout → Xbox (pre-PR #21)** and r
 
 ### Legacy layout (`WINMAC_KEYMAP=legacy`, or no `WINMAC_KEYMAP`)
 
-Scripted key presses (`WINMAC_KEYS`) always use this table.
+Scripted key presses (`WINMAC_KEYS` and `WINMAC_KEYS_FILE`) always use this table.
 
 | Key | Pad input |
 |---|---|
