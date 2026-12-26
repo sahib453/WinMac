@@ -9,8 +9,31 @@ interval, so only subsequent summaries contribute to the frame-weighted GPU aver
 """
 import argparse
 import datetime
+import math
 import re
 from pathlib import Path
+
+
+def parse_fields(summary):
+    fields = {}
+    for key, value in re.findall(r"(?<!\S)(frame|gpu_ms|gpu_errors)=(\S*)", summary):
+        if key in fields:
+            raise ValueError(f"duplicate {key} in frame summary")
+        if key == "gpu_ms":
+            if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", value):
+                raise ValueError(f"invalid gpu_ms {value!r}")
+            number = float(value)
+            if not math.isfinite(number):
+                raise ValueError("gpu_ms must be finite")
+        else:
+            if not re.fullmatch(r"[0-9]{1,20}", value) or int(value) >= 2**64:
+                raise ValueError(f"invalid {key} {value!r}, expected an unsigned 64-bit integer")
+            number = int(value)
+        fields[key] = number
+    for key in ("frame", "gpu_ms", "gpu_errors"):
+        if key not in fields:
+            raise ValueError(f"missing {key} in frame summary")
+    return fields["frame"], fields["gpu_ms"], fields["gpu_errors"]
 
 
 def measure(lines, start, end):
@@ -28,8 +51,7 @@ def measure(lines, start, end):
             origin = now
         seconds = (now - origin).total_seconds()
         if start <= seconds <= end and "metal frame summary" in line:
-            fields = dict(re.findall(r"\b(frame|gpu_ms|gpu_errors)=([0-9.]+)", line))
-            rows.append((seconds, int(fields["frame"]), float(fields["gpu_ms"]), int(fields["gpu_errors"])))
+            rows.append((seconds, *parse_fields(line.split("metal frame summary", 1)[1])))
 
     if len(rows) < 2:
         raise ValueError("need at least two frame summaries in the window")
@@ -37,7 +59,11 @@ def measure(lines, start, end):
     for prev, row in zip(rows, rows[1:]):
         if row[0] <= prev[0] or row[1] <= prev[1]:
             raise ValueError("timestamps and frame counts must increase within a launch")
+        if row[3] < prev[3]:
+            raise ValueError(f"cumulative gpu_errors decreased from {prev[3]} to {row[3]}")
         gpu_time += (row[1] - prev[1]) * row[2]
+    if not math.isfinite(gpu_time):
+        raise ValueError("frame-weighted GPU time must be finite")
     lo, hi = rows[0][0], rows[-1][0]
     frames = rows[-1][1] - rows[0][1]
     return (f"{lo:.2f}–{hi:.2f} s  {frames} frames  {frames / (hi - lo):.2f} fps  "
@@ -56,5 +82,5 @@ if __name__ == "__main__":
         try:
             with path.open(errors="replace") as log:
                 print(path.name, measure(log, args.start, args.end))
-        except (KeyError, ValueError, OSError) as error:
+        except (ValueError, OSError) as error:
             parser.error(f"{path}  {error}")
