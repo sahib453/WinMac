@@ -1,5 +1,7 @@
 //! XStore as an offline console answers it: the game's own licence is
-//! local and active (a full, owned game); the user owns no add-ons; what
+//! local and active (a full, owned game); the user owns no add-ons but
+//! those switched on in [`ADD_ONS`] (durables the user bought on their
+//! console account, whose licences are then valid); what
 //! needs the store service (catalog, consumables, purchase and update
 //! pages, collection ids, update checks) fails with the documented store
 //! network error.
@@ -141,18 +143,46 @@ extern "system" fn license_for_package_async(
     let ours = text(package).is_some_and(|p| p == xpackage::identifier());
     license_for(ours, block)
 }
-/// The user owns no durables: their licences are not valid.
+/// The add-ons the title asks about: the switch that says the user bought
+/// it (`1`; anything else is no) and its store id. After vodka's
+/// `LARP_OWNED` (GPL-3.0).
+const ADD_ONS: [(&str, &str); 2] = [
+    ("WINMAC_ULTIMATE_EDITION", "9PN4LLBR8RCH"),
+    ("WINMAC_VICE_CITY_PACK", "9PLVSSH8849X"),
+];
+fn owned_with(var: impl Fn(&str) -> Option<String>) -> Vec<&'static str> {
+    ADD_ONS
+        .iter()
+        .filter(|(switch, _)| var(switch).as_deref() == Some("1"))
+        .map(|&(_, id)| id)
+        .collect()
+}
+fn owned_ids() -> &'static [&'static str] {
+    static OWNED: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    OWNED.get_or_init(|| owned_with(|switch| std::env::var(switch).ok()))
+}
+fn is_owned(owned: &[&str], id: &str) -> bool {
+    owned.iter().any(|o| o.eq_ignore_ascii_case(id))
+}
+
+/// A durable's licence is valid if the user owns it ([`owned_ids`]). Every
+/// id asked is said once, with the answer.
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
     store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        store_id = text(store_id).unwrap_or_default(),
-        "durable not owned"
-    );
-    license_for(false, block)
+    let id = text(store_id).unwrap_or_default();
+    let owned = is_owned(owned_ids(), &id);
+    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|s| s.eq_ignore_ascii_case(&id)) {
+        said.push(id.to_string());
+        tracing::info!(store_id = %id, owned, "store: durable licence asked");
+    }
+    drop(said);
+    license_for(owned, block)
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)
@@ -604,6 +634,36 @@ mod tests {
         assert!(!method::<extern "system" fn(This, Handle) -> bool>(
             &OBJECT, 0xb0
         )(this, l));
+    }
+
+    #[test]
+    fn only_the_add_ons_switched_on_are_owned() {
+        const ULTIMATE: &str = "9PN4LLBR8RCH";
+        const PACK: &str = "9PLVSSH8849X";
+        let with = |on: &'static [(&str, &str)]| {
+            owned_with(|switch| {
+                let set = on.iter().find(|(name, _)| *name == switch);
+                set.map(|(_, value)| value.to_string())
+            })
+        };
+        assert!(with(&[]).is_empty());
+        assert!(
+            with(&[
+                ("WINMAC_ULTIMATE_EDITION", "0"),
+                ("WINMAC_VICE_CITY_PACK", "")
+            ])
+            .is_empty()
+        );
+        let one = with(&[("WINMAC_ULTIMATE_EDITION", "1")]);
+        assert!(is_owned(&one, ULTIMATE) && !is_owned(&one, PACK));
+        let other = with(&[("WINMAC_VICE_CITY_PACK", "1")]);
+        assert!(is_owned(&other, PACK) && !is_owned(&other, ULTIMATE));
+        let both = with(&[
+            ("WINMAC_ULTIMATE_EDITION", "1"),
+            ("WINMAC_VICE_CITY_PACK", "1"),
+        ]);
+        assert!(is_owned(&both, ULTIMATE) && is_owned(&both, PACK));
+        assert!(!is_owned(&both, "9XYZ") && !is_owned(&both, ""));
     }
 
     #[test]

@@ -69,7 +69,9 @@ nothing imports it. By name, as by import, a title gets only host DLLs
 override where import binding would.
 `QueryApiImpl` hands out our runtime objects by provider and interface id
 (`winmac-hle::modules::xgameruntime` lists the areas); online areas answer
-as an offline console. Game saves are files under `WINMAC_DATA_DIR`.
+as an offline console. The store says the player owns no add-ons but those
+switched on with `WINMAC_ULTIMATE_EDITION=1` and `WINMAC_VICE_CITY_PACK=1`.
+Game saves are files under `WINMAC_DATA_DIR`.
 
 Title storage is a drive on the console, and titles build paths on that.
 `winmac-hle::modules::files` binds every path-taking title import
