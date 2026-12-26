@@ -324,6 +324,22 @@ If you stay on v0.1.10, turn that sharing off. It uses about 1 GiB more GPU memo
 
 Take the switch out again once you have updated.
 
+### Testing a freeze followed by a watchdog exit (#535)
+
+**Applies to:** native ARM64 Wine with msync, tested offline on Apple family 9 (M4 Pro) only.
+
+The ARM64 driver now checks that an event-driven stream has a timer before reporting
+startup success. If timer creation fails, the client receives a device error and can
+retry instead of waiting for an event with no source. Polling streams skip the timer.
+This startup check applies to all ARM64 families. Only M4 Pro has offline test coverage.
+It does not change audio timing or prove that timer creation failed during a freeze.
+
+After rebuilding native ARM64 Wine, `WINMAC_MSYNC_RECHECK=1` makes infinite single-object
+waits check their shared state every 250 ms. This can recover a missed wake if the object
+became ready. It cannot recover a signal that was never sent. It adds up to four periodic
+wakeups per second per blocked thread. Remove the switch for the original behavior.
+Leave the watchdog enabled. The cause of the missing progress remains under investigation.
+
 ### Distant trees and buildings blink in and out
 
 **Applies to:** Apple family 9 (reported on M3 Max and M4 Max). On family 10 (M5 Pro) the fix lowers the frame rate.

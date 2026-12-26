@@ -1,0 +1,30 @@
+ntdll: recheck infinite single-object msync waits on request.
+Apply after wine-msync.patch. Like Wine, LGPL 2.1 or later.
+--- a/dlls/ntdll/unix/msync.c
++++ b/dlls/ntdll/unix/msync.c
+@@ -300,2 +300,5 @@
+
++/* Opt-in on ARM64 Wine. Offline tests on Apple family 9 (M4 Pro) only. */
++static int winmac_recheck;
++
+ static inline NTSTATUS msync_wait_single( int obj, void *obj_shm,
+@@ -304,3 +307,5 @@
+     int ret, val = 0;
+-    ULONGLONG ns_timeleft = 0;
++    /* An infinite wait remains infinite. If a wake is lost, periodically
++     * compare the shared word again. The caller still has to acquire it. */
++    ULONGLONG ns_timeleft = !end && winmac_recheck ? 250000000 : 0;
+
+@@ -324,3 +329,4 @@
+         ret = ulock_wait( UL_COMPARE_AND_WAIT_SHARED | ULF_NO_ERRNO, obj_shm, val, ns_timeleft );
+-    } while (ret == -EINTR || ret == -EFAULT);
++    } while (ret == -EINTR || ret == -EFAULT ||
++             (ret == -ETIMEDOUT && !end && winmac_recheck));
+
+@@ -585,3 +591,5 @@
+     char message_port_name[28];
+-
++    const char *recheck = getenv("WINMAC_MSYNC_RECHECK");
++
++    winmac_recheck = recheck && !strcmp(recheck, "1");
+     if (!do_msync())
