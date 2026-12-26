@@ -339,6 +339,7 @@ When `WINMAC_UPSCALER` or a custom render scale is applied without `WINMAC_OUTPU
 | `WINMAC_MOUSE_PAD` | on | `0` turns mouse look off |
 | `WINMAC_MOUSE_SENS`, `WINMAC_MOUSE_DEADZONE` | | Mouse look speed and dead zone |
 | `WINMAC_STEER_RAMP` | on | A / D steering ramps to full lock in about 110 ms; `0` is instant |
+| `WINMAC_TRIGGER_RAMP` | `0` | `1` ramps W / S gas and brake like a pad's analog triggers, full press in about 250 ms and release in about 100 ms, instead of the 100% in one poll that spins or locks the wheels |
 | `WINMAC_STICK_DEADZONE` | `0.15` | A pad's stick dead zone |
 | `WINMAC_PAD_RUMBLE` | `0` | `1` turns XInput rumble on |
 | `WINMAC_PROMPTS` | `auto` with native DualSense input on Metal unless using Xbox layout | `playstation` for fixed symbols or `auto` for live keyboard, PlayStation and Xbox prompts on the supported build. Legacy `switch` selects Nintendo and `0` follows the keyboard fallback. Use `xbox` for original icons |

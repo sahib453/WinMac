@@ -459,6 +459,28 @@ fn steer_ramp_enabled() -> bool {
     })
 }
 
+/// Opt-in: the ramps run only with `WINMAC_TRIGGER_RAMP=1` (or `on`/`true`);
+/// without it W / S keep the instant 100% press of the original table.
+fn trigger_ramp_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("WINMAC_TRIGGER_RAMP")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    })
+}
+
+/// Steps `cur` toward `target` at `rate` per second, stopping at the target.
+fn ramp_toward(cur: f32, target: f32, dt_s: f32, rate: f32) -> f32 {
+    let step = rate * dt_s;
+    let delta = target - cur;
+    if delta.abs() <= step {
+        target
+    } else {
+        (cur + delta.signum() * step).clamp(-1.0, 1.0)
+    }
+}
+
 /// Smoothly ramps digital keyboard steering `left_x` toward `target` so tapping
 /// A/D in vehicles gives controllable lane corrections instead of instant 100%
 /// full-lock snaps (~110 ms to full lock, ~60 ms to recenter).
@@ -471,13 +493,25 @@ fn ramp_steer(cur: f32, target: f32, dt_s: f32) -> f32 {
     } else {
         1.0 / 0.06 // snap back / counter-steer in ~60 ms
     };
-    let step = rate * dt_s;
-    let delta = target - cur;
-    if delta.abs() <= step {
-        target
-    } else {
-        (cur + delta.signum() * step).clamp(-1.0, 1.0)
+    ramp_toward(cur, target, dt_s, rate)
+}
+
+/// Smoothly ramps the digital keyboard triggers (`right_trigger` gas, `left_trigger`
+/// brake) toward `target`, so W/S press like a pad's analog triggers (~250 ms to
+/// full press, ~100 ms to release) instead of jumping straight to 100%: instant
+/// full throttle spins the wheels from a standstill and instant full brake locks
+/// them, the same problem [`ramp_steer`] solves for A/D. Opt-in, see
+/// [`trigger_ramp_enabled`].
+fn ramp_trigger(cur: f32, target: f32, dt_s: f32) -> f32 {
+    if !dt_s.is_finite() || dt_s <= 0.0 {
+        return target;
     }
+    let rate = if target > cur {
+        1.0 / 0.25 // press in ~250 ms
+    } else {
+        1.0 / 0.10 // release in ~100 ms
+    };
+    ramp_toward(cur, target, dt_s, rate)
 }
 
 /// Default radial deadzone compensation for mouse-to-right-stick (`WINMAC_MOUSE_DEADZONE`).
@@ -860,8 +894,12 @@ struct State {
     running: Vec<(u64, ThreadId)>,
     /// macOS port: our input switches.
     mac: mac::Mac,
-    /// Smoothed keyboard steering axis (`left_x`) and previous poll timestamp (`WINMAC_STEER_RAMP`).
+    /// Smoothed keyboard steering axis (`left_x`) and previous poll timestamp
+    /// (`WINMAC_STEER_RAMP`, and the gas and brake ramps below).
     steer_x: f32,
+    /// Smoothed keyboard gas and brake triggers (`WINMAC_TRIGGER_RAMP`).
+    trig_rt: f32,
+    trig_lt: f32,
     last_steer_us: u64,
     /// The PC layout's bindings and state.
     play: play::Play,
@@ -916,6 +954,8 @@ impl Hub {
                 running: Vec::new(),
                 mac: mac::Mac::default(),
                 steer_x: 0.0,
+                trig_rt: 0.0,
+                trig_lt: 0.0,
                 last_steer_us: 0,
                 play: play::Play::default(),
                 controls_watcher: bind::Watcher::default(),
@@ -1035,6 +1075,8 @@ impl Hub {
             }
             if taken {
                 state.steer_x = 0.;
+                state.trig_rt = 0.;
+                state.trig_lt = 0.;
                 state.last_steer_us = 0;
             }
             state.menu_release.filter(taken, connection, &mut pads, &mut keys, &mut mouse);
@@ -1237,16 +1279,25 @@ impl State {
         }
         #[cfg(not(windows))]
         let _ = look;
+        let dt_s = if self.last_steer_us != 0 {
+            (now.saturating_sub(self.last_steer_us) as f32 * 1e-6).clamp(0.001, 0.1)
+        } else {
+            0.008
+        };
         if steer_ramp_enabled() && title.driving {
-            let dt_s = if self.last_steer_us != 0 {
-                (now.saturating_sub(self.last_steer_us) as f32 * 1e-6).clamp(0.001, 0.1)
-            } else {
-                0.008
-            };
             self.steer_x = ramp_steer(self.steer_x, pad.left_x, dt_s);
             pad.left_x = self.steer_x;
         } else {
             self.steer_x = pad.left_x;
+        }
+        if trigger_ramp_enabled() && title.driving {
+            self.trig_rt = ramp_trigger(self.trig_rt, pad.right_trigger, dt_s);
+            self.trig_lt = ramp_trigger(self.trig_lt, pad.left_trigger, dt_s);
+            pad.right_trigger = self.trig_rt;
+            pad.left_trigger = self.trig_lt;
+        } else {
+            self.trig_rt = pad.right_trigger;
+            self.trig_lt = pad.left_trigger;
         }
         self.last_steer_us = now;
         if scripted.is_empty() {
@@ -3998,6 +4049,22 @@ mod tests {
         assert_eq!(s2, 1.0, "reaches full lock");
         let s3 = ramp_steer(1.0, 0.0, 0.03);
         assert!(s3 < 0.6 && s3 > 0.3, "fast recenter: {s3}");
+
+        // Trigger ramp (WINMAC_TRIGGER_RAMP): W/S press like analog triggers,
+        // so gas does not spike to full torque in one poll and spin the wheels.
+        let t1 = ramp_trigger(0.0, 1.0, 0.016);
+        assert!(t1 > 0.03 && t1 < 0.15, "gradual press: {t1}");
+        let mut full = 0.0;
+        for _ in 0..30 {
+            full = ramp_trigger(full, 1.0, 0.016);
+        }
+        assert_eq!(full, 1.0, "reaches full press");
+        let r1 = ramp_trigger(1.0, 0.0, 0.016);
+        assert!(r1 > 0.7 && r1 < 0.95, "fast release: {r1}");
+        let half = ramp_trigger(0.0, 0.5, 0.05);
+        assert!(half > 0.0 && half < 0.5, "partial press ramps: {half}");
+        // A bad delta steps straight to the target, as the steering ramp does.
+        assert_eq!(ramp_trigger(0.3, 1.0, 0.0), 1.0);
 
         // Scroll wheel pulses LB/RB with a release poll between repeats (63ec651).
         let (mut pending, mut last) = (0, 0);
