@@ -48,6 +48,17 @@ Every launcher ends in `tools/macos/winmac.sh`, which takes `winmac.exe`'s argum
 
 [tuning.md](tuning.md) says which launcher to pick and what each setting trades.
 
+### Add-on DLLs made for Windows launchers
+
+Some add-ons for the title come as a DLL that a Windows launcher loads from the game's folder under a system library's name, `winmm.dll` most often (subtitle translations, for one). Left in the game's folder it is never loaded here: Windows looks for a program's libraries next to the program, the program is `winmac.exe`, and Wine takes its own `winmm.dll` before any other. Two steps:
+
+1. Copy the DLL and the files it reads (its `.ini`, its data) next to `winmac.exe`, in `target/x86_64-pc-windows-gnullvm/release/`. A rebuild leaves them there; a new `target` folder does not.
+2. Put `WINEDLLOVERRIDES=winmm=n,b` in front of the launcher script, so Wine takes that copy first and its own after. `winmac.sh` adds it to the overrides it sets itself. WinMac.app's custom switches take `WINMAC_` names only; for the app the line goes in the switch set it starts with (`tools/macos/sets/`, where `WINE` names are allowed), and an update replaces that file.
+
+An add-on that checks the name of the program it is loaded into has to accept `winmac.exe` (some read the name from their `.ini`), and it has to find the title's code in memory, not through the program's file, since WinMac maps the title's image itself.
+
+Checked once, on 20 December 2026 on a base M6 (16 GB) with a subtitle translation built as a `winmm.dll` proxy: its own log showed it loaded in `winmac.exe`, found the image and attached its hooks, and the game ran as before. WinMac ships and tests no add-on. One that patches the title's code can break a start; take the override out first when something goes wrong.
+
 ### D3DMetal 4.0 beta 3 or newer
 
 Use the D3DMetal of Game Porting Toolkit 4.0 beta 3 or newer, not the D3DMetal 3.0 bundled with CrossOver 26.2 and 26.3:
