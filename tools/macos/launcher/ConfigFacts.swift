@@ -30,7 +30,17 @@ enum ConfigFacts {
     }
 
     static func difference(from: Settings, to: Settings, in catalogue: Catalogue) -> [SettingChange] {
-        func all(_ s: Settings) -> [String: String] { s.values.merging(s.extra) { a, _ in a } }
+        func all(_ s: Settings) -> [String: String] {
+            var result = s.values.merging(s.extra) { _, override in override }
+            // FSR 4 Lite and MetalFX temporal use the same path but are different menu choices.
+            if let mode = s.fsrMode { result[upscaler.id] = "fsr4-" + mode }
+            // When clearing an override, show the value rays.sh supplies for hardware rays.
+            let queries = "WINMAC_RAY_QUERIES"
+            if s.hardwareRays && (from.extra[queries] != nil || to.extra[queries] != nil) && result[queries] == nil {
+                result[queries] = "1"
+            }
+            return result
+        }
         let old = all(from), new = all(to)
         let place = Dictionary(uniqueKeysWithValues: SettingsTab.allCases.flatMap(\.options).enumerated().map { ($1.id, $0) })
         // A value spelled out that equals the default changes nothing.

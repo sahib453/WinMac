@@ -263,6 +263,32 @@ enum ConfigMapping {
         settings.environment.filter { shareable($0.key) && SwitchLine.safeValue($0.value) }
     }
 
+    /// Measured on M5 Max only (Apple family 10). Change just the picture and world settings below.
+    static func highFidelity(on current: Settings, fsr: Set<String>, choice: String? = nil) -> Settings {
+        var out = current
+        let values = [
+            "WINMAC_CONSOLE": "series-x", "WINMAC_OUTPUT": "3456x2160", "RAYS": "1",
+            renderQuality.id: "quality", "WINMAC_METAL_RETINA": "1", "WINMAC_HDR": "1",
+            "WINMAC_METAL_PRESENT_FILTER": "linear",
+            "WINMAC_METALFX_FG": "0", "WINMAC_CROWD_DENSITY": "1.0",
+            "WINMAC_TRAFFIC_DENSITY": "1.0", "WINMAC_DRAW_SCALE": "1.0",
+        ]
+        let extra = ["WINMAC_CONSERVATIVE_GRID": "1", "WINMAC_FRAME_RATE": "240"]
+        // An explicit render size or scale overrides Quality, even when the menu says otherwise.
+        let defaults = [upscaler.id, "WINMAC_METAL_ASPECT_16_9", "WINMAC_FSR4", "WINMAC_FSR4_MODE",
+                        "WINMAC_UPSCALER", "WINMAC_RENDER_SIZE", "WINMAC_RENDER_SCALE", "WINMAC_RAY_QUERIES",
+                        "WINMAC_METAL_TEX_MIP_DROP", "WINMAC_METALFX_AUTO_EXPOSURE"]
+        for key in Set(values.keys).union(extra.keys).union(defaults) {
+            out.values[key] = values[key]
+            out.extra[key] = extra[key]
+        }
+        // Keep the player's upscaler if it works at 2160p. The menu stores default Lite as nil.
+        let requested = choice ?? current.values[upscaler.id] ?? "fsr4-lite"
+        let selected = fsr.contains(requested) ? requested : "temporal"
+        out.values[upscaler.id] = selected == "fsr4-lite" ? nil : selected
+        return out
+    }
+
     /// Settings with a config's switches in place of the current launch options. The game, its folder, the Wine
     /// runtime and the player's controls stay as they are.
     static func apply(_ switches: [String: String], to current: Settings) -> Settings {

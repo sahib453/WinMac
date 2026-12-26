@@ -224,6 +224,16 @@ Each entry says which Macs it applies to, by chip and Apple GPU family: M1 is fa
 
 **If an AI agent is setting WinMac up for you:** it must read this section, find your chip, and tell you which entries apply to your Mac before the first start.
 
+### High Fidelity on a 16-inch MacBook Pro
+
+**Applies to Apple family 10, measured on M5 Max only** (40 GPU cores, 64 GB). In **Configs → High Fidelity**, preview the changes and choose **Use High Fidelity**. This works offline. **Undo** brings your settings back. The latest backup is also in **My configs**.
+
+Series X renders at 2304 × 1440 (Quality) and upscales to 3456 × 2160. The preset turns on HDR, hardware rays and the streetlight fix, and turns off frame generation. It sets crowds, traffic and draw distance to 100% and the frame limit to 240 fps. Screens without HDR headroom stay in SDR.
+
+The preview keeps a compatible FSR 4 choice or selects **MetalFX temporal**, which needs no extra install. To match the original setup, install FSR 4 under **Setup** and select **FSR 4 Lite**. The separate **Linear** filter scales the finished picture if the window size differs.
+
+In F10, leave **Upscaler (MetalFX)**, **Window scaling**, **Frame-rate limit** and **Object detail distance** at Default. [Play or repeat the signed Rush Hour comparison from Terminal](docs/scenes.md#high-fidelity-on-m5-max).
+
 ### HUD flicker with HDR10 and frame generation
 
 **Applies to: Apple family 10 (M5), measured on M5 Pro only.** On the Metal 4 presenter the last HDR10 draw can already contain the HUD. When it moves with the background in generated frames, the HUD flickers. Fixed by default since 26 Dec 2026 (`WINMAC_METALFX_FG_SCENE`, on with HDR). It separates the scene before the HUD blend and checks fast road edges, shadows and windshield reflections against both rendered pictures. It needs extra GPU work and a coverage texture. `WINMAC_METALFX_FG_SCENE=0` goes back. See [tuning](docs/tuning.md#hdr10-with-a-separate-hud).

@@ -202,6 +202,7 @@ final class Session: ObservableObject {
 
     /// For the Wine that plays. While the native one is chosen but not there, that is the engine's.
     var fsrInstalled: Bool { Settings.fsrInstalled(root: root, arm64: settings.wineArm64 && arm64Installed) }
+    var fsr2160Choices: Set<String> { settings.fsr2160Choices(root: root, arm64: settings.wineArm64 && arm64Installed) }
     var fsrReducedGrid: Bool { Settings.fsrReducedGrid(root: root) }
 
     /// The optional FSR 4 upscaler, from the Setup page. Its log is kept in bench-logs like setup's.

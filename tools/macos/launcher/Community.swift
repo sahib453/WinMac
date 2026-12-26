@@ -99,6 +99,8 @@ struct ConfigsPage: View {
     @State private var newName = ""
     @State private var saving = false
     @State private var importing = false
+    @State private var showingHighFidelity = false
+    @State private var fidelityUpscaler: String?
     @State private var importText = ""
     /// The settings from before the last config was used, for Undo.
     @State private var undo: (settings: Settings, name: String)?
@@ -134,6 +136,10 @@ struct ConfigsPage: View {
             }.inspectorColumnWidth(min: 270, ideal: 310, max: 420)
         }
         .toolbar {
+            ToolbarItem {
+                Button("High Fidelity…") { showingHighFidelity = true }
+                    .help("Preview the 3456 × 2160 HDR preset tested on M5 Max")
+            }
             ToolbarItem {
                 Button("Share my settings…") { sharing = SavedConfig(name: "", from: s.settings) }
                     .disabled(!store.online || ConfigMapping.switches(from: s.settings).isEmpty)
@@ -179,6 +185,7 @@ struct ConfigsPage: View {
             Button("Cancel", role: .cancel) {}
         } message: { Text("The settings you play with now, under a name of yours.") }
         .sheet(isPresented: $importing) { importSheet }
+        .sheet(isPresented: $showingHighFidelity, onDismiss: { fidelityUpscaler = nil }) { highFidelitySheet }
         .sheet(item: $sharing) { config in
             ShareConfigSheet(config: config, client: store.client) { id, dropped in
                 if store.saved.contains(where: { $0.id == config.id }) {
@@ -326,7 +333,7 @@ struct ConfigsPage: View {
                         Tag(fit(c))
                     }
                     HStack {
-                        Button("Use these settings") { use(c.title, c.switches) }.disabled(s.running)
+                        Button("Use these settings") { use(c.title, ConfigMapping.apply(c.switches, to: s.settings)) }.disabled(s.running)
                             .buttonStyle(Primary()).help(s.running ? "Stop the game first." : "Your settings are kept, so you can go back")
                     }
                     HStack {
@@ -365,10 +372,10 @@ struct ConfigsPage: View {
         }
     }
 
-    private func use(_ name: String, _ switches: [String: String]) {
+    private func use(_ name: String, _ settings: Settings) {
         let before = s.settings
         store.save(SavedConfig(name: "Before \(name)", from: before, backup: true))
-        s.settings = ConfigMapping.apply(switches, to: before)
+        s.settings = settings
         undo = (before, name)
         store.message = "You now play with “\(name)”. Your earlier settings are in My configs."
     }
@@ -412,11 +419,7 @@ struct ConfigsPage: View {
                         Text(ConfigTitle.of(c.switches)).foregroundStyle(.secondary).wraps()
                     }
                     Button("Use these settings") {
-                        let before = s.settings
-                        store.save(SavedConfig(name: "Before \(c.name)", from: before, backup: true))
-                        s.settings = c.apply(to: before)
-                        undo = (before, c.name)
-                        store.message = "You now play with “\(c.name)”. Your earlier settings are in My configs."
+                        use(c.name, c.apply(to: s.settings))
                     }.buttonStyle(Primary()).disabled(s.running)
                     HStack {
                         Button("Share…") { sharing = c }
@@ -435,6 +438,38 @@ struct ConfigsPage: View {
                 }.padding(18).frame(maxWidth: .infinity, alignment: .leading)
             }
         }
+    }
+
+    private var highFidelitySheet: some View {
+        let fsr = s.fsr2160Choices
+        let next = ConfigMapping.highFidelity(on: s.settings, fsr: fsr, choice: fidelityUpscaler)
+        let selected = next.values[upscaler.id] ?? "fsr4-lite"
+        let choices = upscaler.choices.filter { $0.0 == "temporal" || fsr.contains($0.0) }
+        let changes = ConfigFacts.difference(from: s.settings, to: next, in: .app)
+        return VStack(alignment: .leading, spacing: 14) {
+            Text("High Fidelity").font(.title2.bold())
+            Text("Tested on a 16-inch MacBook Pro with M5 Max, 40 GPU cores and 64 GB of memory.").foregroundStyle(.secondary).wraps()
+            Text("Series X at 3456 × 2160, Quality, HDR and hardware rays. Frame generation is off.").wraps()
+            if fsr.isEmpty {
+                Text("MetalFX temporal is ready. To use FSR 4 at 2160p, install it under Setup.").wraps()
+            } else {
+                Picker("Upscaler", selection: Binding(get: { selected }, set: { fidelityUpscaler = $0 })) {
+                    ForEach(choices, id: \.0) { value, label in Text(label).tag(value) }
+                }
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 9) { Changes(list: changes) }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }.frame(maxHeight: 260)
+            HStack {
+                Spacer()
+                Button("Cancel") { showingHighFidelity = false }.keyboardShortcut(.cancelAction)
+                Button("Use High Fidelity") {
+                    use("High Fidelity", next)
+                    showingHighFidelity = false
+                }.keyboardShortcut(.defaultAction).disabled(s.running || changes.isEmpty)
+            }
+        }.padding(22).frame(width: 480)
     }
 
     private var importSheet: some View {

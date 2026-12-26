@@ -70,6 +70,22 @@ struct CatalogueTests {
         precondition(list[2].to == "Off" && list[3].from == "On" && list[3].to == "Off (default)" && list[3].name == "Smoother contact shadows")
         precondition(ConfigFacts.difference(from: mine, to: mine, in: c).isEmpty)
 
+        // A single change must still let the player reapply High Fidelity.
+        let preset = ConfigMapping.highFidelity(on: Settings(), fsr: ["fsr4-lite"])
+        var edited = preset
+        edited.values[upscaler.id] = "temporal"
+        let changes = ConfigFacts.difference(from: edited, to: preset, in: c)
+        precondition(changes.count == 1 && changes[0].from == "MetalFX temporal" && changes[0].to == "FSR 4 Lite")
+        edited = preset
+        edited.extra["WINMAC_HDR"] = "0"
+        precondition(ConfigFacts.difference(from: edited, to: preset, in: c).map(\.id) == ["WINMAC_HDR"])
+        edited = preset
+        edited.extra["WINMAC_RAY_QUERIES"] = "0"
+        let restored = ConfigMapping.highFidelity(on: edited, fsr: ["fsr4-lite"])
+        let rays = ConfigFacts.difference(from: edited, to: restored, in: c)
+        precondition(rays.count == 1 && rays[0].id == "WINMAC_RAY_QUERIES" && rays[0].to == "1")
+        precondition(ConfigFacts.difference(from: preset, to: restored, in: c).isEmpty)
+
         // The Play page names what is the player's own, and leaves the controls out of it.
         let own = ConfigFacts.own(mine, in: c)
         precondition(own.goal.map(\.id) == ["WINMAC_OUTPUT", "RAYS"] && own.others.map(\.id) == ["WINMAC_CONES_SMOOTH"], "\(own)")

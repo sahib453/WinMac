@@ -794,9 +794,49 @@ struct LauncherTests {
             try Data().write(to: f)
         }
         precondition(Settings.fsrInstalled(root: repo, runtime: runtime, arm64: true))
+        // The optional 2160 tier can be missing or partly installed even when 1080 works.
+        var lite = Settings()
+        lite.extra["WINMAC_FSR4_ROOT"] = ""
+        func available(_ arm64: Bool = false) -> Set<String> { lite.fsr2160Choices(root: repo, arm64: arm64) }
+        precondition(available().isEmpty)
+        let native = runtime.appendingPathComponent("build/fsr412_native_2160")
+        try fm.createDirectory(at: native, withIntermediateDirectories: true)
+        for file in ["manifest.json", "weights.bin", "params.bin"] {
+            try Data([1]).write(to: native.appendingPathComponent("fsr411_native_" + file))
+        }
+        let graph = runtime.appendingPathComponent("build/fsr412_2160_di1_lm1_jm0_cs0_ae1_o1_up0_pc1_v5")
+        let pixelFix = URL(fileURLWithPath: graph.path + "_px2")
+        try fm.createDirectory(at: pixelFix, withIntermediateDirectories: true)
+        try Data([1]).write(to: pixelFix.appendingPathComponent("bindings.json"))
+        precondition(available().isEmpty)
+        let older = runtime.appendingPathComponent("build/fsr412_2160_di1_lm1_jm0_cs0_ae1_o1_up0_pc1_v3")
+        try fm.copyItem(at: pixelFix, to: older)
+        precondition(available() == ["fsr4-lite"])
+        try Data([1]).write(to: runtime.appendingPathComponent("src/fsr41x/fsr411_runtime.h"))
+        precondition(available() == ["fsr4-lite-pixfix"])
+        try fm.copyItem(at: pixelFix, to: graph)
+        let shader = runtime.appendingPathComponent("src/fsr41x/shaders/fsr41x_reduced_grid.metal")
+        try fm.createDirectory(at: shader.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data([1]).write(to: shader)
+        precondition(available() == ["fsr4-lite", "fsr4-lite-pixfix"])
+        try Data([1]).write(to: runtime.appendingPathComponent("build/rg_heads_lite_normal.bin"))
+        let all: Set<String> = ["fsr4-lite", "fsr4-lite-pixfix", "fsr4-lite-rg"]
+        precondition(available(true) == all)
+        // Native Wine prefers its own note, unless the player points it at another folder.
+        let note = repo.appendingPathComponent("target/metal-arm64-fsr4/fsr4-root")
+        try (runtime.path + "/missing\n").write(to: note, atomically: true, encoding: .utf8)
+        precondition(available(true).isEmpty)
+        precondition(available() == all)
+        lite.extra["WINMAC_FSR4_ROOT"] = runtime.path
+        precondition(available(true) == all)
+        let weights = native.appendingPathComponent("fsr411_native_weights.bin")
+        try Data().write(to: weights)
+        precondition(available().isEmpty)
+        try Data([1]).write(to: weights)
         try Data().write(to: bridgeSource)
         try fm.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: bridgeSource.path)
         precondition(!Settings.fsrInstalled(root: repo, runtime: runtime, arm64: true))
+        precondition(available(true).isEmpty)
         try fm.removeItem(at: bridgeSource)
 
         let arm64Setup = scripts.appendingPathComponent("setup-arm64.sh")
