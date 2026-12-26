@@ -269,6 +269,7 @@ enum ConfigMapping {
         let values = [
             "WINMAC_CONSOLE": "series-x", "WINMAC_OUTPUT": "3456x2160", "RAYS": "1",
             renderQuality.id: "quality", "WINMAC_METAL_RETINA": "1", "WINMAC_HDR": "1",
+            "WINMAC_METAL_PRESENT_FILTER": "linear",
             "WINMAC_METALFX_FG": "0", "WINMAC_CROWD_DENSITY": "1.0",
             "WINMAC_TRAFFIC_DENSITY": "1.0", "WINMAC_DRAW_SCALE": "1.0",
         ]

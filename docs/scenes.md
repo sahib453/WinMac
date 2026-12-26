@@ -22,6 +22,53 @@ is `~/Library/Application Support/WinMac/Benchmarks/<scene id>/runs/<date>-<name
 - Compare only results with the same scene **and** version. Two equal runs differ by about 1.5 fps, so run A, B, A, B.
 - The run gets no score when the game was paused, the route was missed or the GPU reported an error.
 
+## High Fidelity on M5 Max
+
+Measured on M5 Max only (Apple family 10, 40 GPU cores, 64 GB, 16-inch display). The picture target is **Series X,
+2304 × 1440 to 3456 × 2160**, with HDR and hardware rays on. Frame generation is off.
+In **Configs → High Fidelity**, choose **FSR 4 Lite** to match the original setup, or **MetalFX temporal**
+without an extra install. The preset keeps your Wine runtime. The test Mac used **Native ARM64 (CrossArch)**.
+Linear is the final window filter, separate from either upscaler.
+
+### Repeat from Terminal
+
+The original runs used a local ARM64EC build and a modified Metal bridge on macOS 27.3, on AC in High Power mode.
+These commands reproduce the settings and route on stock source at `1e07684`, even without the preset UI.
+Start with a working [native ARM64 setup](macos-arm64.md) using CrossArch. Install FSR 4 under **Setup** for
+the Lite run. Leave F10 picture and frame-rate settings at Default. In a fresh shell in the checkout, set
+`GAME='/full/path/to/your/title.exe'` to your own executable and paste this function.
+
+```bash
+high_fidelity() (
+    export WINMAC_PREBUILT=0 WINMAC_WINE_ARM64=1 WINMAC_ARM64EC=1 WINMAC_ARM64_TRANSLATOR=crossarch
+    export WINMAC_GPU=metal WINMAC_CONSOLE=series-x WINMAC_OUTPUT=3456x2160 WINMAC_UPSCALER_MODE=quality
+    export WINMAC_METAL_RETINA=1 WINMAC_METAL_PRESENT_FILTER=linear WINMAC_HDR=1 WINMAC_METALFX_FG=0
+    export RAYS=1 RAYS_PLUS=1 WINMAC_CONSERVATIVE_GRID=1 WINMAC_FIDELITYFX_METALFX=temporal
+    export WINMAC_CROWD_DENSITY=1.0 WINMAC_TRAFFIC_DENSITY=1.0 WINMAC_DRAW_SCALE=1.0 WINMAC_FRAME_RATE=240
+    unset WINMAC_RENDER_SIZE WINMAC_RENDER_SCALE WINMAC_UPSCALER WINMAC_METAL_ASPECT_16_9
+    case "$1" in
+        lite) export WINMAC_FSR4=412 WINMAC_FSR4_MODE=lite ;;
+        metalfx) unset WINMAC_FSR4 WINMAC_FSR4_MODE ;;
+        *) echo "Choose lite or metalfx" >&2; return 2 ;;
+    esac
+    case "$2" in
+        play) tools/macos/repro-native.sh "${GAME:?Set GAME to your executable}" ;;
+        rush) /usr/bin/python3 -B tools/macos/benchmark.py scene \
+            "$HOME/Library/Application Support/WinMac/Scenes/rush-short-v1.json" \
+            --exe "${GAME:?Set GAME to your executable}" --from-env --frame-rate 240 --name "High Fidelity $1" ;;
+        *) echo "Choose play or rush" >&2; return 2 ;;
+    esac
+)
+```
+
+- **Play.** Run `high_fidelity lite play` or `high_fidelity metalfx play`. Let the shader cache warm up.
+- **Measure.** With a free-play save, choose **Benchmarks → Rush Hour, short → Get this scene**. Use signed
+  `rush-short` v1 and its adjacent signature. Run `high_fidelity lite rush`, then `high_fidelity metalfx rush`.
+  Repeat the pair before drawing conclusions. The app's benchmark button uses a 120 fps limit. These runs use 240.
+- **Check.** The 60-second scene sets moving traffic to 38% despite the 100% gameplay setting. Compare only
+  valid, comparable results. Check the run's `log.txt` for `first FSR 4 frame encoded` or a MetalFX temporal
+  scaler at `2304x1440 -> 3456x2160`. A requested model can fall back. Keep raw logs and personal paths private.
+
 ## The file
 
 All times are seconds. The measurement starts at 0; the scene plays from 8 seconds before it to 2 seconds after its end.

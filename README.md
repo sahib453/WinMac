@@ -230,7 +230,9 @@ Each entry says which Macs it applies to, by chip and Apple GPU family: M1 is fa
 
 Series X renders at 2304 × 1440 (Quality) and upscales to 3456 × 2160. The preset turns on HDR, hardware rays and the streetlight fix, and turns off frame generation. It sets crowds, traffic and draw distance to 100% and the frame limit to 240 fps. Screens without HDR headroom stay in SDR.
 
-The preview keeps your installed 2160p FSR 4 Lite variant or selects **MetalFX temporal**, which needs no extra install. To compare them, install FSR 4 under **Setup** and change just the upscaler in the preview. In F10, leave **Upscaler (MetalFX)**, **Frame-rate limit** and **Object detail distance** at Default to use the launcher's values.
+The preview keeps a compatible FSR 4 choice or selects **MetalFX temporal**, which needs no extra install. To match the original setup, install FSR 4 under **Setup** and select **FSR 4 Lite**. The separate **Linear** filter scales the finished picture if the window size differs.
+
+In F10, leave **Upscaler (MetalFX)**, **Window scaling**, **Frame-rate limit** and **Object detail distance** at Default. [Play or repeat the signed Rush Hour comparison from Terminal](docs/scenes.md#high-fidelity-on-m5-max).
 
 ### HUD flicker with HDR10 and frame generation
 
