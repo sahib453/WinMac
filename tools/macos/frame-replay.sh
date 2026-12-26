@@ -39,7 +39,7 @@ if [ "$rebuild" = 1 ]; then
     trap - EXIT
 fi
 if [ "${1:-}" = trace ]; then export MTL_CAPTURE_ENABLED=1; fi
-if [ "${1:-}" = compare-exchange ] || [ "${1:-}" = compare-ballot ]; then
+if [ "${1:-}" = compare-exchange ] || [ "${1:-}" = compare-ballot ] || [ "${1:-}" = compare-multi ]; then
     mode=$1
     if [ $# -lt 3 ] || [ $# -gt 5 ]; then
         echo "$mode HAIR_VSH2 MASK_FILE [iterations [new-output-directory]]" >&2
@@ -52,19 +52,21 @@ if [ "${1:-}" = compare-exchange ] || [ "${1:-}" = compare-ballot ]; then
     WINMAC_REPLAY_METALLIB="$temporary/original.metallib" "$binary" "$mode" hair "$@"
     exit 0
 fi
-if [ "${1:-}" = compare-shadow ] || [ "${1:-}" = compare-masks ]; then
+if [ "${1:-}" = compare-shadow ] || [ "${1:-}" = compare-masks ] || [ "${1:-}" = compare-mask-lighting ]; then
     mode=$1
+    flavor=base
+    if [ "$mode" = compare-mask-lighting ]; then flavor=lighting; fi
     if [ $# -lt 4 ] || [ $# -gt 6 ]; then
-        echo 'compare-shadow VSH2_FILE horizontal|vertical FILE ... or compare-masks VSH2_FILE hair|nohair FILE ...' >&2
+        echo 'compare-shadow VSH2_FILE horizontal|vertical FILE ... or compare-masks|compare-mask-lighting VSH2_FILE hair|nohair FILE ...' >&2
         exit 1
     fi
     case "$mode-$3" in
-        compare-shadow-horizontal|compare-shadow-vertical|compare-masks-hair|compare-masks-nohair) ;;
+        compare-shadow-horizontal|compare-shadow-vertical|compare-masks-hair|compare-masks-nohair|compare-mask-lighting-hair|compare-mask-lighting-nohair) ;;
         *) echo "Invalid shader variant" >&2; exit 1 ;;
     esac
     temporary=$(mktemp -d "${TMPDIR:-/tmp}/winmac-shadow.XXXXXX")
-    trap 'rm -f "$temporary/convert" "$temporary/original.metallib"; rmdir "$temporary"' EXIT
-    /bin/bash "$root/tools/macos/matmul-convert.sh" "$2" "$temporary" "$3"
+    trap 'rm -f "$temporary/convert" "$temporary"/*.metallib; rmdir "$temporary"' EXIT
+    /bin/bash "$root/tools/macos/matmul-convert.sh" "$2" "$temporary" "$3" "$flavor"
     shift 2
     WINMAC_REPLAY_METALLIB="$temporary/original.metallib" "$binary" "$mode" "$@"
     exit 0
