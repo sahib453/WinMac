@@ -572,6 +572,10 @@ struct Lower<'a> {
     /// the one in force at the instruction being lowered (see [`round16`]).
     round16: Vec<Option<u8>>,
     mode16: Option<u8>,
+    /// Dynamic mesh output count plan (`WINMAC_MESH_EXACT`), when proven safe.
+    mesh_plan: Option<super::meshexact::Plan>,
+    /// Clamped runtime `(vertices, primitives)` passed to `setMeshOutputCounts`.
+    mesh_counts: Option<(V, V)>,
 }
 
 /// The 16/64-bit round mode (MODE bits 3:2: 0 nearest even, 3 toward zero)
@@ -1191,6 +1195,8 @@ impl<'a> Lower<'a> {
             abort: None,
             round16: round16(p),
             mode16: Some(0),
+            mesh_plan: None,
+            mesh_counts: None,
         }
     }
 
@@ -1906,6 +1912,25 @@ impl<'a> Lower<'a> {
             self.launched();
         }
         if let Some(mesh) = self.s.mesh {
+            if super::meshexact::mesh_exact_enabled() {
+                let export_blocks: std::collections::HashSet<usize> = p
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, blk)| {
+                        blk.insts
+                            .iter()
+                            .any(|inst| matches!(inst.fields, Fields::Exp { .. }))
+                    })
+                    .map(|(b, _)| b)
+                    .collect();
+                if let Ok(plan) = super::meshexact::plan(p, &export_blocks, GS_ALLOC_REQ)
+                    && self.block[plan.block].is_some()
+                    && self.x.st.guards[plan.block].iter().all(|g| g.is_none())
+                {
+                    self.mesh_plan = Some(plan);
+                }
+            }
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
         }
@@ -1968,6 +1993,9 @@ impl<'a> Lower<'a> {
             }
             if self.split_barriers.contains(&(b, p.blocks[b].insts.len())) {
                 self.tgsm_barrier(self.cur);
+            }
+            if self.mesh_plan.is_some_and(|pl| pl.block == b) {
+                self.mesh_counts_at().map_err(|w| unsupported(0, w))?;
             }
             self.mask_ok = self.mask_data == MaskData::Console;
             self.tail[b] = Some(self.cur);
@@ -11114,6 +11142,19 @@ impl<'a> Lower<'a> {
             return Err("a 16-bit output the stage data does not mark");
         }
         // A mesh lane writes its own vertex or primitive, where it exports.
+        let guard = if mesh
+            && let Some((v_cnt, p_cnt)) = self.mesh_counts
+        {
+            let flat = self.mesh_thread();
+            let limit = if primitive { p_cnt } else { v_cnt };
+            let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, limit);
+            Some(match guard {
+                Some(g) => self.s.m.bin(self.cur, Bin::And, g, in_bounds),
+                None => in_bounds,
+            })
+        } else {
+            guard
+        };
         let at = if mesh {
             self.begin_guarded(guard)
         } else {
@@ -11200,32 +11241,6 @@ impl<'a> Lower<'a> {
                 &args,
             );
         }
-        self.end_guarded(at, &[]);
-        Ok(())
-    }
-
-    /// Mesh: `exp prim` as the lane's primitive. Each corner takes ten
-    /// bits: a 9-bit vertex index and, above it, its edge flag (bits 9, 19
-    /// and 29), which only the console's edge-flag rasterisation reads and
-    /// which is no part of the index. Bit 31 culls it (all indices 0: no
-    /// area).
-    fn emit_indices(&mut self, e: &Export, guard: Option<V>) -> Result<(), Why> {
-        let v = e.values[0].ok_or("a primitive export without its indices")?;
-        let x = self.i32_of(v)?;
-        let at = self.begin_guarded(guard);
-        let c = self.cur;
-        let z = self.s.m.i32(0);
-        let culled = self.s.m.cmp(c, pred::SLT, x, z);
-        let mut args = vec![self.mesh_thread()];
-        for k in 0..3 {
-            let (shift, mask) = (self.s.m.i32(10 * k), self.s.m.i32(0x1FF));
-            let i = self.s.m.bin(c, Bin::LShr, x, shift);
-            let i = self.s.m.bin(c, Bin::And, i, mask);
-            args.push(self.s.m.select(c, culled, z, i));
-        }
-        let void = self.s.t.void;
-        self.s
-            .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
         self.end_guarded(at, &[]);
         Ok(())
     }
