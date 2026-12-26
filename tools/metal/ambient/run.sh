@@ -11,10 +11,12 @@ mkdir -p target/metal
 {
     echo '#import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <assert.h>
 #include <math.h>'
     cat tools/metal/bridge/ambient-source.h
     cat <<'OBJC'
-enum { W = 1280, H = 720, POINT_FLOATS = 160*90*12, CELLS = 64*36, SAMPLES = 21, COPIES = 4 };
+enum { W = 1280, H = 720, POINT_FLOATS = 160*90*12, CELLS = 64*36,
+       COARSE = 16*9, COARSE_L = 2*CELLS+2, COARSE_P = COARSE_L+COARSE, SAMPLES = 21, COPIES = 4 };
 
 static int compare(const void *a, const void *b) {
     double x = *(const double *)a, y = *(const double *)b;
@@ -39,7 +41,14 @@ static id<MTLTexture> texture(id<MTLDevice> dev, MTLPixelFormat fmt) {
     return [dev newTextureWithDescriptor:td];
 }
 
+static int cached_side(NSUInteger a, NSUInteger b) {
+    return MIN(a, b) >= 1024 ? 32 : 8;
+}
+
 int main(void) {
+    assert(cached_side(768, 1024) == 8);
+    assert(cached_side(1024, 768) == 8);
+    assert(cached_side(1024, 1024) == 32);
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         id<MTLCommandQueue> queue = [dev newCommandQueue];
@@ -51,7 +60,7 @@ int main(void) {
         BOOL cached = occlusion || strcmp(test, "ao-cached") == 0;
         BOOL ao = strcmp(test, "ao") == 0 || strcmp(test, "ao-cached") == 0;
         if (ao) printf("Testing runtime spiral unrolling (%s)\n", test);
-        else if (occlusion) printf("Testing cached 32x32 shading with and without occlusion unrolling on %s\n", dev.name.UTF8String);
+        else if (occlusion) printf("Testing cached shading with and without occlusion unrolling on %s\n", dev.name.UTF8String);
         else if (unroll) puts("Testing compiler default vs six-way gather unrolling with both reciprocal paths enabled");
         else if (groups) puts("Testing 8x8 vs 32x32 shading with both reciprocal paths enabled");
         else printf("Testing %s against original arithmetic\n", test);
@@ -73,9 +82,13 @@ int main(void) {
             raise[mode] = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"ambient_raise"] error:&err];
             if (!gather[mode] || !raise[mode]) { NSLog(@"Pipeline failed %@", err); return 1; }
         }
-        if (((groups || cached) && raise[1].maxTotalThreadsPerThreadgroup < 1024) ||
-            (cached && raise[0].maxTotalThreadsPerThreadgroup < 1024)) {
-            fprintf(stderr, "32x32 exceeds the shading pipeline limit on this device\n");
+        // Keep the explicit group-size comparison honest. For a cached shader
+        // comparison use the same supported shape on both sides.
+        NSUInteger a = raise[0].maxTotalThreadsPerThreadgroup, b = raise[1].maxTotalThreadsPerThreadgroup;
+        int cachedSide = cached_side(a, b);
+        if (cached) printf("Cached shading %dx%d (limits %lu, %lu)\n", cachedSide, cachedSide, (unsigned long)a, (unsigned long)b);
+        if (MIN(a, b) < 64 || (groups && b < 1024)) {
+            fprintf(stderr, "Requested shading group exceeds the pipeline limit on this device\n");
             return 4;
         }
         id<MTLBuffer> cache = nil;
@@ -83,7 +96,7 @@ int main(void) {
             cache = [dev newBufferWithLength:160*90*sizeof(float) options:MTLResourceStorageModePrivate];
             if (!cache) return 1;
         }
-        id<MTLBuffer> cells = [dev newBufferWithLength:(2*CELLS+2)*16 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> cells = [dev newBufferWithLength:(COARSE_P+COARSE)*16 options:MTLResourceStorageModeShared];
         id<MTLBuffer> points = [dev newBufferWithLength:POINT_FLOATS*4 options:MTLResourceStorageModeShared];
         id<MTLTexture> depth = texture(dev, MTLPixelFormatR32Float);
         id<MTLTexture> light = texture(dev, MTLPixelFormatR32Uint);
@@ -112,6 +125,13 @@ int main(void) {
                 p[3] = p[2]*p[2];
                 p[0] = p[2]*(i%64-32)/32;
                 p[1] = p[2]*(18-i/64)/32;
+            }
+            // The depth-discontinuity path in ambient_raise also reads a
+            // 16x9 grid. Use one sample from each synthetic 4x4 cell block.
+            for (int i = 0; i < COARSE; i++) {
+                int sample = (i/16*4+2)*64 + (i%16*4+2);
+                memcpy(data+(COARSE_L+i)*4, data+sample*4, 4*sizeof(float));
+                memcpy(data+(COARSE_P+i)*4, data+(CELLS+1+sample)*4, 4*sizeof(float));
             }
             double times[2][SAMPLES], shade[2][SAMPLES], maxError = 0;
             for (int j = -1; j < SAMPLES; j++) for (int k = 0; k < 2; k++) @autoreleasepool {
@@ -155,7 +175,7 @@ int main(void) {
                 }
                 [e setTexture:light atIndex:0];
                 [e setTexture:depth atIndex:1];
-                int side = cached || (groups && m) ? 32 : 8;
+                int side = cached ? cachedSide : (groups && m ? 32 : 8);
                 [e dispatchThreadgroups:MTLSizeMake((W+side-1)/side,(H+side-1)/side,1)
                     threadsPerThreadgroup:MTLSizeMake(side,side,1)];
                 [e endEncoding];
