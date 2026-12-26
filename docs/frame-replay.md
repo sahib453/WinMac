@@ -342,3 +342,36 @@ rotate after four warmups each. Choose 1–1000 iterations per path
 The input includes empty and full votes, half groups, lanes 0, 31, 32
 and 63, and deterministic pseudorandom masks. No final shadow image is
 produced. The isolated timings cannot predict frame rates.
+
+## Shadow mask lighting
+
+`compare-mask-lighting` exercises light selection, shadow sampling and
+two mask writes at 832×464 with synthetic resources. Use the local VSH2
+paths and converter setup from the shadow mask dispatch example. The
+chosen variant must have active tiles. Use `center` to test both variants.
+
+```sh
+tool=tools/macos/frame-replay.sh
+out=$(mktemp -d)
+"$tool" masks "$out/center.wmf2" center
+"$tool" compare-mask-lighting "$hair" hair "$out/center.wmf2" 4 "$out/hair"
+"$tool" compare-mask-lighting "$nohair" nohair "$out/center.wmf2" 4 "$out/nohair"
+```
+
+HairOnly compares the original shader, lane-local exchange (`uniform`),
+vote reuse (`ballot`) and five simplified light-list checks (`lighting`).
+NoHair only runs the original shader. The controls check that removing or
+disabling the light stops writes, changing the shadow texture affects the
+output, and using the second index word or a bounded grid preserves it.
+
+The optional new directory receives `report.json`, two preview PNGs and
+one binary file per variant. Tile allocation order can vary. The tool
+checks tile indices and coverage and restores both planes to screen order
+before comparing the 32-bit values. Use the binary outputs for exact
+comparisons. The previews visualize the low byte only.
+
+Each full-grid path warms up four times and runs 1–1000 measured iterations
+(default 100) in rotating order. Output checks follow warmup and the last
+timed iteration. A mismatch returns status 2. Timing excludes CPU setup,
+readback and control cases. These synthetic inputs cover selected lighting
+conditions and cannot establish frame rates or image quality in a game.
