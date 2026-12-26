@@ -21,6 +21,11 @@
 //!    point on a thread with the stack size the image asks for; from then
 //!    on, pass every thread start and end on to the attached images.
 
+// Items only the Windows build's call sites reach read as dead in a host
+// check; the host lets dead_code pass, and the shipping (Windows) target
+// keeps the full lint.
+#![cfg_attr(not(windows), allow(dead_code))]
+
 #[cfg(windows)]
 mod crash;
 pub mod descriptor_sites;

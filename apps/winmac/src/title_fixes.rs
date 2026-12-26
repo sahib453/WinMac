@@ -20,7 +20,10 @@
 //! Every site is compared byte for byte before anything is written, and
 //! nothing is placed on another build.
 
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize};
+// Only the Windows fixes touch the atomics.
+#[cfg(windows)]
+use std::sync::atomic::Ordering;
 
 
 /// `slot_ensure(this, size, slot) -> usize`: push rsi, rdi, rbp, rbx ; sub

@@ -3,6 +3,11 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+// Items only the Windows build's call sites reach read as dead in a host
+// check; the host lets dead_code pass, and the shipping (Windows) target
+// keeps the full lint.
+#![cfg_attr(not(windows), allow(dead_code))]
+
 mod census;
 mod gi_ultra;
 #[cfg(windows)]

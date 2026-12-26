@@ -47,8 +47,9 @@ pub enum Style {
 
 impl Style {
     /// `movie` redrawn in this style, its lettering from `glyph`.
+    // Dead outside the Windows hook, but the tests below redraw with it.
     #[cfg_attr(
-        not(windows),
+        not(any(windows, test)),
         expect(dead_code, reason = "only the Windows hook redraws the movie")
     )]
     pub(crate) fn redraw(

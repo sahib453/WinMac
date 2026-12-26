@@ -618,6 +618,7 @@ extern "system" fn list_type(this: This) -> u32 {
     // SAFETY: `this` is one of our lists.
     unsafe { (*this.cast::<List>()).kind }
 }
+#[cfg_attr(not(windows), allow(unused_variables))]
 extern "system" fn close(this: This) -> HRESULT {
     #[cfg(windows)]
     if let Some(host) = host_list(this) {
@@ -759,6 +760,7 @@ fn read_only_transition(b: &Barrier) -> bool {
 }
 
 /// Returns the console's barrier "actions" (none).
+#[cfg_attr(not(windows), allow(unused_variables))]
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
     if let Some(list) = host_list(this)
@@ -2027,6 +2029,7 @@ extern "system" fn draw(_: This) {
 /// through the host's indirect execution (`State::execute_indirect`).
 /// shortcut: signatures that change root arguments are dropped (logged
 /// once per signature).
+#[cfg_attr(not(windows), allow(unused_variables, unused_mut))]
 extern "system" fn execute_indirect(
     this: This,
     signature: This,

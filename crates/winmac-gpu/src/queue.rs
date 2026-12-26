@@ -112,6 +112,7 @@ extern "system" fn release(this: This) -> u32 {
 
 /// Queues the lists' host lists behind what the queue holds, and runs what
 /// may run (`crate::hold`; decision 0007).
+#[cfg_attr(not(windows), allow(unused_variables))]
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;

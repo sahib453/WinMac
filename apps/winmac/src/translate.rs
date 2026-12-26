@@ -22,7 +22,10 @@ use winmac_shader::{io, resource};
 
 #[cfg(windows)]
 use crate::shader::Source;
-use crate::shader::{MAX_FILE, sources};
+use crate::shader::MAX_FILE;
+// Only the Windows translate run scans for shader sources.
+#[cfg(windows)]
+use crate::shader::sources;
 
 #[cfg(windows)]
 #[derive(Default)]

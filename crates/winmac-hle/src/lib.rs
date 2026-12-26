@@ -11,6 +11,11 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
+// Items only the Windows build's call sites reach read as dead in a host
+// check; the host lets dead_code pass, and the shipping (Windows) target
+// keeps the full lint.
+#![cfg_attr(not(windows), allow(dead_code))]
+
 pub mod firstperson;
 mod host;
 pub mod modules;

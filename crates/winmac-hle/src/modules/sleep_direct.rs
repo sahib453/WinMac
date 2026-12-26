@@ -20,6 +20,8 @@
 use std::cell::Cell;
 use std::sync::OnceLock;
 
+// Only the Windows export table names them (module() below).
+#[cfg(windows)]
 use crate::{HleModule, hle_export};
 
 /// The switch.
