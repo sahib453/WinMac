@@ -54,6 +54,9 @@ struct Controls: View {
                 if settings.values["WINMAC_KEYMAP"] != "legacy" {
                     Text("WASD drives. Use the arrows to navigate the phone and Backspace to go back.")
                 }
+                if settings.playstationLayout {
+                    Text("PlayStation layout: the same keys as PC, with Cross, Circle, Square, Triangle, L1/R1 and L2/R2 in the game's button prompts.")
+                }
                 Text("Click the game window to capture the mouse. F6 or Option + Esc releases it. Open settings with F10 or View + Menu.")
                     .foregroundStyle(.secondary)
             }

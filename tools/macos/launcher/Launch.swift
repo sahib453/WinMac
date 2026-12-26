@@ -86,8 +86,8 @@ let screenEffects = [
     Option("HEAT_HAZE", "Heat haze", "1:On|0:Off", "Off removes heat shimmer. The sky and haze stay.")
 ]
 let inputOptions = [
-    Option("KEYMAP", "Control layout", "pc:PC|xbox:Xbox (pre-PR #21)|legacy:Legacy",
-           "Xbox restores the original controls and icons. Change layouts before launching."),
+    Option("KEYMAP", "Control layout", "pc:PC|playstation:PlayStation|xbox:Xbox (pre-PR #21)|legacy:Legacy",
+           "PlayStation uses the PC keys with Cross, Circle, Square and Triangle prompts. Xbox restores the original controls and icons. Change layouts before launching."),
     Option("KEYS", "Press Enter on startup", ":Off", "By default, presses Enter after 20, 30 and 40 seconds."),
     Option("PROMPTS", "Button prompts", "auto:Follow input|keyboard:Keyboard|xbox:Xbox|playstation:PlayStation|nintendo:Nintendo",
            "Native DualSense input follows the last device used by default. Xbox layout keeps Xbox icons. Custom icons require a supported game build."),
@@ -268,6 +268,7 @@ extension Settings {
         let prefix = PadOptions.prefix
         func on(_ suffix: String) -> Bool { padValue(prefix + suffix, parent: parent) == "1" }
         if key == "WINMAC_PROMPTS" {
+            if playstationLayout { return "The PlayStation layout always shows PlayStation prompts. Choose PC to change them." }
             return xboxLayout ? "In Controls, set Control layout to PC or Legacy to change button prompts." : nil
         }
         if key == prefix { return nil }
@@ -326,6 +327,7 @@ extension Settings {
             case "WINMAC_PROMPTS":
                 let layout = padValue("WINMAC_KEYMAP", parent: parent)
                 if layout == "xbox" { return "xbox" }
+                if layout == "playstation" { return "playstation" }
                 if padValue(PadOptions.prefix, parent: parent) == "1",
                    padValue("WINMAC_HOST_PADS", parent: parent) != "0" { return "auto" }
                 return layout == "legacy" ? "xbox" : "keyboard"
@@ -504,12 +506,16 @@ struct Settings: Codable {
         .init(majorVersion: 26, minorVersion: 0, patchVersion: 0))
 
     var xboxLayout: Bool { values["WINMAC_KEYMAP"] == "xbox" }
+    /// The PC keyboard layout with the title's prompts fixed to PlayStation symbols (the runtime's
+    /// WINMAC_PROMPTS=playstation hook). The runtime itself only knows pc, xbox and legacy.
+    var playstationLayout: Bool { values["WINMAC_KEYMAP"] == "playstation" }
 
     var active: [Option] {
         var options = commonOptions
         if xboxLayout {
             options.removeAll { ["WINMAC_PROMPTS", "WINMAC_ONE_PAD"].contains($0.id) }
         }
+        if playstationLayout { options.removeAll { $0.id == "WINMAC_PROMPTS" } }
         switch values["RAYS"] {
         case "compute": options += compute
         case "hybrid": options += hybrid
@@ -551,6 +557,10 @@ struct Settings: Codable {
         if xboxLayout {
             result["WINMAC_PROMPTS"] = "xbox"
             result["WINMAC_ONE_PAD"] = "0"
+        }
+        if playstationLayout {
+            result["WINMAC_KEYMAP"] = "pc"
+            result["WINMAC_PROMPTS"] = "playstation"
         }
         result["WINMAC_GPU"] = "metal"
         if hardwareRays {
