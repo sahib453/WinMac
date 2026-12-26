@@ -523,7 +523,20 @@ fi
 bridge_dll="$ROOT/target/metal-arm64/aarch64-windows/winmac_metal.dll"
 bridge_so="$ROOT/target/metal-arm64/aarch64-unix/winmac_metal.so"
 bridge_dylib="$ROOT/target/metal-arm64/arm64-unix/winmac_metal.dylib" # the native shader preparation's
-if [[ ! -f $bridge_dll || ! -f $bridge_so || ! -f $bridge_dylib || tools/macos/metal-bridge.sh -nt $bridge_dylib || tools/macos/metal-bridge.sh -nt $bridge_so || tools/metal/bridge/arm64-wine.h -nt $bridge_so ]]; then
+# A header-only update can change both the Wine bridge and native shader preparation.
+bridge_needs_build() {
+  local input output
+  for output in "$bridge_dll" "$bridge_so" "$bridge_dylib"; do
+    [[ -f $output && -s $output ]] || return 0
+  done
+  for input in tools/macos/metal-bridge.sh tools/metal/bridge/dualsense*.m \
+               tools/metal/bridge/*.h tools/metal/fg-projection/projected.h \
+               tools/metal/frame-replay/*capture.h; do
+    [[ $input -nt $bridge_dll || $input -nt $bridge_so || $input -nt $bridge_dylib ]] && return 0
+  done
+  return 1
+}
+if bridge_needs_build; then
   say "building the native ARM64 Metal bridge"
   WINMAC_BRIDGE_ARCH=arm64 sh tools/macos/metal-bridge.sh "$ROOT/target/metal-arm64" "$LLVM_MINGW/bin/arm64ec-w64-mingw32-clang" \
     || die "the ARM64 Metal bridge failed to build"
