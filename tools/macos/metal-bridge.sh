@@ -4441,12 +4441,14 @@ enum {
     K_RESOLVE = 43,  // ResolveSubresource: multisample texture, slice, level, single-sample texture, slice, level
     K_CLEAR_RECT = 44, // target, first slice, level, slices, type (0 float, 1 unsigned, 2 signed), x|y, w|h, v0|v1, v2|v3
     K_WIRE_RESOLVE = 45, // WINMAC_WIRE_OVERLAY (wire-overlay.h)
+    K_VISIBILITY = 46, // mode (0 off, 1 boolean, 2 counting), its buffer, offset (visibility.h)
     K_RAIN_RESOLVE = 48, // WINMAC_RAIN_LAYER (wire-overlay.h)
     K_SMOOTH_CONES = 49, // cones-smooth.h
  // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
 };
 
 #include "fg-ui-split.h"
+#include "visibility.h"
 
 #include "clamp-source.h"
 
@@ -5052,59 +5054,7 @@ static id<MTLComputePipelineState> clear_uav_pipeline(u64 mode)
     return mode < 11 ? made[mode] : nil;
 }
 
-// K_CLEAR_RECT: ClearRenderTargetView of a rectangle of a target no compute clear can write (made without
-// shader write, or of a format shaders cannot write, sRGB among them). One triangle over the scissor
-// rectangle writes the colour: as floats, or as the integers the caller converted them to.
-static const char *CLEAR_RECT_SOURCE =
-    "#include <metal_stdlib>\n"
-    "using namespace metal;\n"
-    "struct ClearRectOut { float4 position [[position]]; };\n"
-    "vertex ClearRectOut clear_rect_v(uint i [[vertex_id]]) {\n"
-    "    ClearRectOut o;\n"
-    "    o.position = float4(float((i << 1) & 2u) * 2.0 - 1.0, float(i & 2u) * 2.0 - 1.0, 0.0, 1.0);\n"
-    "    return o;\n"
-    "}\n"
-    "fragment float4 clear_rect_f(constant float4 &c [[buffer(0)]]) { return c; }\n"
-    "fragment uint4 clear_rect_u(constant uint4 &c [[buffer(0)]]) { return c; }\n"
-    "fragment int4 clear_rect_i(constant int4 &c [[buffer(0)]]) { return c; }\n";
-
-// The pipeline that clears a rectangle of a target of `format` with `samples` samples; nil (said once for
-// each) where Metal makes none. Kept for the run: a title clears rectangles of few kinds of target.
-static id<MTLRenderPipelineState> clear_rect_pipeline(MTLPixelFormat format, NSUInteger samples, u64 type)
-{
-    enum { CAP = 32 };
-    static struct { MTLPixelFormat format; NSUInteger samples; u64 type; __strong id<MTLRenderPipelineState> state; } made[CAP];
-    static int used;
-    static id<MTLLibrary> library;
-    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
-    if (type > 2) return nil;
-    id<MTLRenderPipelineState> state = nil;
-    os_unfair_lock_lock(&lock);
-    int i = 0;
-    while (i < used && !(made[i].format == format && made[i].samples == samples && made[i].type == type)) i++;
-    if (i < used) {
-        state = made[i].state;
-    } else if (used < CAP) {
-        NSError *e = nil;
-        if (!library) library = [device newLibraryWithSource:[NSString stringWithUTF8String:CLEAR_RECT_SOURCE] options:nil error:&e];
-        if (library) {
-            static NSString *names[3] = { @"clear_rect_f", @"clear_rect_u", @"clear_rect_i" };
-            MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-            d.vertexFunction = [library newFunctionWithName:@"clear_rect_v"];
-            d.fragmentFunction = [library newFunctionWithName:names[type]];
-            d.colorAttachments[0].pixelFormat = format;
-            d.rasterSampleCount = samples ? samples : 1;
-            state = [device newRenderPipelineStateWithDescriptor:d error:&e];
-        }
-        if (!state)
-            fprintf(stderr, "winmac_metal: no pipeline to clear a rectangle of format %lu, %lu samples, type %llu: %s\n",
-                    (unsigned long)format, (unsigned long)samples, type, e.localizedDescription.UTF8String ?: "?");
-        made[used].format = format; made[used].samples = samples; made[used].type = type; made[used].state = state;
-        used++;
-    }
-    os_unfair_lock_unlock(&lock);
-    return state;
-}
+#include "clear-rect.h"
 
 // Compute kernels for GPU-side indirect RECTANGLE_LIST vertex expansion (3 corners -> 6 triangle vertices).
 static const char *EXPAND_RECTS_SOURCE =
@@ -6249,7 +6199,7 @@ static NTSTATUS submit(void *p)
             dd.depthWriteEnabled = NO;
             default_depth = [device newDepthStencilStateWithDescriptor:dd];
         }
-        u64 pass_w = 0, pass_h = 0;
+        u64 pass_w = 0, pass_h = 0, pass_vis_buf = 0, vis_mode = 0, vis_off = 0;
         MTLRenderPassDescriptor *fg_pass_desc = nil;
         unsigned fg_pipe_writes = 0, fg_draw_writes = 0;
         int fg_pipe_rev_z = -1, fg_draw_rev_z = -1;
@@ -6267,7 +6217,7 @@ static NTSTATUS submit(void *p)
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; }
 #define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; \
     if (fg_pass_desc) { fg_pass_note_m3_pass(fg_pass_desc, fg_draw_writes, fg_draw_rev_z); fg_pass_desc = nil; fg_draw_writes = 0; fg_draw_rev_z = -1; } \
-    render = nil; render_dirty = 0; render_need_barrier = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; CLEAR_PASS_O(); RESET_RENDER_CACHE(); }
+    render = nil; render_dirty = 0; render_need_barrier = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; pass_vis_buf = vis_mode = vis_off = 0; CLEAR_PASS_O(); RESET_RENDER_CACHE(); }
 #define FLUSH_COMPUTE_BARRIER() do { if (compute_need_barrier) { [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]; if (profile_cpu) atomic_fetch_add(&bar_sent, 1); compute_need_barrier = 0; compute_dirty = 0; } } while (0)
 #define FLUSH_RENDER_BARRIER() do { if (render_need_barrier) { [render memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures afterStages:ALL_RENDER beforeStages:ALL_RENDER]; render_need_barrier = 0; render_dirty = 0; } } while (0)
 #define COMPUTE if (compute && compute_conc != want_conc) { END_COMPUTE } \
@@ -7649,6 +7599,8 @@ static NTSTATUS submit(void *p)
                 } else {
                     gt_cur = NULL;
                 }
+                pass_vis_buf = pass_visibility_buffer(w, at + len, a->words);
+                if (pass_vis_buf) pass.visibilityResultBuffer = OBJ(pass_vis_buf);
                 render = [commands renderCommandEncoderWithDescriptor:pass];
                 ENC_LABEL(render, 'R')
                 if (!render) { ok = 0; break; }
@@ -7669,6 +7621,10 @@ static NTSTATUS submit(void *p)
             case K_END_PASS:
                 if (cur_begin) { prev_begin = cur_begin; adj = 1; }
                 END_RENDER
+                break;
+            case K_VISIBILITY:
+                if (len != 4 || !render) { ok = 0; break; }
+                encode_visibility(render, nil, o, pass_vis_buf, &vis_mode, &vis_off);
                 break;
             case K_RENDER_PIPELINE:
                 if (len != 3 || !render) { ok = 0; break; }

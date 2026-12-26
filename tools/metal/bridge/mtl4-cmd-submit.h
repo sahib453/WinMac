@@ -83,9 +83,14 @@ static int mtl4_pass_has_inpass_split(const u64 *w, u64 from, u64 words)
 }
 
 static MTL4RenderPassDescriptor *mtl4_make_render_pass_desc(
-    const u64 *o, BOOL reopen_load, BOOL will_split) API_AVAILABLE(macos(26.0))
+    const u64 *o, BOOL reopen_load, BOOL will_split, u64 vis_buf) API_AVAILABLE(macos(26.0))
 {
     MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
+    if (vis_buf) {
+        // Reset when the pass opens; a pass reopened after a split adds to the same results.
+        pass.visibilityResultBuffer = OBJ(vis_buf);
+        pass.visibilityResultType = reopen_load ? MTLVisibilityResultTypeAccumulate : MTLVisibilityResultTypeReset;
+    }
     static const MTLLoadAction loads[3] = { MTLLoadActionLoad, MTLLoadActionClear, MTLLoadActionDontCare };
     static const MTLStoreAction stores[2] = { MTLStoreActionStore, MTLStoreActionDontCare };
     for (int i = 0; i < 8; i++) {
@@ -455,7 +460,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         u64 cur_vp_n = 0;
         MTLScissorRect cur_scs[16];
         u64 cur_sc_n = 0;
-        u64 pass_w = 0, pass_h = 0, fp_rp = 0;
+        u64 pass_w = 0, pass_h = 0, fp_rp = 0, pass_vis_buf = 0, vis_mode = 0, vis_off = 0;
         MTL4RenderPassDescriptor *fg_pass_desc = nil;
         NSUInteger fg_pass_w = 0, fg_pass_h = 0, fg_pass_arr = 1;
         unsigned fg_pipe_writes = 0, fg_draw_writes = 0;
@@ -512,7 +517,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n + 1)]; \
             gt_n++; gt_cur = NULL; \
         } \
-        render_dirty = 0; rect_expanded_next = 0; r_draws = 0; pass_w = 0; pass_h = 0; \
+        render_dirty = 0; rect_expanded_next = 0; r_draws = 0; pass_w = 0; pass_h = 0; pass_vis_buf = 0; vis_mode = 0; vis_off = 0; \
         cur_begin = NULL; M4_RESET_R(); \
     } \
 } while (0)
@@ -867,6 +872,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                         } else if (cur_begin) {
                             const u64 *saved_begin = cur_begin;
                             u64 saved_pw = pass_w, saved_ph = pass_h;
+                            u64 saved_vis = pass_vis_buf, saved_vm = vis_mode, saved_vo = vis_off;
                             u64 saved_rp = cur_rpipe, saved_rds = cur_rdstate;
                             int saved_hr = cur_has_raster, saved_hb = cur_has_blend, saved_hs = cur_has_sref;
                             u64 saved_ras[7], saved_bl[2], saved_sr[2];
@@ -892,7 +898,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                 gt_n++; gt_cur = NULL;
                             }
                             BOOL more_splits = mtl4_pass_has_inpass_split(w, peek, a->words) ? YES : NO;
-                            MTL4RenderPassDescriptor *reopen = mtl4_make_render_pass_desc(saved_begin, YES, more_splits);
+                            MTL4RenderPassDescriptor *reopen = mtl4_make_render_pass_desc(saved_begin, YES, more_splits, saved_vis);
                             if (gt4_heap && gt_n < GT_MAX) {
                                 [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n)];
                                 gt_cur = &gt_rec[gt_n]; memset(gt_cur, 0, sizeof(*gt_cur)); M4_GT_PRE();
@@ -931,6 +937,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             }
                             if (saved_hs) {
                                 [r4 setStencilFrontReferenceValue:(uint32_t)saved_sr[0] backReferenceValue:(uint32_t)saved_sr[1]];
+                            }
+                            if (saved_vis && saved_vm) {
+                                [r4 setVisibilityResultMode:(MTLVisibilityResultMode)saved_vm offset:(NSUInteger)saved_vo];
                             }
                             render_dirty = 0;
                             r_draws = 0;
@@ -1665,7 +1674,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 }
                 M4_END_CE4();
                 BOOL will_split = mtl4_pass_has_inpass_split(w, at + len, a->words) ? YES : NO;
-                MTL4RenderPassDescriptor *rpd4 = mtl4_make_render_pass_desc(o, NO, will_split);
+                u64 open_vis = pass_visibility_buffer(w, at + len, a->words);
+                MTL4RenderPassDescriptor *rpd4 = mtl4_make_render_pass_desc(o, NO, will_split, open_vis);
                 if (gt4_heap && gt_n < GT_MAX) {
                     [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n)];
                     gt_cur = &gt_rec[gt_n]; memset(gt_cur, 0, sizeof(*gt_cur)); M4_GT_PRE();
@@ -1702,10 +1712,12 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 at_r_bound[0] = 1; at_r_bound[1] = 1;
                 pass_w = o[48];
                 pass_h = o[49];
+                pass_vis_buf = open_vis;
+                vis_mode = 0; vis_off = 0;
                 cur_begin = o;
                 r_draws = 0;
                 if (fg_pass_capture_enabled() && !fg_temporal_seen) {
-                    fg_pass_desc = will_split ? mtl4_make_render_pass_desc(o, NO, NO) : rpd4;
+                    fg_pass_desc = will_split ? mtl4_make_render_pass_desc(o, NO, NO, 0) : rpd4;
                     fg_pass_w = (NSUInteger)o[48];
                     fg_pass_h = (NSUInteger)o[49];
                     fg_pass_arr = o[51] > 1 ? (NSUInteger)o[51] : 1;
@@ -3453,6 +3465,10 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 M4_FLUSH_MID_CB(o[0] != 0);
                 break;
             }
+            case K_VISIBILITY:
+                if (len != 4 || !r4) { ok = 0; break; }
+                encode_visibility(nil, r4, o, pass_vis_buf, &vis_mode, &vis_off);
+                break;
             default:
                 ok = 0;
             }
