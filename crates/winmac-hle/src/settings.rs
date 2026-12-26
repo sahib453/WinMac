@@ -327,10 +327,10 @@ fn ours_status(target: Target) -> String {
                 UsbStatus::Trace => "Trace only. USB playback is off.",
                 UsbStatus::Muted => "USB strength is off. Using standard vibration.",
                 UsbStatus::Multiple => "Connect just one DualSense. Using standard vibration.",
-                UsbStatus::Unavailable => "No usable USB output. Using standard vibration.",
+                UsbStatus::Unavailable => "No usable pad output. Using standard vibration.",
                 UsbStatus::SilentOutput => "Standard vibration available. See DualSense > Advanced, then relaunch.",
-                UsbStatus::Open => "USB output open. Waiting for haptic audio.",
-                UsbStatus::Sending => "Sending haptic audio to USB channels 3 and 4.",
+                UsbStatus::Open => "Pad output open. Waiting for haptic audio.",
+                UsbStatus::Sending => "Sending haptic audio to the grips.",
             }.to_owned()
         }
         Target::TestSpeaker | Target::DualSense(Pad::Speaker | Pad::Scanner | Pad::SpeakerLevel) => {
@@ -339,9 +339,9 @@ fn ours_status(target: Target) -> String {
                 1 => "Controller speaker is off or muted. Normal game audio stays on.",
                 2 if usb_status() == UsbStatus::SilentOutput => "Game audio stays on your Mac. See DualSense > Advanced, then relaunch.",
                 2 if usb_status() == UsbStatus::Trace => "Trace only. Select USB playback under USB haptics.",
-                2 => "Use one wired pad, USB playback and USB strength above zero.",
+                2 => "Use one DualSense, USB playback and USB strength above zero.",
                 3 => "Waiting for a clear headphone jack and speaker route.",
-                4 => "Wired speaker ready. Normal game audio stays on.",
+                4 => "Controller speaker ready. Normal game audio stays on.",
                 _ => "Requires the experimental speaker bridge.",
             }.to_owned()
         }

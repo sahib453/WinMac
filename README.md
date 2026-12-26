@@ -445,7 +445,7 @@ Pair a DualSense, DualShock 4, Xbox or other SDL-compatible pad with macOS. Sele
 
 On Metal, open **Controls** and choose **Configure…** next to **DualSense** under **Control layout**
 for [native DualSense input and feedback](docs/dualsense.md) over USB or Bluetooth.
-The experimental controller speaker and audio-based grip effects require USB.
+The experimental controller speaker and audio-based grip effects work over both.
 
 ---
 

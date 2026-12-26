@@ -148,20 +148,20 @@ enum PadOptions {
     ]
     static let observers = [
         Option("DUALSENSE_MAP", "Map gestures", "1:On|0:Off", "Enable map drag and pinch. Touchpad click always sends View."),
-        Option("DUALSENSE_AUDIO", "USB audio observer", "1:On|0:Off", "Enables USB playback by default. A muted or unavailable controller output falls back to ordinary vibration."),
+        Option("DUALSENSE_AUDIO", "USB audio observer", "1:On|0:Off", "Enables detailed grip effects over USB or Bluetooth by default. A muted or unavailable controller output falls back to ordinary vibration."),
         Option("DUALSENSE_USB_VOLUME", "Temporary USB volume", "0:Off|1:On", "Raise a silent controller to −12 dB for USB playback. Keep headphones unplugged. Restores the previous level when playback ends."),
-        Option("DUALSENSE_USB_DETAIL", "USB detail enhancement", "1:Standard|2:Strong|0:Off", "Boost quiet wired effects by up to 2.5× or 6×. Both settings preserve full-scale impacts."),
-        Option("DUALSENSE_SPEAKER", "USB speaker trial", "1:On|0:Off", "Enable wired speaker controls in F10. Requires the USB audio observer and USB playback."),
+        Option("DUALSENSE_USB_DETAIL", "USB detail enhancement", "1:Standard|2:Strong|0:Off", "Boost quiet effects by up to 2.5× or 6×. Both settings preserve full-scale impacts."),
+        Option("DUALSENSE_SPEAKER", "USB speaker trial", "1:On|0:Off", "Enable speaker controls in F10, for USB and Bluetooth. Requires the USB audio observer and USB playback."),
         Option("DUALSENSE_TRACE", "Diagnostic trace", "1:On|0:Off", "Write controller activity summaries to the session log.")
     ]
     static let live = [
         Option("DUALSENSE_TOUCHPAD", "Touchpad", "0:Click|1:Map|2:Swipes|3:Both", "Swipes tap the D-pad. Map gestures require the map observer."),
         Option("DUALSENSE_LIGHT_MODE", "Light bar", "0:System|1:Game|2:Custom|3:Off|4:Blue|5:Red|6:Amber|7:White", "Game colors require game effects."),
-        Option("DUALSENSE_AUDIO_MODE", "USB haptics", "0:Off|1:Trace only|2:USB playback", "One compatible wired pad required. F10 shows actual availability and fallback."),
-        Option("DUALSENSE_GAIN", "USB strength", steps, "Lower this for gentler USB vibration. Zero also mutes the controller speaker.")
+        Option("DUALSENSE_AUDIO_MODE", "USB haptics", "0:Off|1:Trace only|2:USB playback", "One DualSense on USB or Bluetooth required. F10 shows actual availability and fallback."),
+        Option("DUALSENSE_GAIN", "USB strength", steps, "Lower this for gentler vibration, also on Bluetooth. Zero also mutes the controller speaker.")
     ]
     static let speaker = [
-        Option("DUALSENSE_CONTROLLER_SPEAKER", "Controller speaker", "1:On|0:Off", "USB only. Turn on to enable wired audio for GPS and phone ringing on the next launch. Bluetooth keeps sound on your Mac."),
+        Option("DUALSENSE_CONTROLLER_SPEAKER", "Controller speaker", "1:On|0:Off", "Turn on to hear GPS and phone ringing from the pad on the next launch, over USB or Bluetooth."),
         Option("DUALSENSE_SCANNER", "Police scanner", "0:Off|1:Dispatch|2:Environmental radio|3:Automatic", "Dispatch plays when the game sends it. Automatic adds nearby radio during quiet periods. Off mutes only the scanner."),
         Option("DUALSENSE_SPEAKER_LEVEL", "Speaker volume", steps, "Zero mutes only the controller speaker.")
     ]
@@ -256,7 +256,7 @@ extension Settings {
         let tip = padValue("WINMAC_DUALSENSE_USB_VOLUME") == "1"
             ? "Temporary USB volume is on. Leave the headphone jack empty."
             : "If the controller volume is at minimum, see Advanced → Temporary USB volume."
-        return "USB only. Check F10 → DualSense → Test speaker after launch. " + tip
+        return "Check F10 → DualSense → Test speaker after launch. " + tip
     }
 
     func padActive(_ key: String, parent: [String: String] = PadOptions.inherited) -> Bool {

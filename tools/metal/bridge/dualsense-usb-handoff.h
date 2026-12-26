@@ -16,7 +16,7 @@ static double usb_restore_at, usb_restore_limit;
 // Keep a pending change even if an older HID write is still in flight.
 static void usb_trigger_changed(void)
 {
-    if (!usb_io || usb_blocked) return;
+    if (!output_open() || usb_blocked) return;
     double now = CACurrentMediaTime();
     if (!usb_restore_at) usb_restore_limit = now + 0.125;
     usb_restore_at = fmin(now + 0.050, usb_restore_limit);
@@ -56,7 +56,7 @@ static void request_selection(AudioDeviceID device, unsigned generation)
 // standard vibration invalidates selection. Do not issue reports per frame.
 static void handoff(bool standard, double now)
 {
-    if (!usb_io || usb_blocked) return;
+    if (!output_open() || usb_blocked) return;
     if (standard) {
         if (usb_selected || usb_selecting) cancel_selection();
         usb_wait_for_signal = true;

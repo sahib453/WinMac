@@ -19,14 +19,14 @@ cc="$2"
 [ -n "$out" ] && [ -n "$cc" ] || { echo "usage: $0 OUTPUT_DIR WINDOWS_CC" >&2; exit 2; }
 bridge="$(dirname "$0")/../metal/bridge"
 controller="$bridge/dualsense.m"
-usb_flags="-DWM_USB_AUDIO_TRIAL -framework IOKit"
+usb_flags="-DWM_USB_AUDIO_TRIAL -framework IOKit -framework AudioToolbox"
 if [ "${3:-}" = --speaker-trial ]; then
     [ "$out" = target/metal-speaker-trial ] || exit 2
-    usb_flags="-DWM_USB_AUDIO_TRIAL -DWM_USB_SPEAKER -framework IOKit"
+    usb_flags="-DWM_USB_AUDIO_TRIAL -DWM_USB_SPEAKER -framework IOKit -framework AudioToolbox"
 fi
 if [ "${3:-}" = --usb-audio-trial ]; then
     [ "$out" = target/metal-usb-mode-trial ] || exit 2
-    usb_flags="-DWM_USB_AUDIO_TRIAL -framework IOKit"
+    usb_flags="-DWM_USB_AUDIO_TRIAL -framework IOKit -framework AudioToolbox"
 fi
 # Never build the scripted pad into a playable bridge.
 if [ "${3:-}" = --test-dualsense ]; then
