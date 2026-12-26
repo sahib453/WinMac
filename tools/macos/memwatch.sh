@@ -10,24 +10,66 @@ set -u
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 out="${1:-$REPO/bench-logs/memwatch-$(date +%H%M%S).csv}"
 mkdir -p "$(dirname "$out")"
-page=$(sysctl -n hw.pagesize)
-gib() { awk -v b="$1" 'BEGIN{printf "%.2f", b/1073741824}'; }
-# Resident bytes (ps RSS; pages compressed or swapped out are not in it) of the processes whose command matches $1.
+# Empty fields mean unavailable. Discard even plausible output on command failure.
+export LC_ALL=C
+set -o pipefail
 mem_of() {
     local pids
-    pids=$(pgrep -d, -f "$1" 2>/dev/null) || { echo 0; return; }
-    ps -o rss= -p "$pids" | awk '{ s += $1 * 1024 } END { printf "%.0f", s }'
+    pids=$(pgrep -d, -f "$1" 2>/dev/null) || {
+        if [[ $? == 1 ]]; then echo 0.00; fi  # no matching processes
+        return
+    }
+    [[ $pids =~ ^[0-9]+(,[0-9]+)*$ ]] || return
+    ps -o rss= -p "$pids" | awk -v ids="$pids" '
+        NF != 1 || $1 !~ /^[0-9]+$/ { bad=1 }
+        { sum += $1 }
+        END { if (!bad && NR == split(ids,a,",")) printf "%.2f", sum/1048576 }'
+}
+vm_fields() {
+    local page
+    page=$(sysctl -n hw.pagesize) || return 1
+    [[ $page =~ ^[1-9][0-9]*$ ]] || return 1
+    vm_stat | awk -F: -v page="$page" '
+        function gib(n) { return sprintf("%.2f", n*page/1073741824) }
+        NF == 2 && $2 ~ /^[[:space:]]*[0-9]+[.]?[[:space:]]*$/ { pages[$1]=$2+0 }
+        END {
+            if ("Pages wired down" in pages) printf "%s", gib(pages["Pages wired down"])
+            printf ","
+            if ("Pages occupied by compressor" in pages) printf "%s", gib(pages["Pages occupied by compressor"])
+            printf ","
+            if ("Pages free" in pages && "Pages speculative" in pages)
+                printf "%s", gib(pages["Pages free"]+pages["Pages speculative"])
+        }'
+}
+swap_used() {
+    sysctl -n vm.swapusage | awk '{
+        for (i=1; i<=NF; i++) if ($i=="used" && $(i+1)=="=") {
+            v=$(i+2)
+            # Binary units, relative to GiB (G is position 4).
+            if (v ~ /^[0-9]+([.][0-9]+)?[BKMGT]$/)
+                printf "%.2f", (v+0)*1024^(index("BKMGT",substr(v,length(v)))-4)
+            exit
+        }
+    }'
+}
+gpu_used() {
+    ioreg -r -d 1 -c AGXAccelerator -w0 | awk '
+        !found && match($0, /"In use system memory"=[0-9]+([,}]|$)/) {
+            split(substr($0,RSTART,RLENGTH),a,"=")
+            printf "%.2f", a[2]/1073741824
+            found=1
+        }'
 }
 echo "time,winmac_gib,wine_gib,mtlcompiler_gib,gpu_in_use_gib,wired_gib,compressed_gib,free_gib,swap_used_gib,pressure" | tee "$out"
 while :; do
-    vm=$(vm_stat)
-    pg() { echo "$vm" | awk -v k="$1" -F: '$1==k {gsub(/[ .]/,"",$2); print $2}'; }
-    wired=$(( $(pg "Pages wired down") * page ))
-    comp=$(( $(pg "Pages occupied by compressor") * page ))
-    free=$(( ($(pg "Pages free") + $(pg "Pages speculative")) * page ))
-    swap=$(sysctl -n vm.swapusage | awk '{for(i=1;i<=NF;i++) if($i=="used") {v=$(i+2); u=substr(v,length(v)); n=substr(v,1,length(v)-1); printf "%.0f", n*(u=="G"?1073741824:u=="M"?1048576:1024)}}')
-    gpu=$(ioreg -r -d 1 -c AGXAccelerator -w0 | grep -o '"In use system memory"=[0-9]*' | head -1 | cut -d= -f2)
-    line="$(date +%H:%M:%S),$(gib "$(mem_of 'winmac\.exe')"),$(gib "$(mem_of 'wineserver|winedevice|services\.exe|explorer\.exe|plugplay|rpcss')"),$(gib "$(mem_of MTLCompilerService)"),$(gib "${gpu:-0}"),$(gib $wired),$(gib $comp),$(gib $free),$(gib "${swap:-0}"),$(sysctl -n kern.memorystatus_vm_pressure_level)"
-    echo "$line" | tee -a "$out"
+    vm=$(vm_fields) || vm=',,'
+    swap=$(swap_used) || swap=''
+    gpu=$(gpu_used) || gpu=''
+    game=$(mem_of 'winmac\.exe') || game=''
+    wine=$(mem_of 'wineserver|winedevice|services\.exe|explorer\.exe|plugplay|rpcss') || wine=''
+    compiler=$(mem_of MTLCompilerService) || compiler=''
+    pressure=$(sysctl -n kern.memorystatus_vm_pressure_level) || pressure=''
+    [[ $pressure =~ ^[124]$ ]] || pressure=''
+    echo "$(date +%H:%M:%S),$game,$wine,$compiler,$gpu,$vm,$swap,$pressure" | tee -a "$out"
     sleep 10
 done
