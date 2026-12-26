@@ -777,8 +777,8 @@ pub fn run(
                 "xbox" => None,
                 "ps5" | "ps4" | "playstation" => Some(Style::PlayStation),
                 "nintendo" => Some(Style::Nintendo),
-                _ => input::bound_keys().map(|(keys, menu)| {
-                    prompts::use_bound_keys(keys, menu);
+                _ => input::bound_keys().map(|keys| {
+                    prompts::use_bound_keys(keys);
                     if let Some(spin) = input::spin_key() {
                         prompts::use_spin_key(spin);
                     }
@@ -790,15 +790,18 @@ pub fn run(
                 if style == Style::KeyCaps {
                     styles.push(Style::MenuKeys);
                 }
-                let pick = move || Some(if style == Style::KeyCaps && input::menu_prompts() {
-                    Style::MenuKeys
+                let pick = move || Some(if style == Style::KeyCaps {
+                    input::keyboard_style()
                 } else {
                     style
                 });
                 (styles, Box::new(pick) as hook::Pick)
             })
         };
-        if let Some((styles, pick)) = renderer {
+        if let Some((mut styles, pick)) = renderer {
+            if styles.contains(&Style::KeyCaps) && input::context_prompts() {
+                styles.extend([Style::DriveKeys, Style::FlightKeys]);
+            }
             // The supported build's, from prex-xo's WinMac prompt port (a16f0bf).
             let offsets = prompts::HookOffsets {
                 movie_address_builder: prompts::PointerOffset(0x62f_3388),

@@ -39,6 +39,10 @@ pub enum Style {
     KeyCaps,
     /// Keyboard labels for the front end, pause menu and map.
     MenuKeys,
+    /// Keyboard labels while driving.
+    DriveKeys,
+    /// Keyboard labels in the pilot's seat.
+    FlightKeys,
     /// A PlayStation pad's symbols, in the title's own button frames.
     PlayStation,
     /// Nintendo labels in the title's button frames.
@@ -58,7 +62,9 @@ impl Style {
     ) -> Result<Vec<u8>, Refusal> {
         match self {
             Self::KeyCaps => key_caps(movie, glyph),
-            Self::MenuKeys => key_caps_with_bound(movie, BOUND_KEYS.get().map(|(_, menu)| menu.as_slice()), glyph),
+            Self::MenuKeys => key_caps_with_bound(movie, BOUND_KEYS.get().map(|k| k.menu.as_slice()), glyph),
+            Self::DriveKeys => key_caps_with_bound(movie, BOUND_KEYS.get().map(|k| k.drive.as_slice()), glyph),
+            Self::FlightKeys => key_caps_with_bound(movie, BOUND_KEYS.get().map(|k| k.flight.as_slice()), glyph),
             Self::PlayStation => playstation::playstation(movie, glyph),
             Self::Nintendo => nintendo::nintendo(movie, glyph),
         }
@@ -255,7 +261,15 @@ pub fn use_printed_letters(printed: [u8; 26]) -> bool {
 /// The keys F1's MOUSE AND KEYBOARD binds to each control (`bindings.ini`),
 /// when it is on: the prompts show those in place of the stand-in pad's.
 type PromptKeys = Vec<(PadControl, Vec<u8>)>;
-static BOUND_KEYS: OnceLock<(PromptKeys, PromptKeys)> = OnceLock::new();
+/// Precomputed keyboard labels for the live icon movie.
+pub struct KeyboardLabels {
+    pub right_drag: Option<u8>,
+    pub play: PromptKeys,
+    pub menu: PromptKeys,
+    pub drive: PromptKeys,
+    pub flight: PromptKeys,
+}
+static BOUND_KEYS: OnceLock<KeyboardLabels> = OnceLock::new();
 
 /// The key that pushes both sticks for the hotwire (`spin`, V), when bound.
 static SPIN_KEY: OnceLock<u8> = OnceLock::new();
@@ -279,13 +293,13 @@ fn spin_label(number: u32) -> Option<&'static str> {
 /// when keys were given already. Right Stick directions explicitly left empty
 /// render as directional mouse-movement vector icons; any other control that
 /// none of its keys can name keeps its gamepad picture.
-pub fn use_bound_keys(keys: PromptKeys, menu: PromptKeys) -> bool {
-    BOUND_KEYS.set((keys, menu)).is_ok()
+pub fn use_bound_keys(keys: KeyboardLabels) -> bool {
+    BOUND_KEYS.set(keys).is_ok()
 }
 
 #[cfg(test)]
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    labels_for(BOUND_KEYS.get().map(|(play, _)| play.as_slice()), controls)
+    labels_for(BOUND_KEYS.get().map(|k| k.play.as_slice()), controls)
 }
 
 /// The first virtual key bound to `control` that has a label; without custom
@@ -989,7 +1003,8 @@ pub(crate) fn key_caps(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
-    key_caps_with_bound(movie, BOUND_KEYS.get().map(|(play, _)| play.as_slice()), glyph)
+    let labels = BOUND_KEYS.get();
+    draw_keys(movie, labels.map(|k| k.play.as_slice()), glyph, labels.and_then(|k| k.right_drag))
 }
 
 fn key_caps_with_bound(
@@ -997,6 +1012,24 @@ fn key_caps_with_bound(
     bound: Option<&[(PadControl, Vec<u8>)]>,
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
+    draw_keys(movie, bound, glyph, None)
+}
+
+// Only icon 26 switches between the on-foot (drag) and driving (spin)
+// artwork. Its live probe selects the appropriate copy independent of seat.
+fn draw_keys(
+    movie: &[u8],
+    bound: Option<&[(PadControl, Vec<u8>)]>,
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+    drag: Option<u8>,
+) -> Result<Vec<u8>, Refusal> {
+    let gauge_label = |number| {
+        if number == 26 {
+            drag.and_then(key_label).or_else(|| spin_label(number))
+        } else {
+            spin_label(number)
+        }
+    };
     let Icons { movie, icons } = read_icons(movie)?;
     // The font is asked for each character once; vector mouse icons need no glyphs.
     let mut asked = HashSet::new();
@@ -1005,7 +1038,7 @@ fn key_caps_with_bound(
         let Some(icon_controls) = controls(number) else {
             continue;
         };
-        if let Some(key) = spin_label(number) {
+        if let Some(key) = gauge_label(number) {
             for character in key.chars() {
                 if asked.insert(character)
                     && let Some(found) = glyph(character)
@@ -1044,7 +1077,7 @@ fn key_caps_with_bound(
         let Some(icon_controls) = controls(*number) else {
             continue;
         };
-        let spin = spin_label(*number);
+        let spin = gauge_label(*number);
         if spin.is_none() && icon_controls.len() >= 2 && both_sticks_key(bound, icon_controls).is_none() {
             if let Some(layout) = multi_layout_for(bound, icon_controls) {
                 if let Some(multi_bodies) = render_multi_icon(layout, shapes, &glyphs) {
@@ -1107,18 +1140,22 @@ pub(crate) fn alternate_platform(style: Option<Style>) -> &'static [u8] {
         None => b"platform_xbox",
         Some(Style::KeyCaps) => b"platform_keys",
         Some(Style::MenuKeys) => b"platform_menu",
+        Some(Style::DriveKeys) => b"platform_carx",
+        Some(Style::FlightKeys) => b"platform_flyx",
         Some(Style::PlayStation) => b"platform_ps5x",
         Some(Style::Nintendo) => b"platform_nswx",
     }
 }
 
 /// The looks in the order of [`LOOK_MARKERS`].
-pub(crate) const LOOKS: [Option<Style>; 5] = [
+pub(crate) const LOOKS: [Option<Style>; 7] = [
     None,
     Some(Style::KeyCaps),
     Some(Style::PlayStation),
     Some(Style::Nintendo),
     Some(Style::MenuKeys),
+    Some(Style::DriveKeys),
+    Some(Style::FlightKeys),
 ];
 
 /// The package prefix of the live icon classes, which show every look and
@@ -1129,6 +1166,13 @@ pub(crate) const LIVE_PLATFORM: &[u8] = b"platform_live";
 /// with the marker of the look picked now ([`LOOK_MARKERS`]).
 pub(crate) const LOOK_PROBE: &[u8] = b"wm_look.Current";
 
+const GAUGE_PROBES: [(u32, &[u8]); 4] = [
+    (15, b"wm_look.ArrowL"),
+    (17, b"wm_look.GaugeL"),
+    (23, b"wm_look.ArrowR"),
+    (26, b"wm_look.GaugeR"),
+];
+
 /// One empty class per look of [`LOOKS`], for the probe to answer with.
 pub(crate) const LOOK_MARKERS: [&[u8]; LOOKS.len()] = [
     b"wm_look.L0",
@@ -1136,6 +1180,8 @@ pub(crate) const LOOK_MARKERS: [&[u8]; LOOKS.len()] = [
     b"wm_look.L2",
     b"wm_look.L3",
     b"wm_look.L4",
+    b"wm_look.L5",
+    b"wm_look.L6",
 ];
 
 /// The base of the live icon classes.
@@ -1166,10 +1212,13 @@ fn live_classes(
     abc: &mut Abc,
     numbers: &[(u32, [Vec<u8>; LOOKS.len()])],
     aliases: &[(u32, Vec<u8>)],
+    vehicles: bool,
 ) -> Option<()> {
     let object = abc.ancestry(&SPRITE_ASSET_ANCESTRY[..1]);
     let sprite = abc.ancestry(&SPRITE_ASSET_ANCESTRY[..6]);
-    let markers: Vec<u32> = LOOK_MARKERS
+    // Keep the original five children per icon unless vehicle art was supplied.
+    let count = if vehicles { LOOKS.len() } else { 5 };
+    let markers: Vec<u32> = LOOK_MARKERS[..count]
         .iter()
         .map(|marker| abc.class_name(marker))
         .collect::<Option<_>>()?;
@@ -1183,9 +1232,7 @@ fn live_classes(
         abc.class(marker, &object, constructor, &[], Vec::new())?;
     }
     let base = abc.class_name(LIVE_BASE)?;
-    let slots = std::array::from_fn::<_, { LOOKS.len() }, _>(|i| {
-        abc.qname(b"", format!("wmLook{i}").as_bytes())
-    });
+    let slots: Vec<_> = (0..count).map(|i| abc.qname(b"", format!("wmLook{i}").as_bytes())).collect();
     let frame = abc.qname(b"", b"wmFrame");
     let add_child = abc.qname(b"", b"addChild");
     let remove_children = abc.qname(b"", b"removeChildren");
@@ -1194,10 +1241,11 @@ fn live_classes(
     let domain = abc.qname(b"flash.system", b"ApplicationDomain");
     let current_domain = abc.qname(b"", b"currentDomain");
     let get_definition = abc.qname(b"", b"getDefinition");
-    let probe = abc.string(LOOK_PROBE);
+    let probe = vehicles.then(|| abc.qname(b"", b"wmProbe"));
+    let parameters = count as u32 + u32::from(vehicles);
     let visible = abc.qname(b"", b"visible");
 
-    // constructor(xbox, keys, playstation, nintendo, menu): one instance each, added as
+    // The last argument identifies the probe. One instance per look, added as
     // children; the frame handler run now and on every frame (a weak
     // listener, so the icon is not kept alive by it).
     let mut code = Code::new()
@@ -1210,6 +1258,9 @@ fn live_classes(
         // do not execute AS3, but replace them before adding live children.
         .getlocal(0)
         .callpropvoid(remove_children, 0);
+    if let Some(slot) = probe {
+        code = code.getlocal(0).getlocal(parameters as u8).setproperty(slot);
+    }
     for (index, &slot) in slots.iter().enumerate() {
         code = code.getlocal(0).getlocal(index as u8 + 1).construct(0).setproperty(slot);
     }
@@ -1230,9 +1281,9 @@ fn live_classes(
         .callpropvoid(frame, 1)
         .returnvoid();
     let constructor = Body {
-        parameters: LOOKS.len() as u32,
+        parameters,
         max_stack: 8,
-        locals: LOOKS.len() as u32 + 1,
+        locals: parameters + 1,
         code,
     };
     // wmFrame(event): the look picked now is the marker the probe gives;
@@ -1242,11 +1293,14 @@ fn live_classes(
         .getlocal(0)
         .pushscope()
         .getlex(domain)
-        .getproperty(current_domain)
-        .pushstring(probe)
-        .callproperty(get_definition, 1)
+        .getproperty(current_domain);
+    code = match probe {
+        Some(slot) => code.getlocal(0).getproperty(slot),
+        None => code.pushstring(abc.string(LOOK_PROBE)),
+    };
+    code = code.callproperty(get_definition, 1)
         .setlocal(2);
-    for look in 1..LOOKS.len() {
+    for look in 1..count {
         code = code
             .getlocal(0)
             .getproperty(slots[look])
@@ -1266,7 +1320,9 @@ fn live_classes(
         locals: 3,
         code,
     };
-    abc.class(base, &sprite, constructor, &slots, vec![(frame, on_frame)])?;
+    let mut fields = slots;
+    fields.extend(probe);
+    abc.class(base, &sprite, constructor, &fields, vec![(frame, on_frame)])?;
 
     let mut live_ancestry = sprite;
     live_ancestry.push(base);
@@ -1280,14 +1336,19 @@ fn live_classes(
         ) {
             let name = abc.class_name(full)?;
             let mut code = Code::new().getlocal(0).pushscope().getlocal(0);
-            for class in classes {
+            for class in &classes[..count] {
                 let class = abc.class_name(class)?;
                 code = code.getlex(class);
             }
-            code = code.constructsuper(LOOKS.len() as u32).returnvoid();
+            if vehicles {
+                let query = GAUGE_PROBES.iter().find(|(id, _)| id == number)
+                    .map_or(LOOK_PROBE, |(_, query)| *query);
+                code = code.pushstring(abc.string(query));
+            }
+            code = code.constructsuper(parameters).returnvoid();
             let constructor = Body {
                 parameters: 0,
-                max_stack: LOOKS.len() as u32 + 1,
+                max_stack: parameters + 1,
                 locals: 1,
                 code,
             };
@@ -1382,7 +1443,8 @@ pub(crate) fn with_alternates(
     } else {
         Vec::new()
     };
-    live_classes(&mut abc, &live, &aliases).ok_or(Refusal::Unreadable)?;
+    let vehicles = exported.iter().any(|look| look.style == Some(Style::DriveKeys));
+    live_classes(&mut abc, &live, &aliases, vehicles).ok_or(Refusal::Unreadable)?;
     let abc = abc.do_abc().ok_or(Refusal::Unreadable)?;
     let names: Vec<&[u8]> = aliases.iter().map(|(_, name)| name.as_slice()).collect();
     let combined = movie
@@ -1871,6 +1933,33 @@ mod tests {
     }
 
     #[test]
+    fn default_movie_keeps_the_shared_probe_and_five_looks() {
+        use super::{Abc, icon_class, live_classes};
+        let mut abc = Abc::new();
+        let classes = super::LOOKS.map(|style| icon_class(super::alternate_platform(style), 26));
+        live_classes(&mut abc, &[(26, classes)], &[], false).unwrap();
+        let body = abc.do_abc().unwrap();
+        for word in [b"wm_look.GaugeR".as_slice(), b"wmLook5", b"wmProbe"] {
+            assert!(!body.windows(word.len()).any(|s| s == word));
+        }
+    }
+
+    #[test]
+    fn right_gauge_draws_the_configured_drag_key() {
+        let icons = known_icons();
+        let original = icon_movie(&icons);
+        for key in [b'R', b'K'] {
+            let letter = Cell::new(None);
+            let drawn = super::draw_keys(&original, Some(&[]), &|ch| {
+                letter.set(Some(ch));
+                square(ch)
+            }, Some(key)).unwrap();
+            assert_eq!(letter.get(), Some(char::from(key)));
+            assert_ne!(drawn, original);
+        }
+    }
+
+    #[test]
     fn each_character_is_asked_for_once() {
         let asked = Cell::new(0);
         let counting = |character| {
@@ -2080,8 +2169,9 @@ mod tests {
         let mut abc = Abc::new();
         live_classes(
             &mut abc,
-            &[(30, classes)],
+            &[(30, classes), (26, super::LOOKS.map(|style| icon_class(super::alternate_platform(style), 26)))],
             &[(30, [ICON_CLASS, b"30"].concat())],
+            true,
         )
         .unwrap();
         let body = abc.do_abc().unwrap();
@@ -2092,6 +2182,7 @@ mod tests {
             b"enterFrame",
             b"wm_look.Current",
             b"wmLook4",
+            b"wm_look.GaugeR",
         ] {
             assert!(
                 body.windows(word.len()).any(|s| s == word),
