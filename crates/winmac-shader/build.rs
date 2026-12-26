@@ -27,8 +27,17 @@ fn main() {
     // hashed too.
     let mut h = DefaultHasher::new();
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    let version = std::process::Command::new(rustc).arg("-vV").output();
-    h.write(&version.map(|o| o.stdout).unwrap_or_default());
+    let version = std::process::Command::new(&rustc)
+        .arg("-vV")
+        .output()
+        .unwrap_or_else(|err| panic!("failed to run {rustc:?} -vV: {err}"));
+    assert!(
+        version.status.success(),
+        "{rustc:?} -vV failed with {}: {}",
+        version.status,
+        String::from_utf8_lossy(&version.stderr).trim_end()
+    );
+    h.write(&version.stdout);
     for f in &files {
         let name = f
             .strip_prefix(&dir)
@@ -36,7 +45,12 @@ fn main() {
             .to_string_lossy()
             .replace('\\', "/");
         h.write(name.as_bytes());
-        let bytes = std::fs::read(f).unwrap_or_default();
+        let bytes = std::fs::read(f).unwrap_or_else(|err| {
+            panic!(
+                "failed to read shader fingerprint input {}: {err}",
+                f.display()
+            )
+        });
         if f.file_name().is_some_and(|n| n == "Cargo.lock") {
             h.write(lock_without_own_versions(&String::from_utf8_lossy(&bytes)).as_bytes());
         } else {
@@ -53,7 +67,19 @@ fn main() {
 }
 
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+    let entries = std::fs::read_dir(dir).unwrap_or_else(|err| {
+        panic!(
+            "failed to open shader source directory {}: {err}",
+            dir.display()
+        )
+    });
+    for entry in entries {
+        let entry = entry.unwrap_or_else(|err| {
+            panic!(
+                "failed to read entry in shader source directory {}: {err}",
+                dir.display()
+            )
+        });
         let path = entry.path();
         if path.is_dir() {
             sources(&path, out);
@@ -79,4 +105,16 @@ fn lock_without_own_versions(lock: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "open shader source directory")]
+    fn rejects_a_file_as_source_directory() {
+        let executable = std::env::current_exe().unwrap();
+        sources(&executable, &mut Vec::new());
+    }
 }
