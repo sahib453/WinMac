@@ -446,8 +446,9 @@ endpoint at 48 kHz with interleaved Float32 output. USB strength defaults to 10
 with Strong detail enhancement. Only channels 3 and 4 receive samples in the ordinary build. The separate speaker trial
 below also uses channels 1 and 2. Neither build selects a system output. The queue holds at most 2,048 frames and discards queued samples after a 45 ms gap in input.
 USB playback releases the grips to ordinary vibration if the device is muted, its
-level is unavailable or the stream stalls. F10 reports the current status. Bluetooth
-uses GameController feedback. [Sony's compatibility notes](https://www.playstation.com/en-us/support/hardware/pair-dualsense-controller-bluetooth/)
+level is unavailable or the stream stalls. F10 reports the current status. Without
+a USB endpoint, a single Bluetooth DualSense receives the same queues as
+[controller reports](dualsense.md#bluetooth-audio). [Sony's compatibility notes](https://www.playstation.com/en-us/support/hardware/pair-dualsense-controller-bluetooth/)
 do not list native Mac support for the full haptic feature. A supported endpoint and
 rendered samples do not prove that the actuators moved.
 
@@ -549,7 +550,7 @@ The F10 speaker switch can mute or resume sound without changing the upscaler.
 This leaves the hardware volume permission and any explicit trace or mute settings alone.
 From the shell set
 `BRIDGE_DIR=metal-speaker-trial`, `WINMAC_DUALSENSE_SPEAKER=1` and the existing
-native input, feedback and audio observer switches. With one USB DualSense,
+native input, feedback and audio observer switches. With one DualSense,
 set **USB haptics** to USB and **USB strength** above zero. In F10 switch
 **Controller speaker** on and start with **Speaker volume** 3. A saved F10
 choice wins over its launcher default. The speaker shares the [USB output level](#temporary-usb-volume) with the grips.
@@ -569,7 +570,7 @@ as `on` select Dispatch. **Environmental radio** copies the positional group.
 80 ms without a dispatch signal. Normal game output stays audible.
 When the wired speaker is ready, select **Test speaker** and press Cross or
 Enter for two rising notes. The notes briefly replace the controller copy.
-This action is never saved. An absent or ambiguous USB pad,
+This action is never saved. An absent or ambiguous pad,
 missing jack status, headphones in the pad, or an unavailable bridge disables
 the copy. Switching away, disconnecting, or turning the copy off clears its
 queues. All original game sends remain intact, including when there is no

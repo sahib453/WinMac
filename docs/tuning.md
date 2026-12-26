@@ -88,11 +88,11 @@ The first gameplay poll also discards the menu's buffered neutral input.
 | Vehicle resistance | off, 10% through 40% in steps of 5% | Strength of active vehicle stops at about 70% travel. The [vehicle observers](macos.md#optional-vehicle-resistance-on-r2) must be enabled at launch. |
 | Adaptive resistance | off, 1 through 10 | Strength of game resistance effects outside vehicles. Defaults to 5 with the effects observer enabled. |
 | Light bar | system, game, custom, off, blue, red, amber, white | Game follows the title. System restores the previous color. Custom uses the launch RGB value. |
-| USB haptics | off, trace, USB | Trace measures the stereo haptics mix without playback. USB sends it to a compatible wired controller. Requires the audio observer. |
+| USB haptics | off, trace, USB | Trace measures the stereo haptics mix without playback. USB sends it to one DualSense, over a cable or Bluetooth. Requires the audio observer. |
 | USB strength | off, 1 through 10 | Linear gain for USB haptics. Defaults to 10. Off closes the shared USB output. |
 | Controller speaker | off, on | Copy supported controller sounds to the wired speaker. Off mutes both the title and scanner copies. |
 | Police scanner | off, Dispatch, Environmental radio, Automatic | Dispatch follows the game's scanner audio by default. Off mutes only the scanner. Environmental radio plays nearby chatter instead. Automatic adds nearby chatter when dispatch is quiet. |
-| Test speaker | Cross or Enter | Play two notes on a ready wired speaker at the selected volume. Works with Police scanner off. Requires Controller speaker on and USB playback. |
+| Test speaker | Cross or Enter | Play two notes on a ready controller speaker at the selected volume. Works with Police scanner off. Requires Controller speaker on and USB playback. |
 | Speaker volume | off, 1 through 10 | Software gain for the speaker copy and test notes. Start at 3. Quiet radio gets a gentle boost. Peaks are limited to 50% of full scale. |
 | Touchpad | click, map, swipes, both | One-finger map drag, two-finger map zoom and optional gameplay D-pad swipes. Physical click always sends View. |
 
@@ -619,7 +619,7 @@ An explicit **Trace only**, a zero USB strength or a saved F10 mute can still si
 **Temporary USB volume** requires separate permission in Advanced.
 Expand **Advanced** in the dialog for braking, the speed limiter, prompts, touchpad, lights,
 USB setup, radio and diagnostics. Collapsing it leaves all choices in effect.
-The controller speaker requires USB. Over Bluetooth, navigation audio stays on the Mac.
+The controller speaker works over USB and [Bluetooth](dualsense.md#bluetooth-audio).
 The dialog saves changes for the next start. Native input defaults to off. Enable it on Metal
 to use a connected DualSense. Wine input and its rumble switch stay separate.
 The status line reports GameController capabilities. Only the runtime verifies USB audio, the game
