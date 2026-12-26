@@ -28,33 +28,31 @@ impl Lower<'_> {
         let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
         let base = self.s.m.int_value(addr).map(|x| x as u32);
         let mut out = Vec::with_capacity(count as usize);
-        let mut read = |l: &mut Self, a: V, n: u32| {
-            let mask = l.s.m.i8((1u8 << n) - 1);
-            let r = l.raw_buffer_load(c, &[h, a, u, mask, al]);
+        let mut pos = 0u32;
+        while pos < count {
+            let rem = count - pos;
+            let chunk_addr = if pos == 0 {
+                addr
+            } else if let Some(b) = base {
+                self.s.m.i32(b.wrapping_add(4 * pos))
+            } else {
+                let off = self.s.m.i32(4 * pos);
+                self.s.m.bin(c, Bin::Add, addr, off)
+            };
+            let n = if rem >= 4 && self.s.m.raw_chunk_cannot_wrap(chunk_addr, 4) {
+                4
+            } else if rem >= 2 && self.s.m.raw_chunk_cannot_wrap(chunk_addr, 2) {
+                2
+            } else {
+                1
+            };
+            let mask = self.s.m.i8(((1u32 << n) - 1) as u8);
+            let r = self.raw_buffer_load(c, &[h, chunk_addr, u, mask, al]);
             for k in 0..n {
-                let x = l.s.m.extract(c, r, k);
-                out.push(l.as_int(x));
+                let x = self.s.m.extract(c, r, k);
+                out.push(self.as_int(x));
             }
-        };
-        for first in (0..count).step_by(4) {
-            let n = (count - first).min(4);
-            let start = base.map(|b| b.wrapping_add(4 * first));
-            if start.is_some_and(|s| u64::from(s) + u64::from(4 * n) <= 1 << 32) {
-                let a = match first {
-                    0 => addr,
-                    _ => {
-                        let off = self.s.m.i32(4 * first);
-                        self.s.m.bin(c, Bin::Add, addr, off)
-                    }
-                };
-                read(self, a, n);
-                continue;
-            }
-            for k in first..first + n {
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, addr, off);
-                read(self, a, 1);
-            }
+            pos += n;
         }
         out
     }
