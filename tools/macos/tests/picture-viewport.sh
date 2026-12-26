@@ -43,6 +43,7 @@ int main(void)
     // A 16:10 picture fills a 16:10 screen, and keeps its shape on another.
     check_shape(1920, 1200, YES, 1920, 1200, (MTLViewport){0, 0, 1920, 1200, 0, 1});
     check_shape(2560, 1600, YES, 3840, 2400, (MTLViewport){0, 0, 2560, 1600, 0, 1});
+    check_shape(3456, 2168, YES, 3456, 2160, (MTLViewport){0, 4, 3456, 2160, 0, 1});
     // The 13-inch Air's own shape (1470x956 points, a 2560x1664 panel) on a 16:10 mode, and on its own panel.
     check_shape(1920, 1200, YES, 1470, 956, (MTLViewport){37, 0, 1845, 1200, 0, 1});
     check_shape(2560, 1664, YES, 1470, 956, (MTLViewport){1, 0, 2558, 1664, 0, 1});
