@@ -680,6 +680,14 @@ region fell from 90.6 to 41.5 on a scale of 1023 compared with scene separation 
 This measures a drawn pattern, not gameplay or FPS. `sh tools/macos/tests/fg-settle.sh`
 also checks a receding plane, drifting reflections and repeating lane marks.
 
+### Early real frames on a MacBook
+
+`WINMAC_METALFX_FG_EARLY=1` is an opt-in Metal 4 experiment on Apple family 10, measured on M5 Pro only. On each window refit the bridge checks for display sync and a built-in screen reporting a maximum of 120 Hz. The maximum does not tell us the current refresh rate. Moving between displays can take up to 30 rendered frames to register. Use `WINMAC_FRAME_RATE=40` with the F10 limit at Default. On a 120 Hz panel three refresh periods cover one 25 ms game frame. At a steady 120 Hz, generation leaves one refresh for one picture and two for the other.
+
+The normal hold is 35% of the smoothed render interval, bounded to 4–14 ms. At 40 fps its 8.75 ms request is just over one refresh. This option caps the request at 6 ms once the smoothed interval falls to 26 ms or less. It stops above 27 ms and reverts to ordinary timing for history resets. Slower scenes can produce a longer gap after the real picture. Disable the switch if uneven motion becomes more noticeable. It does not change the render scale or interpolation algorithm.
+
+Compare at fixed output, window size and frame limit, changing only this switch. With `WINMAC_PACE_32=1`, check `early` to see how many real frames received the shorter request. Check both `real_display_ms` and `display_ms` alongside `present_to_display_ms`. A shorter delay for the real frame can leave the generated pictures less evenly spaced.
+
 ### Switching frame generation during play
 
 To reproduce the M5 Pro launcher test, choose Hardware rays, FSR 4 Lite, 1920×1080 output and Balanced render quality. Start with Frame generation off. Leave the frame clock at the title's requested interval and display sync on. Projection, spacing and the edge repair are on by default. In WinMac.app, add these custom switches for the test.
@@ -928,6 +936,10 @@ positive presentation timestamps, including generated frames. Missing
 callbacks or zero timestamps alone do not prove dropped frames. `longest`
 lists up to ten tick intervals with available hitch information. Sample
 percentiles use the zero-based index `floor((n-1)*p)`.
+
+`real_display_ms` measures gaps between positive presentation times for consecutive rendered frame numbers. It skips gaps across missing callbacks. `real_tick_to_display_ms` matches each successful bridge tick to the same rendered frame’s presentation, excluding earlier timestamps. The tick comes after submission, so this excludes controller sampling, game simulation and earlier work. `drawable_wait_ms` sums both drawable acquisition times per successful tick before computing percentiles. Compare modes at the same window size. These metrics work across Apple families and were checked with M5 Pro (family 10) recordings only.
+
+On newer bridges, `present_to_display_ms` measures the time from entering the Metal presentation path just before window refit and drawable acquisition to the presentation callback’s reported time for that real frame. This includes acquisition and submission, so a stall moved into the drawable wait still counts. Older logs report null. Neither timing includes physical controller delay or time spent in the game before Metal presentation.
 
 For each generated, rendered, next-generated sequence with valid timestamps,
 `generated_to_real_ms` and `real_to_generated_ms` give the two display gaps.
