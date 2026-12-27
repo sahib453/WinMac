@@ -741,8 +741,11 @@ pub(crate) fn evict_unused(frame: u64) {
     evict_stale_pool();
     evict_remade();
     super::poolheap::frame(frame);
-    const UNUSED_HIGH: u64 = 256 << 20;
-    const UNUSED_LOW: u64 = 64 << 20;
+    let (UNUSED_HIGH, UNUSED_LOW): (u64, u64) = if super::governor::on() {
+        (96 << 20, 32 << 20)
+    } else {
+        (256 << 20, 64 << 20)
+    };
     const TOTAL_HIGH: u64 = 3 << 30;
     const MIN_AGE: u64 = 30;
     let (live_b, unused_b, mut cands) = {

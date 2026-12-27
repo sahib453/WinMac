@@ -871,7 +871,7 @@ fn lay_out(then: Option<(&Places, u32)>, instances: &[[u32; 16]], room: usize) -
         Some((then, _)) if then.now.len() != room => 1,
         None => 1,
         // (By size, so that the large ones, built in one frame when the title jumps, are not due in one frame again.)
-        Some((_, refits)) if refits >= top_refits() + (room as u32 >> 9) % 4 => 3,
+        Some((_, refits)) if refits >= if room <= 64 { top_refits().saturating_mul(4) } else { top_refits() + (room as u32 >> 9) % 4 } => 3,
         Some((then, refits)) => match keep_places(then, &mut list, room) {
             Some((now, free)) => return (Places { list, now, free }, Ok(refits + 1)),
             None => 2,
