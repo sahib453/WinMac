@@ -336,7 +336,7 @@ impl TextureShardInner {
     }
 }
 
-#[repr(align(64))]
+#[repr(align(128))]
 struct TextureShard(RwLock<TextureShardInner>);
 
 /// Textures by memory key and, for compressed ones, the format class: the
