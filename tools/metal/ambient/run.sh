@@ -4,8 +4,8 @@
 set -eu
 cd "$(dirname "$0")/../../.."
 case "${1:-gather}" in
-    gather|shade|both|groups|unroll|ao|ao-cached|occlusion) export AMBIENT_TEST="${1:-gather}" ;;
-    *) echo "usage: $0 [gather|shade|both|groups|unroll|ao|ao-cached|occlusion]" >&2; exit 1 ;;
+    gather|shade|both|groups|unroll|mean|ao|ao-cached|occlusion) export AMBIENT_TEST="${1:-gather}" ;;
+    *) echo "usage: $0 [gather|shade|both|groups|unroll|mean|ao|ao-cached|occlusion]" >&2; exit 1 ;;
 esac
 mkdir -p target/metal
 {
@@ -39,12 +39,15 @@ static id<MTLTexture> texture(id<MTLDevice> dev, MTLPixelFormat fmt) {
     return [dev newTextureWithDescriptor:td];
 }
 
+#include "tools/metal/ambient/mean.h"
+
 int main(void) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         id<MTLCommandQueue> queue = [dev newCommandQueue];
         id<MTLComputePipelineState> gather[2], raise[2];
         const char *test = getenv("AMBIENT_TEST");
+        if (!strcmp(test, "mean")) return test_mean(dev, queue);
         BOOL groups = strcmp(test, "groups") == 0;
         BOOL unroll = strcmp(test, "unroll") == 0;
         BOOL occlusion = strcmp(test, "occlusion") == 0;
