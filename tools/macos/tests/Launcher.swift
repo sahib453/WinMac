@@ -1,3 +1,4 @@
+// WinMac by sahib453 and the WinMac contributors, https://github.com/sahib453/WinMac. GPL-3.0-or-later, credit required: see NOTICE.
 // swiftc tools/macos/{launcher/Launch,tests/Launcher}.swift -o target/test-launcher && target/test-launcher
 import Foundation
 
@@ -666,7 +667,7 @@ struct LauncherTests {
         for part in ["x86_64-windows/winmac_metal.dll", "x86_64-unix/winmac_metal.so"] {
             let file = repo.appendingPathComponent("target/metal-fsr4/" + part)
             try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try Data().write(to: file)
+            try Data([1]).write(to: file)
         }
         precondition(!Settings.fsrInstalled(root: repo, runtime: runtime))
         try fm.createDirectory(at: runtime.appendingPathComponent("build/fsr412_native_1080"), withIntermediateDirectories: true)
@@ -791,7 +792,7 @@ struct LauncherTests {
         for part in ["aarch64-windows/winmac_metal.dll", "aarch64-unix/winmac_metal.so"] {
             let f = repo.appendingPathComponent("target/metal-arm64-fsr4/" + part)
             try fm.createDirectory(at: f.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try Data().write(to: f)
+            try Data([1]).write(to: f)
         }
         precondition(Settings.fsrInstalled(root: repo, runtime: runtime, arm64: true))
         // The optional 2160 tier can be missing or partly installed even when 1080 works.
@@ -821,6 +822,11 @@ struct LauncherTests {
         precondition(available() == ["fsr4-lite", "fsr4-lite-pixfix"])
         try Data([1]).write(to: runtime.appendingPathComponent("build/rg_heads_lite_normal.bin"))
         let all: Set<String> = ["fsr4-lite", "fsr4-lite-pixfix", "fsr4-lite-rg"]
+        precondition(available(true) == all)
+        let nativeBridge = repo.appendingPathComponent("target/metal-arm64-fsr4/aarch64-unix/winmac_metal.so")
+        try Data().write(to: nativeBridge)
+        precondition(available(true).isEmpty && !Settings.fsrInstalled(root: repo, arm64: true))
+        try Data([1]).write(to: nativeBridge)
         precondition(available(true) == all)
         // Native Wine prefers its own note, unless the player points it at another folder.
         let note = repo.appendingPathComponent("target/metal-arm64-fsr4/fsr4-root")

@@ -35,7 +35,9 @@ Linear is the final window filter, separate from either upscaler.
 The original runs used a local ARM64EC build and a modified Metal bridge on macOS 27.3, on AC in High Power mode.
 These commands reproduce the settings and route on stock source at `1e07684`, even without the preset UI.
 Start with a working [native ARM64 setup](macos-arm64.md) using CrossArch. Install FSR 4 under **Setup** for
-the Lite run. Leave F10 picture and frame-rate settings at Default. In a fresh shell in the checkout, set
+the Lite run. Leave F10 picture, HDR and frame-rate settings at Default. On v0.1.19 the preview flags
+saved F10 choices that take precedence. The preset keeps your HDR brightness and dark-area adjustments.
+In a fresh shell in the checkout, set
 `GAME='/full/path/to/your/title.exe'` to your own executable and paste this function.
 
 ```bash

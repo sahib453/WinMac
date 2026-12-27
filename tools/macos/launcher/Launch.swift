@@ -1,3 +1,4 @@
+// WinMac by sahib453 and the WinMac contributors, https://github.com/sahib453/WinMac. GPL-3.0-or-later, credit required: see NOTICE.
 import Foundation
 import Metal
 
@@ -56,7 +57,11 @@ let display = [
     Option("METAL_PRESENT_FILTER", "Scaling filter", "nearest:Nearest|linear:Linear|metalfx:MetalFX"),
     Option("METAL_RETINA", "Retina resolution", "1:On|0:Off", "Try Off if the window stays black."),
     Option("HDR", "HDR (HDR10)", "1:On|0:Off",
-           "Off by default. On a screen with HDR (EDR) headroom, such as a MacBook Pro's XDR display, the game renders HDR10 and highlights go brighter than white. Stays SDR on other screens. Not yet tested with frame generation; if the picture freezes at the start, turn it off."),
+           "Highlights go brighter than white on a screen with HDR, such as a MacBook Pro's XDR display. Other screens stay in SDR. On M5 Macs generated frames show much less tearing with it. You can also turn it off and on in the game: F10, HDR page. If the picture freezes at the start, turn it off."),
+    Option("HDR_SCENE_WHITE", "HDR brightness", "150:150 nits|200:200 nits|250:250 nits|300:300 nits|350:350 nits|400:400 nits|450:450 nits|500:500 nits",
+           "How bright plain white is in the HDR picture. Raise it if HDR looks too dark. The default is the game's own Paper White. Works with HDR on, macOS 26 or later."),
+    Option("HDR_SHADOWS", "HDR dark areas", "0:As they are|0.5:A little brighter|1:Brighter|1.5:Clearly brighter|2:Much brighter|3:Very bright|4:Brightest",
+           "Makes dark streets, rooms and nights easier to see. Lamps, signs and the sky stay as they are. The highest steps look flat. Works with HDR on, macOS 26 or later."),
     Option("PREWARM", "Shader cache", "1:Rescan before launch|full:All pipelines before launch|only:Prepare only|0:Off",
            "Prepare shaders, Metal IR, and standalone compute pipelines before play. All pipelines before launch prebuilds every graphics and compute pipeline from the shader pack before starting the game."),
     Option("METAL_FPS_OVERLAY", "Frame rate and pipeline progress"),
@@ -748,11 +753,18 @@ struct Settings: Codable {
         let unix = arm64 ? "aarch64-unix" : "x86_64-unix"
         // A bridge older than its sources is refused by repro-native.sh, so it does not count as installed.
         func modified(_ url: URL) -> Date? { (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date }
-        guard let dll = modified(root.appendingPathComponent("\(dir)/\(win)/winmac_metal.dll")),
-              let so = modified(root.appendingPathComponent("\(dir)/\(unix)/winmac_metal.so")) else { return false }
+        func bridgeDate(_ file: URL) -> Date? {
+            guard let attrs = try? fm.attributesOfItem(atPath: file.path),
+                  attrs[.type] as? FileAttributeType == .typeRegular,
+                  (attrs[.size] as? Int ?? 0) > 0, fm.isReadableFile(atPath: file.path) else { return nil }
+            return attrs[.modificationDate] as? Date
+        }
+        guard let dll = bridgeDate(root.appendingPathComponent("\(dir)/\(win)/winmac_metal.dll")),
+              let so = bridgeDate(root.appendingPathComponent("\(dir)/\(unix)/winmac_metal.so")) else { return false }
         let built = min(dll, so)
         for source in ["tools/macos/metal-bridge.sh", "tools/macos/fsr4/build.sh",
-                       "tools/metal/fg-projection/projected.h"] {
+                       "tools/macos/fsr4/simd_kernels.py", "tools/metal/fsr4/simd_kernels.metal",
+                       "tools/metal/fsr4/simd_epilogue.h", "tools/metal/fg-projection/projected.h"] {
             if let changed = modified(root.appendingPathComponent(source)), changed > built { return false }
         }
         for folder in ["bridge", "frame-replay"] {
