@@ -17,6 +17,9 @@ grep -q 'fg_guard_split_pipeline' "$ROOT/tools/metal/bridge/mtl4-fx.h"
 grep -q 'fg_edge_split_pipeline' "$ROOT/tools/metal/bridge/mtl4-fx.h"
 grep -q 'fg_moved_split_pipeline' "$ROOT/tools/macos/metal-bridge.sh"
 grep -q 'fg_moved_split_pipeline' "$ROOT/tools/metal/bridge/mtl4-fx.h"
+# With the MetalFX present filter the frames around a made one are read between their pixels, as with the linear one.
+grep -q 'uint32_t linear = filter != 0;' "$ROOT/tools/macos/metal-bridge.sh"
+grep -q 'uint32_t linear = filter != 0;' "$ROOT/tools/metal/bridge/mtl4-fx.h"
 ! grep -q 'fg_guard_pipeline && !reset_fg && !split' "$ROOT/tools/macos/metal-bridge.sh"
 ! grep -q 'fg_guard_pipeline && !disp_reset_fg && !split' "$ROOT/tools/metal/bridge/mtl4-fx.h"
 
@@ -202,6 +205,45 @@ int main(void) {
             check(far_halo >= 90 && far_halo <= 94, "upscaled did not clamp distant scene halo");
             check(card_edge == 200, "upscaled did not protect cardinal HUD fringe");
             check(diag_edge == 200, "upscaled did not protect diagonal HUD fringe");
+        }
+
+        // A made frame already scaled to twice the size keeps its smooth edge: the frames around it, at half its size,
+        // are read linear. Read nearest, they press their pixel steps into it.
+        {
+            pd.fragmentFunction = [lib newFunctionWithName:@"fg_guard_fragment"];
+            id<MTLRenderPipelineState> pso_plain = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+            check(pso_plain != nil, "fg_guard_fragment PSO failed");
+            uint8_t near_px[W * H * 4], made_px[MW * MH * 4];
+            for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) fill_px(near_px, W, x, y, x < 4 ? 40 : 200);
+            for (int y = 0; y < MH; ++y) for (int x = 0; x < MW; ++x) fill_px(made_px, MW, x, y, x < 7 ? 40 : x == 7 ? 80 : x == 8 ? 160 : 200);
+            id<MTLTexture> t_near = make_tex(dev, MTLPixelFormatBGRA8Unorm, W, H, MTLTextureUsageShaderRead);
+            id<MTLTexture> t_made = make_tex(dev, MTLPixelFormatBGRA8Unorm, MW, MH, MTLTextureUsageShaderRead);
+            id<MTLTexture> t_big  = make_tex(dev, MTLPixelFormatBGRA8Unorm, MW, MH, MTLTextureUsageRenderTarget);
+            [t_near replaceRegion:r8 mipmapLevel:0 withBytes:near_px bytesPerRow:W * 4];
+            [t_made replaceRegion:MTLRegionMake2D(0, 0, MW, MH) mipmapLevel:0 withBytes:made_px bytesPerRow:MW * 4];
+            for (uint32_t linear = 0; linear < 2; ++linear) {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                rp.colorAttachments[0].texture = t_big;
+                rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+                [enc setRenderPipelineState:pso_plain];
+                [enc setFragmentTexture:t_made atIndex:0];
+                [enc setFragmentTexture:t_near atIndex:1];
+                [enc setFragmentTexture:t_near atIndex:2];
+                [enc setFragmentBytes:&linear length:sizeof(linear) atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                check(cb.status == MTLCommandBufferStatusCompleted, "scaled made frame CB failed");
+                uint8_t big[MW * MH * 4];
+                [t_big getBytes:big bytesPerRow:MW * 4 fromRegion:MTLRegionMake2D(0, 0, MW, MH) mipmapLevel:0];
+                int left = read_px(big, MW, 7, 8), right = read_px(big, MW, 8, 8);
+                if (linear) check(abs(left - 80) <= 2 && abs(right - 160) <= 2, "linear neighbours changed a scaled made frame");
+                else check(left < 60 && right > 180, "nearest neighbours no longer step a scaled made frame: is this test still about anything?");
+            }
         }
 
         // Test 3: fg_edge_split_fragment (all 6 textures + 2 buffers)

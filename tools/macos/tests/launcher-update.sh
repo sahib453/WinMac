@@ -5,7 +5,7 @@ cd "$(dirname "$0")/../../.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 # Run only the launcher step with a stand-in build command. A setup
-# started from the System page must leave the running launcher intact.
+# started from the Setup page must leave the running launcher intact.
 mkdir "$work/setup"
 sed -n '/^# Leave the running app intact/,$p' setup.sh >"$work/setup/launcher-step"
 (
@@ -37,7 +37,8 @@ if command -v x86_64-w64-mingw32-gcc >/dev/null; then
     # An installed FSR 4 bridge is built again too (where its runtime folder is on this Mac).
     if [[ -d "$HOME/Library/Application Support/fsr4-native-macos/src" ]]; then
         mkdir -p "$stage/tools/macos/fsr4" "$live/target/metal-fsr4/x86_64-windows"
-        cp tools/macos/fsr4/build.sh "$stage/tools/macos/fsr4/"
+        cp tools/macos/fsr4/{build.sh,simd_kernels.py} "$stage/tools/macos/fsr4/"
+        cp -R tools/metal/fsr4 "$stage/tools/metal/"
         echo old > "$live/target/metal-fsr4/x86_64-windows/winmac_metal.dll"
     fi
 fi

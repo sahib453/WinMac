@@ -51,6 +51,7 @@ pub(crate) use mesh::{KeptOutputs, idle_clip, plan_merge};
 pub(crate) use halves::Local as HalvesLocal;
 pub(crate) use mac::Mac;
 pub(crate) use exchange::wanted as exchanges_wanted;
+pub(crate) use together::group_values;
 #[cfg(test)]
 pub(crate) use f64_sum::count_f64_high;
 #[cfg(test)]
@@ -3359,8 +3360,8 @@ impl<'a> Lower<'a> {
         let t = self.max_min_flushed(false, hi, third);
         let median = self.max_min_flushed(true, lo, t);
         let least = self.max_min_flushed(false, lo, third);
-        let ab = self.s.m.cmp(c, pred::UNO, a, b);
-        let nan3 = self.s.m.cmp(c, pred::UNO, third, third);
+        let ab = self.unordered(a, b);
+        let nan3 = self.is_nan(third);
         let nan = self.s.m.bin(c, Bin::Or, ab, nan3);
         let r = self.s.m.select(c, nan, least, median);
         self.note_flushed(r);
@@ -7469,7 +7470,7 @@ impl<'a> Lower<'a> {
                     let neg = self.s.m.cmp(c, pred::SLT, xi, zero);
                     let (lo, hi) = (self.s.m.i32(0x8000_0000), self.s.m.i32(0x7FFF_FFFF));
                     let sat = self.s.m.select(c, neg, lo, hi);
-                    let nan = self.s.m.cmp(c, pred::UNO, x, x);
+                    let nan = self.is_nan(x);
                     r = self.s.m.select(c, nan, sat, r);
                 }
                 int(self, r)
@@ -8366,7 +8367,7 @@ impl<'a> Lower<'a> {
                 let t = self.binary(35, a, lo);
                 let t = self.binary(36, t, hi);
                 let r = self.s.m.cast(c, Cast::FpToSi, t, i32t);
-                let nan = self.s.m.cmp(c, pred::UNO, a, a);
+                let nan = self.is_nan(a);
                 let z = self.s.m.i32(0);
                 self.s.m.select(c, nan, z, r)
             }
@@ -9216,7 +9217,7 @@ impl<'a> Lower<'a> {
                         "tru" => pred::TRUE,
                         _ => return Err(inst.name()),
                     };
-                    self.s.m.cmp(c, p, a, b)
+                    self.float_cmp(p, a, b)
                 }
             }
             "u64" | "i64" => {

@@ -25,6 +25,19 @@ pub(crate) fn early_depth(wine: bool) -> bool {
     })
 }
 
+/// `WINMAC_RAIN_LAYER=1` (off unless set): falling rain is drawn into a layer of its own and goes over the picture after
+/// the upscale (`crate::metal::rain_layer`). Part of the translation of two pixel programs (`crate::shader_cache`).
+pub(crate) fn rain_layer() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_RAIN_LAYER").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_RAIN_LAYER=1: rain goes over the picture after the upscale");
+        }
+        on
+    })
+}
+
 /// Which lanes stay out of the lock loop of a 64-bit image atomic
 /// (`winmac_shader::emit::Options::atomic_lock_helpers` and
 /// `atomic_lock_keys`; they act only where atomic locks are on): by default
@@ -402,6 +415,35 @@ pub(crate) fn native_atomics() -> bool {
     })
 }
 
+/// Whether a traced ray also needs finite components and a direction that is not zero
+/// (`winmac_shader::emit::Options::ray_strict`, sahib453/WinMac#512): only with `WINMAC_RAY_STRICT=1`. It
+/// changes translations of the ray-traced programs.
+pub(crate) fn ray_strict() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_RAY_STRICT").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_RAY_STRICT=1: rays with an infinite component or no direction are misses");
+        }
+        on
+    })
+}
+
+/// Whether NaN tests are made on a float's bits (`winmac_shader::emit::Options::nan_bits`): only with
+/// `WINMAC_NAN_BITS=1`. The Metal bridge reads the same variable and then leaves the shader converter's
+/// compatibility flag 0x200 out, so the converter optimises on the assumption of no NaNs or infinities while
+/// the translation's NaN tests stay. It changes translations.
+pub(crate) fn nan_bits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_NAN_BITS").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_NAN_BITS=1: NaN tests on the bits; the shader converter's NaN/Inf optimisation on");
+        }
+        on
+    })
+}
+
 /// Whether a first-lane read of a value that is the same in every lane of the console wave is the lane's own
 /// value outside halves too (`winmac_shader::emit::Options::uniform_first`): only with
 /// `WINMAC_UNIFORM_FIRST=1`. Fewer wave operations, and descriptor words that can be merged; it changes
@@ -541,6 +583,51 @@ fn uav_size_rule() -> &'static (bool, Vec<String>) {
 pub(crate) fn halves_order_for(container: &[u8]) -> bool {
     let (all, only) = order_rule("WINMAC_HALVES_ORDER");
     all || (!only.is_empty() && only.contains(&blake3::hash(container).to_hex()[..16].to_owned()))
+}
+
+/// The 27 programs `WINMAC_HALVES_LOCAL_FOR=known` names: 3.4 to 2.0 ms of GPU time a frame on an M5 (Apple family 10),
+/// standing. Two that made shadows of trees flicker in sunlight are not among them.
+const HALVES_APART: [&str; 27] = [
+    "0a5d4f9047b3dce4", "0c028454b58543f0", "11eeb27c2d15980d", "136986812880cead", "17af15c4015cb4b6",
+    "191ecaed66eea3b1", "2809db6c31de483d", "2cc4c197ee29e291", "2cfa4a6ad9ef005a", "2da4beb386509b77",
+    "2f03a2df10503cef", "31d703207b51549a", "51e19585b4753814", "55679a0547649d0b", "5c6224a6bc3a4066",
+    "65de113e23fa4fdd", "7168dd781ca7efb9", "71883e40620a567a", "7b2c3c1db2298f44", "804b342cb4b9d1e9",
+    "a53a7977fe762268", "ab5455fc6abb804f", "b7953a05b189dfc1", "bad01f53f53248e5", "c4183d3cbee28e8e",
+    "d3e5b737ea7cc150", "fdd56d97a806bcca",
+];
+
+/// Whether the wave64 program in `container` runs with each 32-lane half as a wave of its own
+/// (`WINMAC_HALVES_LOCAL_FOR=<16-hex hash>[,<hash>...]`, `known` for [`HALVES_APART`], `1` for every
+/// program), without the hand-overs that keep the halves in step. Less exact: a read across the halves
+/// sees only its own half then, which is not what the console computes. Off unless set.
+pub(crate) fn halves_local_for(container: &[u8]) -> bool {
+    static RULE: OnceLock<(bool, Vec<String>)> = OnceLock::new();
+    let (all, only) = RULE.get_or_init(|| {
+        let raw = std::env::var("WINMAC_HALVES_LOCAL_FOR").unwrap_or_default();
+        let raw = if raw.trim() == "known" { HALVES_APART.join(",") } else { raw };
+        let rule = uav_size(Some(&raw));
+        if rule.0 {
+            tracing::info!("WINMAC_HALVES_LOCAL_FOR=1: every wave64 program runs its halves apart");
+        } else if !rule.1.is_empty() {
+            tracing::info!(count = rule.1.len(), programs = ?rule.1, "WINMAC_HALVES_LOCAL_FOR: these programs run their halves apart");
+        } else if !matches!(raw.trim(), "" | "0") {
+            tracing::warn!(value = %raw, "WINMAC_HALVES_LOCAL_FOR: not `1` or a comma list of 16-hex shader hashes; off");
+        }
+        rule
+    });
+    *all || (!only.is_empty() && only.contains(&blake3::hash(container).to_hex()[..16].to_owned()))
+}
+
+/// `options` with nothing that keeps the halves of a wave64 program in step ([`halves_local_for`]).
+pub(crate) fn halves_apart(options: winmac_shader::emit::Options) -> winmac_shader::emit::Options {
+    winmac_shader::emit::Options {
+        halves_exchange: false,
+        halves_walk: false,
+        halves_whole_wave: false,
+        halves_group_skip: false,
+        halves_fast_first: false,
+        ..options
+    }
 }
 
 fn order_rule(name: &'static str) -> (bool, Vec<String>) {
@@ -992,6 +1079,17 @@ pub(crate) fn metal_rt_refit() -> bool {
     metal_rt_and(&ON, "WINMAC_METAL_RT_REFIT", "a bottom level's update where it stands is a Metal refit")
 }
 
+/// mac, `WINMAC_METAL_RT_TOP_REFIT` (0 unless set; needs [`metal_rt`]): the title builds its top levels anew each frame. A
+/// number: while their entries keep their places a top level is refitted where it stands, at most so many times in a row,
+/// then built in full. The rays meet the same triangles either way.
+pub(crate) fn metal_rt_top_refit() -> u32 {
+    static ON: OnceLock<u32> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("WINMAC_METAL_RT_TOP_REFIT").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0);
+        if metal_rt() { asked } else { 0 }
+    })
+}
+
 /// mac, `WINMAC_METAL_RT_FAST_TRACE` (0 unless set; needs [`metal_rt`]; not measured on any Apple family yet):
 /// which structures are built for faster ray traversal (`MTLAccelerationStructureUsagePreferFastIntersection`)
 /// at the cost of slower builds. `1`: every top level. `2`: also the bottom levels the title asks to trace fast
@@ -1005,6 +1103,24 @@ pub(crate) fn metal_rt_fast_trace() -> u8 {
             tracing::info!("WINMAC_METAL_RT_FAST_TRACE={on}: ray structures built for fast traversal (1 top levels, 2 static bottom levels too)");
         } else if asked != 0 {
             tracing::warn!("WINMAC_METAL_RT_FAST_TRACE is ignored: it needs WINMAC_METAL_RT=1");
+        }
+        on
+    })
+}
+
+/// mac, `WINMAC_METAL_RT_FAST_BUILD` (0 unless set; needs [`metal_rt`]): bottom levels are built with
+/// `MTLAccelerationStructureUsagePreferFastBuild`, whatever the title asks. `1`: those it never updates. `2`: also those it
+/// updates. Metal alone, made-up triangles, Apple family 10 (M5 Pro): a build of 6,500 triangles 139 -> 67 us, of 30,000
+/// 702 -> 344 us; with updates 79 -> 68 and 382 -> 346; rays 3 % slower to 4 % faster. Not measured in the title yet.
+pub(crate) fn metal_rt_fast_build() -> u8 {
+    static ON: OnceLock<u8> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("WINMAC_METAL_RT_FAST_BUILD").ok().and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(0);
+        let on = if metal_rt() { asked.min(2) } else { 0 };
+        if on != 0 {
+            tracing::info!("WINMAC_METAL_RT_FAST_BUILD={on}: bottom levels are built fast (1 those never updated, 2 all)");
+        } else if asked != 0 {
+            tracing::warn!("WINMAC_METAL_RT_FAST_BUILD is ignored: it needs WINMAC_METAL_RT=1");
         }
         on
     })
@@ -1163,7 +1279,8 @@ fn shader_opt_wide(value: Option<&str>) -> bool {
 /// `winmac_shader::emit::clean`'s bits, decimal or `0x` hex: 1 dead code,
 /// 2 constants and identities, 4 one instruction for one value, 8 what a
 /// branch taken says, 16 one read for one place within a block, 32 one read for one place of the host's
-/// own tables wherever an earlier one reaches). Off by
+/// own tables wherever an earlier one reaches, 64 old register values nothing reads, 128 meetings of a thread
+/// group at a barrier that nothing needs). Off by
 /// default. Exact: fewer instructions, the same results. It changes every
 /// translation, so the first run with it translates every program again.
 pub(crate) fn shader_clean() -> u32 {
@@ -1190,8 +1307,12 @@ fn shader_clean_passes(on: Option<&str>, passes: Option<&str>) -> u32 {
         Some(hex) => u32::from_str_radix(hex, 16).ok(),
         None => v.parse().ok(),
     });
-    mask.map_or(all, |m: u32| m & all)
+    mask.map_or(all, |m: u32| m & (all | TABLE_READS))
 }
+
+/// The clean-up pass that is not among [`winmac_shader::emit::clean::ALL`] and runs only when named: one read for one
+/// place of the host's own tables wherever an earlier one reaches (`winmac-shader`'s `emit/bitcode/opt.rs`, `TABLES`).
+const TABLE_READS: u32 = 32;
 
 #[cfg(test)]
 mod shader_clean_tests {
@@ -1207,7 +1328,10 @@ mod shader_clean_tests {
         assert_eq!(shader_clean_passes(Some("1"), Some("lots")), all);
         assert_eq!(shader_clean_passes(Some("1"), Some("6")), 6);
         assert_eq!(shader_clean_passes(Some("1"), Some("0x1")), 1);
-        assert_eq!(shader_clean_passes(Some("1"), Some("0xffff")), all);
+        // Every pass there is, with the one that runs only when named.
+        assert_eq!(all & super::TABLE_READS, 0);
+        assert_eq!(shader_clean_passes(Some("1"), Some("0xffff")), all | super::TABLE_READS);
+        assert_eq!(shader_clean_passes(Some("1"), Some("63")), 63);
         assert_eq!(shader_clean_passes(Some("1"), Some("0")), 0);
     }
 }
@@ -2271,6 +2395,24 @@ pub(crate) mod tests {
         heap_sync_threads, key, overlapping_rule, quick, setting, spans_rule, texture_workers,
         uav_size, whole_wave_lds, writers,
     };
+
+    /// A program with its halves apart has a translation of its own; the others keep theirs.
+    #[test]
+    fn halves_apart_have_a_key_of_their_own() {
+        let on = winmac_shader::emit::Options {
+            halves_local: true,
+            halves_exchange: true,
+            halves_walk: true,
+            halves_whole_wave: true,
+            halves_group_skip: true,
+            halves_fast_first: true,
+            ..Default::default()
+        };
+        let apart = super::halves_apart(on);
+        assert!(apart.halves_local && !apart.halves_exchange && !apart.halves_walk && !apart.halves_whole_wave);
+        assert_ne!(crate::shader_cache::translation_build(on), crate::shader_cache::translation_build(apart));
+        assert_eq!(uav_size(Some(&super::HALVES_APART.join(","))).1.len(), 27);
+    }
 
     #[test]
     fn a_positions_pool_needs_structures_and_a_size_a_dword_can_address() {

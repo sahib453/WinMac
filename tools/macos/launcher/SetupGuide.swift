@@ -1,3 +1,4 @@
+// WinMac by sahib453 and the WinMac contributors, https://github.com/sahib453/WinMac. GPL-3.0-or-later, credit required: see NOTICE.
 import SwiftUI
 
 private struct Prerequisites: Sendable {
@@ -189,7 +190,10 @@ private struct LoaderCheck: Equatable, Sendable {
 }
 
 struct SetupGuide: View {
+    /// The build from source, or the optional parts. SetupSteps shows the way most players take.
+    enum Part { case source, extras }
     @ObservedObject var s: Session
+    let part: Part
     let showSession: () -> Void
     @State private var prerequisites: Prerequisites?
     @State private var revision = 0
@@ -208,10 +212,20 @@ struct SetupGuide: View {
     }
 
     var body: some View {
-        Group {
-            setup
-            if !s.needsSetup && !root.path.contains("/AppTranslocation/") { fsr }
-            if hasSource && !root.path.contains("/AppTranslocation/") { arm64 }
+        VStack(alignment: .leading, spacing: 16) {
+            if part == .source {
+                setup
+            } else {
+                // Also while the Wine of the settings is missing: FSR 4 belongs to the engine, which is there.
+                if (s.engineReady || !s.needsSetup) && !root.path.contains("/AppTranslocation/") { fsr }
+                if hasSource && !root.path.contains("/AppTranslocation/") { arm64 }
+            }
+        }
+        // For both parts: on the build from source alone, the optional parts waited for a check that never started.
+        .task(id: revision) {
+            prerequisites = nil
+            let result = await Task.detached { Prerequisites.inspect() }.value
+            if !Task.isCancelled { prerequisites = result }
         }
     }
 
@@ -219,6 +233,7 @@ struct SetupGuide: View {
     @ViewBuilder var arm64: some View {
         let installed = s.arm64Installed
         let crossArch = s.arm64CrossArch
+        let outdated = installed && s.arm64Outdated
         let supported = Settings.arm64Supported
         let activeGptk = s.arm64Dmg ?? s.dmg ?? prerequisites?.autoGptk
         let activeLoader = s.arm64Loader ?? prerequisites?.autoLoader
@@ -229,7 +244,7 @@ struct SetupGuide: View {
                 Text("Optional · macOS 27+").font(.callout).foregroundStyle(.secondary)
                 Spacer()
                 if installed {
-                    Button("Reinstall") { confirmARM64 = true }.disabled(s.running)
+                    Button(outdated ? "Update" : "Reinstall") { confirmARM64 = true }.disabled(s.running)
                 } else if arm64Skipped && supported {
                     Button("Install") { arm64Skipped = false }.disabled(s.running)
                 }
@@ -240,10 +255,13 @@ struct SetupGuide: View {
             } else if s.settingUp {
                 Button("View progress") { showSession() }.buttonStyle(.link)
             } else if installed {
+                if outdated {
+                    row("Out of date: its sound can start to stutter while you play. Update takes a few minutes, up to 20.", false)
+                }
                 if crossArch {
-                    row("Installed with Apple CrossArchitecture.framework. Choose Native ARM64 (CrossArch) under Performance → Wine runtime.", true)
+                    row("Installed with Apple CrossArchitecture.framework. Choose Native ARM64 (CrossArch) under Settings → Speed and memory → Wine runtime.", true)
                 } else {
-                    row("Installed with FEX-darwin. Choose Native ARM64 (FEX) under Performance → Wine runtime.", true)
+                    row("Installed with FEX-darwin. Choose Native ARM64 (FEX) under Settings → Speed and memory → Wine runtime.", true)
                     Text("Optional: add Apple Game Porting Toolkit 4.0 beta 4+ .dmg to upgrade from FEX to Apple CrossArchitecture.framework.")
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -333,6 +351,7 @@ struct SetupGuide: View {
                         Button("Install Native ARM64 Wine") { confirmARM64 = true }
                             .buttonStyle(.borderedProminent)
                             .disabled(s.running || !info.tools || !info.brew || !space || !info.mscArm64 || !hasSigning)
+                        Button("Check again") { revision += 1 }
                         Button("Skip for now") { arm64Skipped = true }
                     }
                 } else {
@@ -370,10 +389,10 @@ struct SetupGuide: View {
                 else if fsrSkipped { Button("Install") { confirmFSR = true }.disabled(s.running || !recent || prerequisites?.metal != true) }
             }
             if installed {
-                row("Installed. Graphics → Upscaler uses FSR 4 Lite unless you choose another."
+                row("Installed. Settings → Upscaler uses FSR 4 Lite unless you choose another."
                     + (Settings.fsrNative ? "" : " It costs more GPU time on M1 to M4 than on M5; MetalFX temporal is on the same menu."), true)
                 if !s.fsrReducedGrid {
-                    Text("This is the port’s v3.2 release and it keeps working as it is. Reinstall downloads v4.7 (31 MB), which adds the two reduced-grid choices on Graphics → Upscaler.")
+                    Text("This is the port’s v3.2 release and it keeps working as it is. Reinstall downloads v4.7 (31 MB), which adds the two reduced-grid choices on Settings → Upscaler.")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             } else if !recent {
@@ -385,12 +404,13 @@ struct SetupGuide: View {
                     Text("Skipped. MetalFX temporal upscales until you install it.").foregroundStyle(.secondary)
                 } else {
                     Text("AMD’s FSR 4 keeps thin details such as overhead wires steady while the camera moves. Installing takes about a minute and downloads 31 MB from a community Metal port’s release; about 120 MB is kept in your Library folder. Without it, MetalFX temporal upscales as before."
-                         + (Settings.fsrNative ? "" : " On M1 to M4 it costs more GPU time than on M5; once installed it is the default, and MetalFX temporal stays a choice on Graphics → Upscaler."))
+                         + (Settings.fsrNative ? "" : " On M1 to M4 it costs more GPU time than on M5; once installed it is the default, and MetalFX temporal stays a choice on Settings → Upscaler."))
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if let info = prerequisites, !info.metal {
-                    row("Xcode Metal toolchain", false)
+                    row("Xcode Metal toolchain. FSR 4 is compiled on this Mac, so it needs Apple’s developer tools", false)
                     command("xcodebuild -downloadComponent MetalToolchain")
+                    Button("Check again") { revision += 1 }
                 }
                 if !fsrSkipped {
                     HStack {
@@ -398,6 +418,10 @@ struct SetupGuide: View {
                             .buttonStyle(.borderedProminent)
                             .disabled(s.running || prerequisites?.metal != true)
                         Button("Skip for now") { fsrSkipped = true }
+                        if prerequisites == nil {
+                            ProgressView().controlSize(.small)
+                            Text("Checking this Mac…").foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
@@ -418,7 +442,7 @@ struct SetupGuide: View {
         let needsToolkit = !fm.fileExists(atPath: root.appendingPathComponent("target/wine-cx/lib/external/D3DMetal.framework").path)
         Panel {
             HStack {
-                Text(missing ? "Set up WinMac" : "Installed components").font(.title3.bold())
+                Text(missing ? "Build from source" : "Installed components").font(.title3.bold())
                 Spacer()
                 Button("Check again") { revision += 1 }
             }
@@ -470,11 +494,6 @@ struct SetupGuide: View {
                 }
             }
         }
-        .task(id: revision) {
-            prerequisites = nil
-            let result = await Task.detached { Prerequisites.inspect() }.value
-            if !Task.isCancelled { prerequisites = result }
-        }
         .alert("Run setup on this Mac?", isPresented: $confirm) {
             Button("Cancel", role: .cancel) {}
             Button("Install and build") { s.setup(); showSession() }
@@ -485,7 +504,7 @@ struct SetupGuide: View {
 
     func row(_ label: String, _ ready: Bool) -> some View {
         Label(label, systemImage: ready ? "checkmark.circle.fill" : "exclamationmark.triangle")
-            .foregroundStyle(ready ? mint : .orange)
+            .foregroundStyle(ready ? mint : warning)
     }
 
     func command(_ text: String) -> some View {

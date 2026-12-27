@@ -1,3 +1,4 @@
+// WinMac by sahib453 and the WinMac contributors, https://github.com/sahib453/WinMac. GPL-3.0-or-later, credit required: see NOTICE.
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -7,7 +8,7 @@ let logs = root.appendingPathComponent("bench-logs")
 let shaderAdvice = """
 WinMac translates shaders from the game’s shader pack before play, pre-warming Metal IR and standalone compute pipelines. The first scan can take a few minutes; later starts skip it when the pack and settings match.
 
-To avoid in-game pipeline stutters altogether, use Graphics → Prepare all pipelines (or select All pipelines before launch) to prebuild the full Metal pipeline archive outside the game.
+To avoid in-game pipeline stutters altogether, use Settings → Speed and memory → Prepare all (or select All pipelines before launch) to prebuild the full Metal pipeline archive outside the game.
 """
 
 @MainActor
@@ -43,7 +44,48 @@ final class Session: ObservableObject {
         // Bring the Wine prefixes' saves and controls into the saves folder before the Controls page reads them.
         if savesShared { SavesFolder.run(root: root, ["prepare"], environment: launchEnvironment) }
         savesFolder = SavesFolder.current(environment: launchEnvironment)
+        readF10()
     }
+
+    // MARK: Choices made in the game
+
+    /// What is saved with F10 (settings.ini), without the entries at default.
+    @Published private(set) var f10: [String: String] = [:]
+    /// What `clearF10` took out, for Undo.
+    @Published private(set) var f10Cleared: [String: String] = [:]
+
+    /// Only the shared saves folder is looked at: elsewhere the app does not know which file the game reads.
+    private var f10File: URL? { savesShared ? F10.file(in: savesFolder) : nil }
+
+    func readF10() {
+        let now = f10File.flatMap { try? String(contentsOf: $0, encoding: .utf8) }.map(F10.read) ?? [:]
+        if now != f10 { f10 = now }
+    }
+
+    /// Puts these choices back to default, so that the settings of the app count. Every other line of the file stays.
+    func clearF10(_ list: [F10Win]) {
+        let old = f10.filter { entry in list.contains { $0.key == entry.key } }
+        if writeF10(old.mapValues { _ in "default" }) { f10Cleared.merge(old) { _, new in new } }
+    }
+
+    func undoF10() { if writeF10(f10Cleared) { f10Cleared = [:] } }
+    func forgetF10() { f10Cleared = [:] }
+
+    private func writeF10(_ values: [String: String]) -> Bool {
+        // The game keeps its own copy of the choices while it runs.
+        guard !running, let file = f10File?.resolvingSymlinksInPath() else { return false }
+        do {
+            try F10.setting(String(contentsOf: file, encoding: .utf8), values).write(to: file, atomically: true, encoding: .utf8)
+        } catch {
+            self.error = "The choices saved in the game could not be changed.\n\n" + error.localizedDescription
+            return false
+        }
+        readF10()
+        return true
+    }
+
+    /// The saved choices that the game takes in place of these settings.
+    func f10Wins(over other: Settings? = nil) -> [F10Win] { F10.wins(f10, over: other ?? settings, in: .app) }
 
     @Published var savesFolder = SavesFolder.current()
     private var launchEnvironment: [String: String] { settings.process(root: root).environment ?? [:] }
@@ -76,6 +118,8 @@ final class Session: ObservableObject {
             error = "Your saves stay where they were.\n\n" + problem
         }
         savesFolder = SavesFolder.current(environment: launchEnvironment)
+        f10Cleared = [:]
+        readF10()
     }
 
     var checks: [(String, Bool)] {
@@ -91,8 +135,62 @@ final class Session: ObservableObject {
 
     var arm64Installed: Bool { Settings.arm64Installed(root: root) }
     var arm64CrossArch: Bool { Settings.arm64CrossArchInstalled(root: root) }
+    var arm64Outdated: Bool { Settings.arm64WineOutdated(root: root) }
 
-    var needsSetup: Bool { settings.wineArm64 ? !arm64Installed : checks.contains { !$0.1 } }
+    /// The engine under Rosetta, whichever Wine the settings name.
+    var engineReady: Bool { !engineOutdated && !checks.contains { !$0.1 } }
+    var needsSetup: Bool { settings.wineArm64 ? !arm64Installed : !engineReady }
+
+    /// The ready-built engine, or nil for one built from source.
+    var engine: EngineInfo? { EngineInfo.installed(root: root) }
+    /// A ready-built engine belongs to one version of WinMac: an update of the app brings its own.
+    var engineOutdated: Bool {
+        guard let engine, let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String else { return false }
+        return engine.version != version
+    }
+    @Published var installingEngine = false
+    @Published var benchmarking = false
+    @Published var engineFailure: String?
+
+    /// Plays a scene with the settings of the app (tools/macos/benchmark.py), which closes the game itself.
+    func startBenchmark(scene: URL, name: String) {
+        guard !running else { return }
+        if let issue = settings.problem(root: root) { error = issue; return }
+        if needsSetup { error = "Missing components. See Setup for what is left to do."; return }
+        // Apple's Python comes with the command line tools; without them this path only offers to install them.
+        let tools = Process()
+        tools.executableURL = URL(fileURLWithPath: "/usr/bin/xcode-select")
+        tools.arguments = ["-p"]
+        tools.standardOutput = FileHandle.nullDevice
+        tools.standardError = FileHandle.nullDevice
+        guard (try? tools.run()) != nil else { return }
+        tools.waitUntilExit()
+        guard tools.terminationStatus == 0 else {
+            error = "Benchmarks need Apple’s command line tools, for the Python in them. Run xcode-select --install in Terminal, then try again."
+            return
+        }
+        benchmarking = true
+        benchmarkStopped = false
+        run(settings.benchmarkProcess(root: root, scene: scene, name: name), setup: false)
+        if !running { benchmarking = false }
+    }
+
+    /// The runner closes the game when it is asked to stop, as at the end of a scene.
+    func stopBenchmark() {
+        guard benchmarking else { return }
+        benchmarkStopped = true
+        task?.interrupt()
+    }
+    private(set) var benchmarkStopped = false
+
+    /// Installs the ready-built engine (tools/macos/install-engine.sh). Its log is kept in bench-logs like setup's.
+    func installEngine(dmg: URL?, replace: Bool) {
+        guard !running else { return }
+        engineFailure = nil
+        installingEngine = true
+        run(Settings.engineProcess(root: root, dmg: dmg, replace: replace), setup: true)
+        if !running { installingEngine = false }
+    }
 
     func choose(_ kind: String) {
         let panel = NSOpenPanel()
@@ -137,7 +235,7 @@ final class Session: ObservableObject {
     func start(prepareRecent: Bool = false, prewarmMode: String? = nil) {
         guard !running else { return }
         if let issue = settings.problem(root: root) { error = issue; return }
-        if needsSetup { error = "Missing components. See System for setup instructions."; return }
+        if needsSetup { error = "Missing components. See Setup for what is left to do."; return }
         run(settings.process(root: root, prepareRecent: prepareRecent, prewarmMode: prewarmMode), setup: false)
     }
 
@@ -146,16 +244,17 @@ final class Session: ObservableObject {
         run(Settings.setupProcess(root: root, dmg: dmg), setup: true)
     }
 
-    var fsrInstalled: Bool { Settings.fsrInstalled(root: root, arm64: settings.wineArm64) }
+    /// For the Wine that plays. While the native one is chosen but not there, that is the engine's.
+    var fsrInstalled: Bool { Settings.fsrInstalled(root: root, arm64: settings.wineArm64 && arm64Installed) }
     var fsrReducedGrid: Bool { Settings.fsrReducedGrid(root: root) }
 
-    /// The optional FSR 4 upscaler, from the System page. Its log is kept in bench-logs like setup's.
+    /// The optional FSR 4 upscaler, from the Setup page. Its log is kept in bench-logs like setup's.
     func installFSR() {
         guard !running else { return }
         run(Settings.fsrProcess(root: root), setup: true)
     }
 
-    /// The optional Native ARM64 Wine runtime, from the System page. Its log is kept in bench-logs like setup's.
+    /// The optional Native ARM64 Wine runtime, from the Setup page. Its log is kept in bench-logs like setup's.
     func installARM64() {
         guard !running else { return }
         run(Settings.arm64SetupProcess(root: root, dmg: arm64Dmg ?? dmg, signedLoader: arm64Loader, profile: arm64Profile), setup: true)
@@ -181,10 +280,25 @@ final class Session: ObservableObject {
                     self.timer?.invalidate()
                     self.refresh()
                     self.running = false
+                    self.readF10()
                     self.task = nil
                     self.settingUp = false
+                    if self.benchmarking {
+                        self.benchmarking = false
+                        // The Benchmarks page shows the result, or why there is none.
+                        self.status = proc.terminationStatus == 0 ? "Benchmark finished" : "Benchmark without a score"
+                        return
+                    }
+                    if self.installingEngine {
+                        self.installingEngine = false
+                        // Said in the step itself, where the button to try again is.
+                        self.engineFailure = proc.terminationStatus == 0 ? nil
+                            : EngineProgress.failure(log: self.output) ?? "The engine could not be installed. The log says more."
+                        self.status = proc.terminationStatus == 0 ? "Engine installed" : "Engine not installed"
+                        return
+                    }
                     self.status = proc.terminationStatus == 0 ? (setup ? "Setup complete" : "Session ended") : "Exit code \(proc.terminationStatus)"
-                    if proc.terminationStatus != 0 { self.error = "WinMac stopped. See Session for details.\n\n" + String(self.output.suffix(450)) }
+                    if proc.terminationStatus != 0 { self.error = "WinMac stopped. See Log for details.\n\n" + String(self.output.suffix(450)) }
                 }
             }
             try p.run()

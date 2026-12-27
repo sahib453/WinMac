@@ -67,9 +67,12 @@ pub use clzero::translate_clear_loops;
 #[cfg(windows)]
 mod insertq;
 #[cfg(windows)]
+pub mod hot_code;
+#[cfg(windows)]
 pub mod amd_sites;
 #[cfg(windows)]
 pub use insertq::translate_insertq;
+pub mod scene;
 #[cfg(windows)]
 mod rewrite;
 #[cfg(windows)]

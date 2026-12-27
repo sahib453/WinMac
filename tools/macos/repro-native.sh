@@ -12,6 +12,7 @@ REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 fsr_stale() {
     local input
     for input in "$REPO/tools/macos/metal-bridge.sh" "$REPO/tools/macos/fsr4/build.sh" \
+                 "$REPO/tools/macos/fsr4/simd_kernels.py" "$REPO/tools/metal/fsr4"/* \
                  "$REPO/tools/metal/bridge"/dualsense*.m "$REPO/tools/metal/bridge/mod-ui.m" "$REPO/tools/metal/bridge"/*.h \
                  "$REPO/tools/metal/bridge/msc-worker.c" \
                  "$REPO/tools/metal/fg-projection/projected.h" "$REPO/tools/metal/frame-replay"/*capture.h; do
@@ -54,7 +55,7 @@ case "${WINMAC_FSR4:-0}" in
             elif [ -s "$fsr_so" ] && [ -s "$fsr_dll" ]; then
                 BRIDGE_DIR="$fsr_dir"
             else
-                echo "repro-native: FSR 4 is not installed (WinMac.app: System, FSR 4 upscaler; or sh tools/macos/fsr4/install.sh); MetalFX temporal upscales" >&2
+                echo "repro-native: FSR 4 is not installed (WinMac.app: Setup, FSR 4 upscaler; or sh tools/macos/fsr4/install.sh); MetalFX temporal upscales" >&2
             fi
         fi
         # The runtime folder install.sh built the bridge against (an install from before it noted one used the

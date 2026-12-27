@@ -56,6 +56,14 @@ rustup target add x86_64-pc-windows-gnullvm > /dev/null
 # test-wine.sh take this checkout's own target/wine-cx first.
 ALIAS="$HOME/Library/Caches/winmac-macos"
 mkdir -p "$ALIAS" "$ROOT/target"
+# This folder builds from source from here on. A ready-built engine would be started in its place, so it is set aside.
+export WINMAC_PREBUILT=0
+if [[ -f $ROOT/target/engine/engine.json ]]; then
+  aside="$ROOT/target/ready-built-$(date +%Y%m%d-%H%M%S)"
+  say "setting the ready-built engine aside in target/${aside:t}"
+  mkdir "$aside"
+  mv "$ROOT/target/engine" "$ROOT/target/wine-cx" "$aside/"
+fi
 ln -sfn "$ROOT/target" "$ALIAS/target"
 WINE_DIR="$ALIAS/target/wine-cx"
 
@@ -152,11 +160,11 @@ bridge_needs_build() {
   shift
   local input
   [[ -s $dll && -s $so ]] || return 0
-  [[ $dir != target/metal || -s $arm64 ]] || return 0
+  [[ -s $arm64 ]] || return 0
   for input in tools/macos/metal-bridge.sh tools/metal/bridge/dualsense*.m tools/metal/bridge/mod-ui.m \
                tools/metal/bridge/*.h tools/metal/bridge/msc-worker.c \
                tools/metal/fg-projection/projected.h tools/metal/frame-replay/*capture.h "$@"; do
-    [[ $input -nt $so || $input -nt $dll || ( $dir == target/metal && $input -nt $arm64 ) ]] && return 0
+    [[ $input -nt $so || $input -nt $dll || $input -nt $arm64 ]] && return 0
   done
   return 1
 }
@@ -175,12 +183,13 @@ for bridge in target/metal target/metal-speaker-trial; do
 done
 # The optional FSR 4 bridge (tools/macos/fsr4/install.sh), where it is installed: built again with the same rule.
 fsr_bridge=target/metal-fsr4/x86_64-windows/winmac_metal.dll
-if [[ -f $fsr_bridge ]] && bridge_needs_build target/metal-fsr4 tools/macos/fsr4/build.sh; then
+if [[ -f $fsr_bridge ]] && bridge_needs_build target/metal-fsr4 tools/macos/fsr4/build.sh \
+    tools/macos/fsr4/simd_kernels.py tools/metal/fsr4/*; then
   say "building the FSR 4 Metal bridge"
   sh tools/macos/fsr4/install.sh || echo "the FSR 4 bridge failed to build; MetalFX temporal upscales until sh tools/macos/fsr4/install.sh succeeds" >&2
 fi
 
-# Leave the running app intact when the player starts setup from its System page.
+# Leave the running app intact when the player starts setup from its Setup page.
 if [[ ${WINMAC_SKIP_LAUNCHER_BUILD:-0} != 1 ]]; then
   say "building the macOS launcher"
   if bash "./Build Launcher.command"; then

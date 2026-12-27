@@ -52,7 +52,8 @@ Both the Metal 3 and Metal 4 presentation paths draw the UI. If a plugin accepts
 input but its menu is invisible while host settings still appear, rebuild the
 matched bridge with this support; the initial extension omitted the Metal 4
 draw calls. No key rebinding or shader-cache reset is needed.
-It follows the host's SDR/HDR output format and converts UI colors with the host's HDR paper white.
+It follows the host's SDR/HDR output format and converts UI colors with the host's HDR paper white
+and PQ layer-white scaling.
 New buffers/textures are immutable after submission; retained Metal command buffers preserve
 old resources until outstanding frames complete. Metal 4 uses an immutable residency
 set for each UI submission and retains its resources until presentation feedback.
@@ -81,9 +82,10 @@ Plugins without the export keep their original blanket-capture behavior.
 Selective capture filters gameplay input, not host shortcuts: F7 and F11 retain
 their existing behavior, and F10/View+Menu settings are handled first.
 
-On the current main following v0.1.15 this extension raises the internal PE/Unix Metal bridge ABI from 40 to 41.
-The UI entry is 31, after upstream's HDR display entry 30. Install both halves
-and the host together. The mod extension itself does not change shader translation,
+On the v0.1.19 base this extension raises the internal PE/Unix Metal bridge ABI from 42 to 43.
+The UI entry is 32, after upstream's HDR display entry 30 and writable-memory entry 31.
+The plugin-facing UI and capture APIs are unchanged; existing plugins need no rebuild.
+Install both halves and the host together. The mod extension itself does not change shader translation,
 cache keys or game pipeline archives; an upstream WinMac update can still require new cache entries.
 The optional FSR4 and speaker bridge builds include this same source and need the matched ABI too.
 
@@ -99,7 +101,7 @@ presentation call sites and compare their output with Metal 3, including an opti
 exported plugin frame. This rendering fix applies to all Apple families; measured
 on Apple family 10 (M5 Pro) only, not a full gameplay validation on other chips.
 Set `WINMAC_TEST_BRIDGE` to a built x86_64 `winmac_metal.so` to also check initialization
-and the distinct HDR/UI calls through its real dispatch table.
+and the distinct HDR, writable-memory and UI calls through its real dispatch table.
 
 ```sh
 cargo test --locked -p winmac-hle --lib mod_ui

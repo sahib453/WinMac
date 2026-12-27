@@ -1,3 +1,4 @@
+// WinMac by sahib453 and the WinMac contributors, https://github.com/sahib453/WinMac. GPL-3.0-or-later, credit required: see NOTICE.
 //! Where a program walks a ray-tracing structure: the first step of turning
 //! such a walk into a host ray query in the translation itself, with no
 //! per-program table and no replacement source (issue #241, phase 3).
@@ -213,6 +214,38 @@ fn is_test(name: &str) -> bool {
     matches!(name, "image_bvh_intersect_ray" | "image_bvh64_intersect_ray")
 }
 
+/// Whether `inst` is a substituted host ray-query carrier: a node test whose
+/// descriptor was cleared to [`crate::gfx10::NULL`].
+fn is_query(inst: &super::Inst) -> bool {
+    is_test(inst.name())
+        && matches!(
+            &inst.fields,
+            Fields::Image { rsrc: Operand::Scalar { code, .. }, .. } if *code == crate::gfx10::NULL
+        )
+}
+
+/// The VGPRs a query carrier genuinely reads as operands: the 7 ray words
+/// (extent, origin, direction) from `addr`, plus [`SCRATCH`] for `feed`'s
+/// stepping/committing carriers. The pre-substitution node pointer and inverse
+/// direction left in `addr` are not query operands, so reads of those
+/// registers that the carrier also writes are pass-throughs.
+fn query_ray_vgprs(inst: &super::Inst) -> Vec<u8> {
+    let mut regs = Vec::new();
+    if let Fields::Image { addr, .. } = &inst.fields {
+        for a in addr {
+            if let Operand::Vector { reg, dwords } = *a {
+                regs.extend((0..dwords).map(|k| reg + k));
+            }
+        }
+    }
+    let first = 1 + usize::from(inst.name() == "image_bvh64_intersect_ray");
+    let mut named: Vec<u8> = regs.into_iter().skip(first).take(7).collect();
+    if let Reg::V(scratch) = SCRATCH {
+        named.push(scratch);
+    }
+    named
+}
+
 /// Each block's immediate dominator (block 0 its own); `usize::MAX` for a
 /// block nothing reaches. Cooper, Harvey and Kennedy's iteration over a
 /// reverse post-order.
@@ -319,8 +352,7 @@ pub fn sites(p: &Program) -> Vec<Site> {
         for (i, inst) in block.insts.iter().enumerate() {
             // A node test with no descriptor stands for a walk already
             // taken ([`substitute`]): a query, not a test.
-            let query = matches!(&inst.fields, Fields::Image { rsrc: Operand::Scalar { code, .. }, .. } if *code == crate::gfx10::NULL);
-            if is_test(inst.name()) && !query {
+            if is_test(inst.name()) && !is_query(inst) {
                 tests.push(Test {
                     block: b,
                     inst: i,
@@ -534,7 +566,11 @@ impl Flow {
                 for &(_, v) in &inst.writes {
                     made.insert(v, Made::Inst(b, i));
                 }
-                let named = super::walk::operand_vgprs(inst, p.wave64);
+                let named = if is_query(inst) {
+                    Some(query_ray_vgprs(inst))
+                } else {
+                    super::walk::operand_vgprs(inst, p.wave64)
+                };
                 let mut ops = Vec::new();
                 let mut pass = Vec::new();
                 for &(reg, v) in &inst.reads {
@@ -1121,6 +1157,8 @@ pub struct Query {
     /// stepping instruction, and `ray`, `t_min`, `results` and `replaced`
     /// say nothing.
     pub candidates: Option<Candidates>,
+    /// Dynamic `RayFlags` value from before the walk, if not fixed.
+    pub flags: Option<Value>,
 }
 
 impl Query {
@@ -1135,6 +1173,9 @@ impl Query {
         };
         self.ray.iter_mut().for_each(new);
         if let TMin::Value(v) = &mut self.t_min {
+            new(v);
+        }
+        if let Some(v) = &mut self.flags {
             new(v);
         }
         for out in &mut self.results {
@@ -1156,6 +1197,10 @@ struct Traced {
     /// value, made before the walk.
     t_min: Option<(Reg, Value)>,
     opaque: Opaque,
+    /// Dynamic `RayFlags` register when the walk decodes cull bits from a
+    /// register instead of a compile-time constant, with its value before the
+    /// walk.
+    flags: Option<(Reg, Value)>,
 }
 
 /// A candidate's initial filters can occupy several blocks: each excludes
@@ -1558,7 +1603,11 @@ fn traced(p: &Program, flow: &Flow, site: &Site, pre_at: usize, candidates: bool
         [c] if c == Cull::Front as u8 => Cull::Front,
         _ => return Err("a walk with more than one cull"),
     };
-    Ok(Traced { view, view_also, root, mask, cull, t_min, opaque })
+    let flags = flags_register(p, flow, head, body)?;
+    if flags.is_some() && cull != Cull::None {
+        return Err("a walk with both fixed and register ray flags");
+    }
+    Ok(Traced { view, view_also, root, mask, cull, t_min, opaque, flags })
 }
 
 /// `p` with the walk `site` taken out and one instruction in its place that
@@ -1765,7 +1814,8 @@ pub fn substitute(p: &Program, site: &Site) -> Result<(Program, Query), &'static
     q.phis.clear();
     q.insts = vec![carrier];
     q.exit = super::Exit::Jump(number[kept]);
-    let Traced { view, view_also, root, mask, cull, t_min, opaque } = traced(p, &flow, site, pre_at, false, None)?;
+    let Traced { view, view_also, root, mask, cull, t_min, opaque, flags } = traced(p, &flow, site, pre_at, false, None)?;
+    let flags = flags.map(|(_, v)| v);
     let t_min = match t_min {
         None => TMin::Zero,
         Some((_, v)) => TMin::Value(v),
@@ -1774,7 +1824,22 @@ pub fn substitute(p: &Program, site: &Site) -> Result<(Program, Query), &'static
         return Err("a walk whose instance mask is a register's");
     };
     let program = Program { wave64: p.wave64, blocks, inputs: p.inputs.clone(), thread_counts: p.thread_counts };
-    let query = Query { at: first.offset, ray, mask, cull, t_min, opaque, results, fields: site.fields.clone(), view, view_also, root, replaced, candidates: None };
+    let query = Query {
+        at: first.offset,
+        ray,
+        mask,
+        cull,
+        t_min,
+        opaque,
+        results,
+        fields: site.fields.clone(),
+        view,
+        view_also,
+        root,
+        replaced,
+        candidates: None,
+        flags,
+    };
     Ok((program, query))
 }
 
@@ -1794,11 +1859,12 @@ fn mask_register(p: &Program, flow: &Flow, body: &BTreeSet<usize>) -> Option<Reg
     let mut found = BTreeSet::new();
     for &b in body {
         for and in &p.blocks[b].insts {
-            if and.name() != "v_and_b32" {
-                continue;
-            }
-            let Fields::Valu(valu) = &and.fields else { continue };
-            for o in &valu.src {
+            let src: &[Operand] = match (&and.fields, and.name()) {
+                (Fields::Valu(valu), "v_and_b32") => &valu.src,
+                (Fields::Sop { src, .. }, "s_and_b32") => src,
+                _ => continue,
+            };
+            for o in src {
                 let Operand::Scalar { code, .. } = o else { continue };
                 let Some(&Made::Inst(sb, si)) = and.read(Reg::S(*code)).and_then(|v| flow.made.get(&v)) else { continue };
                 let shift = &p.blocks[sb].insts[si];
@@ -1816,6 +1882,69 @@ fn mask_register(p: &Program, flow: &Flow, body: &BTreeSet<usize>) -> Option<Reg
     let (Some(reg), None) = (found.next(), found.next()) else { return None };
     let written = body.iter().any(|&b| p.blocks[b].insts.iter().any(|i| i.write(reg).is_some()));
     (!written).then_some(reg)
+}
+
+/// The register a walk's dynamic `RayFlags` are in, where cull bits are
+/// decoded from bits 5:4 (`v_bfe_i32 dst, reg, 4, 2` feeding `v_max_i32 _, -1,
+/// dst`) rather than hardcoded.
+fn flags_register(p: &Program, flow: &Flow, head: usize, body: &BTreeSet<usize>) -> Result<Option<(Reg, Value)>, &'static str> {
+    let mut found = std::collections::BTreeMap::new();
+    for &b in body {
+        for bfe in &p.blocks[b].insts {
+            if bfe.name() != "v_bfe_i32" {
+                continue;
+            }
+            let Fields::Valu(valu) = &bfe.fields else { continue };
+            if valu.src.len() < 3 || constant(&valu.src[1]) != Some(4) || constant(&valu.src[2]) != Some(2) {
+                continue;
+            }
+            let Some(made) = bfe.writes.first().map(|w| w.1) else { continue };
+            let clamped = flow.readers.get(&made).is_some_and(|r| {
+                r.iter().any(|&(rb, ri)| {
+                    if !body.contains(&rb) {
+                        return false;
+                    }
+                    let max = &p.blocks[rb].insts[ri];
+                    let Fields::Valu(m) = &max.fields else { return false };
+                    max.name() == "v_max_i32" && m.src.iter().any(|o| constant(o) == Some(u32::MAX))
+                })
+            });
+            if !clamped {
+                continue;
+            }
+            let reg = match valu.src[0] {
+                Operand::Vector { reg, .. } => Reg::V(reg),
+                Operand::Scalar { code, .. } if code < 104 => Reg::S(code),
+                _ => return Err("a walk whose ray flags are not in a register"),
+            };
+            let Some(read_v) = bfe.read(reg) else {
+                return Err("a walk whose ray flags are not in a register");
+            };
+            let val = match word(p, flow, head, body, read_v) {
+                Word::Before(x) | Word::Carried { entry: x } => x,
+                Word::Inside => return Err("a walk whose ray flags register is written in the walk"),
+            };
+            if let Some(&prev) = found.get(&reg)
+                && prev != val
+            {
+                return Err("a walk with more than one ray flags register");
+            }
+            found.insert(reg, val);
+        }
+    }
+    let mut found = found.into_iter();
+    match (found.next(), found.next()) {
+        (None, None) => Ok(None),
+        (Some((reg, val)), None) => {
+            let written = body.iter().any(|&b| p.blocks[b].insts.iter().any(|i| i.write(reg).is_some()));
+            if written {
+                Err("a walk whose ray flags register is written in the walk")
+            } else {
+                Ok(Some((reg, val)))
+            }
+        }
+        _ => Err("a walk with more than one ray flags register"),
+    }
 }
 
 /// The instance masks the loop `body` tests: each a query's
@@ -2551,4 +2680,126 @@ fn node_reads(
         }
     }
     Some(fields.into_iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gfx10::{self, Fields, Operand};
+    use crate::ir::{Block, Exit, Inst};
+
+    #[test]
+    fn query_carrier_treats_pointer_slot_as_passthrough_not_operand() {
+        // Synthetic `image_bvh_intersect_ray` with v4 as node pointer and v5..v11 as ray.
+        let words: [u32; 6] = [0xF198_9F07, 0x0003_3E04, 0x3305_3128, 0x3532_301D, 0x0000_3736, 0xBF81_0000];
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let machine = gfx10::decode(&bytes).unwrap().into_iter().next().unwrap();
+        let mut fields = machine.fields(false);
+        if let Fields::Image { addr, rsrc, .. } = &mut fields {
+            *addr = (4u8..15u8).map(|reg| Operand::Vector { reg, dwords: 1 }).collect();
+            *rsrc = Operand::Scalar { code: gfx10::NULL, dwords: 4 };
+        } else {
+            panic!("expected image fields");
+        }
+        let carrier = Inst {
+            machine,
+            fields,
+            reads: vec![(Reg::V(4), Value(1)), (Reg::V(5), Value(3))],
+            writes: vec![(Reg::V(4), Value(2)), (Reg::V(5), Value(4))],
+        };
+        assert!(is_query(&carrier));
+        let p = Program {
+            wave64: false,
+            blocks: vec![Block { offset: 0, preds: Vec::new(), phis: Vec::new(), insts: vec![carrier], exit: Exit::End }],
+            inputs: vec![(Reg::V(4), Value(1)), (Reg::V(5), Value(3))],
+            thread_counts: false,
+        };
+        let flow = Flow::of(&p);
+        assert!(flow.passes[&(0, 0)].contains(&(Value(1), Value(2))));
+        assert!(!flow.operands[&(0, 0)].contains(&Value(1)));
+        assert!(flow.operands[&(0, 0)].contains(&Value(3)));
+        assert!(!flow.passes[&(0, 0)].contains(&(Value(3), Value(4))));
+    }
+
+    #[test]
+    fn flags_register_reads_unwritten_bfe_max_pattern() {
+        // Synthetic `v_bfe_i32 v10, v3, 4, 2` -> `v_max_i32 v10, -1, v10`.
+        let bfe_bytes: Vec<u8> = [0xD549_000A_u32, 0x0209_0903, 0xBF81_0000].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let max_bytes: Vec<u8> = [0x2414_14C1_u32, 0xBF81_0000].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let bfe_m = gfx10::decode(&bfe_bytes).unwrap().into_iter().next().unwrap();
+        let max_m = gfx10::decode(&max_bytes).unwrap().into_iter().next().unwrap();
+        let mut bfe_f = bfe_m.fields(false);
+        if let Fields::Valu(v) = &mut bfe_f {
+            v.src = vec![Operand::Vector { reg: 3, dwords: 1 }, Operand::Const(132), Operand::Const(130)];
+        }
+        let mut max_f = max_m.fields(false);
+        if let Fields::Valu(v) = &mut max_f {
+            v.src = vec![Operand::Const(193), Operand::Vector { reg: 10, dwords: 1 }];
+        }
+        let bfe = Inst {
+            machine: bfe_m.clone(),
+            fields: bfe_f.clone(),
+            reads: vec![(Reg::V(3), Value(1))],
+            writes: vec![(Reg::V(10), Value(2))],
+        };
+        let max = Inst {
+            machine: max_m.clone(),
+            fields: max_f.clone(),
+            reads: vec![(Reg::V(10), Value(2))],
+            writes: vec![(Reg::V(10), Value(3))],
+        };
+        let body: BTreeSet<usize> = [0].into_iter().collect();
+        let p = Program {
+            wave64: false,
+            blocks: vec![Block { offset: 0, preds: Vec::new(), phis: Vec::new(), insts: vec![bfe, max], exit: Exit::End }],
+            inputs: vec![(Reg::V(3), Value(1))],
+            thread_counts: false,
+        };
+        let flow = Flow::of(&p);
+        assert_eq!(flags_register(&p, &flow, 0, &body), Ok(Some((Reg::V(3), Value(1)))));
+
+        // Writing v3 inside the walk must be rejected.
+        let mut p_written = p.clone();
+        p_written.blocks[0].insts.push(Inst {
+            machine: max_m,
+            fields: max_f,
+            reads: vec![(Reg::V(3), Value(1))],
+            writes: vec![(Reg::V(3), Value(4))],
+        });
+        let flow_written = Flow::of(&p_written);
+        assert_eq!(
+            flags_register(&p_written, &flow_written, 0, &body),
+            Err("a walk whose ray flags register is written in the walk")
+        );
+    }
+
+    #[test]
+    fn mask_register_reads_scalar_s_and_pattern() {
+        // Synthetic `s_lshl_b32 s3, s70, 24; s_and_b32 s3, s48, s3`.
+        let lshl_bytes: Vec<u8> = [0x8F03_9846_u32, 0xBF81_0000].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let and_bytes: Vec<u8> = [0x8703_0330_u32, 0xBF81_0000].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let lshl_m = gfx10::decode(&lshl_bytes).unwrap().into_iter().next().unwrap();
+        let and_m = gfx10::decode(&and_bytes).unwrap().into_iter().next().unwrap();
+        let lshl = Inst {
+            machine: lshl_m.clone(),
+            fields: lshl_m.fields(false),
+            reads: vec![(Reg::S(70), Value(1))],
+            writes: vec![(Reg::S(3), Value(2))],
+        };
+        let and = Inst {
+            machine: and_m.clone(),
+            fields: and_m.fields(false),
+            reads: vec![(Reg::S(48), Value(3)), (Reg::S(3), Value(2))],
+            writes: vec![(Reg::S(3), Value(4))],
+        };
+        let body: BTreeSet<usize> = [0].into_iter().collect();
+        let p = Program {
+            wave64: false,
+            blocks: vec![Block { offset: 0, preds: Vec::new(), phis: Vec::new(), insts: vec![lshl, and], exit: Exit::End }],
+            inputs: vec![(Reg::S(70), Value(1)), (Reg::S(48), Value(3))],
+            thread_counts: false,
+        };
+        let flow = Flow::of(&p);
+        assert_eq!(mask_register(&p, &flow, &body), Some(Reg::S(70)));
+    }
 }

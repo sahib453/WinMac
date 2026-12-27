@@ -30,6 +30,9 @@ pub(crate) mod texture;
 // `WINMAC_WIRE_OVERLAY`: overhead wires drawn again at output resolution after the upscale.
 #[cfg(windows)]
 pub(crate) mod wire_overlay;
+// `WINMAC_RAIN_LAYER`: falling rain goes over the picture after the upscale.
+#[cfg(windows)]
+pub(crate) mod rain_layer;
 #[cfg(all(test, windows))]
 mod tests;
 
@@ -153,6 +156,23 @@ pub(crate) fn hdr_display() -> Option<DisplayArgs> {
     // SAFETY: the entry's struct.
     unsafe { metal()?.bridge.call(Call::HdrDisplay, &mut a) };
     Some(a)
+}
+
+/// Gives the bridge what the settings ask of the HDR10 picture. It is kept there, so any thread may.
+#[cfg(windows)]
+pub(crate) fn hdr_tell() {
+    if let Some(m) = metal() {
+        tell_hdr(&m.bridge);
+    }
+}
+
+#[cfg(windows)]
+fn tell_hdr(bridge: &bridge::Bridge) {
+    for (option, value) in crate::hdr::take() {
+        let mut args = DisplayArgs { on: option + 1, max_nits: f64::from(value), ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { bridge.call(Call::HdrDisplay, &mut args) };
+    }
 }
 
 /// Words the library writes: the last serial the GPU finished, and how many
@@ -292,6 +312,9 @@ fn make() -> Result<Metal, String> {
     if init.ok == 0 {
         return Err(bridge::text(&init.err));
     }
+    // Before the window has its layer, which is made for HDR10 or not.
+    #[cfg(windows)]
+    tell_hdr(&bridge);
     // The cost of one call into the library, for the rule of one call per
     // submission, present or batch and never one per draw.
     let calls = 10_000u32;
@@ -1020,6 +1043,7 @@ impl Metal {
             unsafe { self.bridge.call(Call::Panel, &mut args) };
             crate::live::answered(slot, args.value, args.ok != 0);
         }
+        tell_hdr(&self.bridge);
         for change in crate::overlay::mac::changes(size.0 as u32, size.1 as u32) {
             let mut args = match &change.picture {
                 Some((width, height, pixels, inset)) => PanelArgs {
@@ -1061,7 +1085,7 @@ impl Metal {
     }
 
     pub(crate) fn mod_ui(&self, args: &mut crate::mod_ui::Args) {
-        // SAFETY: entry 31 consumes the versioned UI structs synchronously.
+        // SAFETY: entry 32 consumes the versioned UI structs synchronously.
         unsafe { self.bridge.call(Call::ModUi, args) };
     }
 
@@ -1134,7 +1158,7 @@ impl Metal {
         }
         HAS_LAYER.store(true, Ordering::Release);
         // The settings menu's panel and what it changed, ahead of the present that shows them.
-        if crate::overlay::mac::wanted() || crate::live::pending() {
+        if crate::overlay::mac::wanted() || crate::live::pending() || crate::hdr::pending() {
             self.panels(p.size);
         }
         // `WINMAC_METAL_RT`: its counters' line, once a second.

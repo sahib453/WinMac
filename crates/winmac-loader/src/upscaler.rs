@@ -287,7 +287,7 @@ pub fn clamp_series_x_ffx_scale(scale: f32, output: Option<(u32, u32)>) -> (f32,
 /// Without a scale override, the title's Series X FidelityFX branch leaves
 /// render scale at `1.0` (`3840x2160 -> 3840x2160`), which asserts during
 /// init. Maps `WINMAC_UPSCALER_MODE` (`quality` -> `0.67`, `balanced` ->
-/// `0.58`, `performance` -> `0.50`, or `<50..=99>%`), clamping to
+/// `0.58`, `performance` -> `0.50`, or `<44..=99>%`), clamping to
 /// [`MAX_SERIES_X_FFX_RENDER`] and defaulting to `0.67` when unset or
 /// unrecognized.
 pub fn series_x_ffx_default_scale(mode_spec: Option<&str>, output: Option<(u32, u32)>) -> (f32, (u32, u32)) {
@@ -299,7 +299,7 @@ pub fn series_x_ffx_default_scale(mode_spec: Option<&str>, output: Option<(u32, 
         other => other
             .strip_suffix('%')
             .and_then(|n| n.trim().parse::<u32>().ok())
-            .filter(|&p| (50..=99).contains(&p))
+            .filter(|&p| (44..=99).contains(&p))
             .map(|p| p as f32 / 100.0)
             .unwrap_or(0.67),
     };
@@ -656,11 +656,13 @@ mod tests {
         assert_eq!(at("quality", (2304, 1440)), (1552, 970));
         assert_eq!(at("quality", (2560, 1440)), (1728, 972));
         assert_eq!(at("quality", (1920, 1080)), (1280, 720));
+        assert_eq!(at("44%", (2304, 1440)), (1008, 630));
+        assert_eq!(series_x_ffx_default_scale(Some("43%"), Some((2304, 1440))), series_x_ffx_default_scale(Some("quality"), Some((2304, 1440))));
         assert_eq!(at("balanced", (2560, 1440)), (1472, 828));
         assert_eq!(at("balanced", (1728, 1080)), (1008, 630));
         assert_eq!(at("balanced", (1920, 1080)), (1120, 630));
         for out in [(1920, 1080), (1728, 1080), (2304, 1440), (2560, 1440), (3440, 1440), (3840, 2160)] {
-            for mode in ["quality", "balanced", "performance", "50%", "55%", "62%", "71%", "88%", "99%"] {
+            for mode in ["quality", "balanced", "performance", "44%", "47%", "50%", "55%", "62%", "71%", "88%", "99%"] {
                 let (w, h) = at(mode, out);
                 assert_eq!((w % 16, h % 2), (0, 0), "{mode} at {out:?} gave {w}x{h}");
                 assert_ne!(h % 64, 0, "{mode} at {out:?} gave {w}x{h}");

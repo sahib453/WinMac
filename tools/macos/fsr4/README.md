@@ -22,7 +22,7 @@ outside the adapter; frame generation stays MetalFX's.
 sh tools/macos/fsr4/install.sh
 ```
 
-In WinMac.app the same is **System → FSR 4 upscaler → Install FSR 4**, offered
+In WinMac.app the same is **Setup → FSR 4 upscaler → Install FSR 4**, offered
 once WinMac itself is set up. **Skip for now** puts it off; the panel keeps an
 **Install** button, and **Reinstall** once it is there.
 
@@ -80,7 +80,7 @@ the bridge it says so and MetalFX temporal upscales as before. An explicit
 `BRIDGE_DIR` or `WINMAC_METAL_DLL` still wins.
 
 WinMac.app asks for FSR 4 Lite by default on every Apple Silicon Mac, so it is
-used as soon as it is installed; **Graphics → Upscaler** lists the modes below
+used as soon as it is installed; **Settings → Upscaler** lists the modes below
 and the MetalFX choices. M1 to M4 run it on the port's slower kernels, so it
 costs more GPU time there than on M5, and the launcher says so: choose MetalFX
 temporal on that menu if the frame rate matters more. If FSR 4 cannot start,
@@ -89,8 +89,8 @@ MetalFX temporal upscales.
 FSR 4 takes MetalFX temporal's place on the title's own FidelityFX upscale,
 with the same color, depth, motion and jitter, at whatever render size is set
 (`WINMAC_UPSCALER_MODE`; Balanced by default). The graphs are for 1920 × 1080
-output; the Lite model also gets its 2160 tier, for outputs above that (the
-Series X profile at 2560 × 1440 with `WINMAC_UPSCALER=metalfx`: seen running on
+output; the Lite model also gets its 2160 tier, for outputs above that (2304 × 1440
+on either console profile; the Series X profile at 2560 × 1440 with `WINMAC_UPSCALER=metalfx`: seen running on
 an M5 Pro, Apple family 10, at 1484 × 834 to 2560 × 1440; the full models fall
 back to MetalFX temporal there). A run that uses it logs `winmac_metal: first FSR 4 frame encoded
 <render size> -> 1920x1080`; a frame the adapter refuses logs
@@ -116,9 +116,11 @@ port's other profiles (Lite Lossy, Lossy 2) need weights it downloads
 separately and are not set up.
 
 With the v4.7 release all seven pass `smoke.sh` on that Mac (1280 × 720 to
-1920 × 1080, synthetic frames). **None of them has been run in the game with
-v4.7 yet**, on any Mac, and the simdgroup kernels of M1 to M4 have not been
-run with it at all. The reduced grid is lossy and the port calls it a beta:
+1920 × 1080, synthetic frames), and on a 24 GB M4 Pro (Apple family 9) with the
+simdgroup kernels. In the game only `full` has been run with v4.7, on that M4
+Pro at 1280 × 720 to 1920 × 1080, with no fallback and no GPU error. **The
+others have not been run in the game with v4.7 yet.** The reduced grid is lossy
+and the port calls it a beta:
 it runs the network on fewer cells than the picture has (1400 × 784 for Lite
 and 1280 × 720 for the full model at 1920 × 1080) and never skips a frame
 here. The port measured 1.75 ms a frame for it against 2.14 ms for Lite on an
@@ -131,6 +133,35 @@ What Lite does to the picture, from play on that Mac at Balanced: overhead
 wires stay whole while the camera moves, where MetalFX temporal breaks them
 into dashes (each 1120 × 624 frame holds well under half of a wire). It draws
 them thinner than MetalFX does.
+
+### The simdgroup kernels of M3 and M4
+
+M1 to M4 run the network on simdgroup matrices instead of MPP. With the v4.7
+release `build.sh` puts WinMac's version of those kernels
+(`tools/metal/fsr4/simd_kernels.metal`) into the bridge beside the port's file,
+and M3 and M4 (Apple family 9) run it. It differs in two ways:
+
+* A matrix block is read through two pointers a lane, one for each of the two
+  elements it owns, plus a constant offset. `simdgroup_load` works out the full
+  address again for every block.
+* The rounding after each layer (add the bias and the residual, shift, round
+  half to even, clamp to INT8) runs in float: at 1536 and above half floats are
+  one apart, so the conversion to half is the rounding. `simd_epilogue.h` proves
+  for every output column of the weights in use that all sums stay exact, and a
+  GPU self-test covers every shift in use. A pass that fails either keeps the
+  port's integer rounding.
+
+The output is the same byte for byte: every layer of every frame of the test
+sequence was compared against the port's kernels with 4.1.1 (fast, exact and
+lossy) and 4.1.2 Lite. Measured on an M4 Pro with 16 GPU cores only (Apple
+family 9), 1280 × 720 to 1920 × 1080, GPU time of one upscale: `full` 5.89 to
+5.05 ms, `full-exact` 6.41 to 5.60 ms, `lite` 3.05 to 2.81 ms, `full-lossy`
+unchanged. In the game with `full` (standing still, three runs each) a frame
+took 45.0 ms with the port's kernels and 43.6 ms with these. Families 7 and 8
+(M1, M2) have not been measured and keep the port's kernels;
+`WINMAC_FSR4_KERNELS=winmac` tries these there, `=port` runs the port's own on
+any of them. A run logs
+`FSR simd kernels: WinMac's` with the number of layers that round in float.
 
 The pikandchute crossover-v4.8 port, which `build.sh` also recognises, and a
 Series X route to this path are not set up here.
@@ -199,8 +230,9 @@ initializes the destination to NaNs before each dispatch.
 With the port's v3.2 release, the first five modes also pass it on an Apple M3
 Max with the simdgroup kernels.
 There, 1120×624 to 1920×1080 took 2.1 ms of GPU time a frame with Lite and 3.9
-to 4.3 ms with the full models, against 0.4 ms for MetalFX temporal. M1, M2 and
-M4 have not been run; expect more on chips with fewer GPU cores.
+to 4.3 ms with the full models, against 0.4 ms for MetalFX temporal. With the
+v4.7 release all seven modes pass it on an M4 Pro with WinMac's simdgroup
+kernels. M1 and M2 have not been run; expect more on chips with fewer GPU cores.
 Deliberately invalid requests log fallback messages. A successful run ends in
 `PASS`. The functional test establishes neither in-game routing nor a speedup.
 

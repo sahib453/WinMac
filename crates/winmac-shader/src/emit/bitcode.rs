@@ -219,6 +219,59 @@ enum MdDef {
     Node(Vec<Option<Md>>),
 }
 
+/// One hand-over between the host waves of a thread group, as `lower::exchange` wrote it: every thread stores to slots,
+/// the group meets at a barrier, and every thread loads. Its barriers keep every other access to its slots apart from
+/// its own, so it can go as a whole ([`opt::MEET`]).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Meeting {
+    /// Its instructions: the stores to the slots, the group barriers, and the loads.
+    pub stores: Vec<u32>,
+    pub barriers: Vec<u32>,
+    pub loads: Vec<u32>,
+    /// What it decides, if that is a skip.
+    pub skip: Option<Skip>,
+    /// What it reads of the console wave's first lane, if it is there for that.
+    pub first: Option<First>,
+}
+
+/// The value the first lane of the console wave with its EXEC bit set holds.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct First {
+    /// What the hand-over gives for it.
+    pub value: V,
+    /// What this thread holds itself.
+    pub own: V,
+    /// This thread's EXEC bit.
+    pub bit: V,
+}
+
+/// A branch every thread of a group takes alike.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Skip {
+    /// The block that branches.
+    pub block: usize,
+    /// What it branches on: what the group decided.
+    pub group: V,
+    /// What this thread would branch on by itself.
+    pub own: V,
+    /// How the group decides.
+    pub by: Votes,
+}
+
+/// How a group decides on one way for all its threads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Votes {
+    /// It holds if it does for some thread; a thread for which it does not does nothing on that way (`emit::walk`, group
+    /// skips: checked there).
+    Idle,
+    /// It holds if it does for some thread.
+    Any,
+    /// It holds if it does for every thread.
+    All,
+    /// It holds if it does for the first thread.
+    First,
+}
+
 #[derive(Default)]
 pub(crate) struct Module {
     types: Vec<TypeDef>,
@@ -248,9 +301,44 @@ pub(crate) struct Module {
     /// writes them between frames and no shader stores into what is loaded through these handles, so a load
     /// through one reads the same wherever it stands ([`opt::TABLES`]).
     pub host_tables: Vec<V>,
+    /// The hand-overs between the halves of the console's waves ([`Module::met`]).
+    pub meetings: Vec<Meeting>,
+    /// Loads of what one lane of the reader's console wave handed over, and that lane's number: every lane of the wave
+    /// that asks for the same one loads the same slot.
+    pub lane_reads: Vec<(V, V)>,
+    /// Whether the thread group is one console wave, so that what a wave's lanes hold alike all its threads do.
+    pub one_wave: bool,
 }
 
 impl Module {
+    /// How many instructions there are: where the next one made will be, for [`Module::met`].
+    pub fn made(&self) -> u32 {
+        self.insts.len() as u32
+    }
+
+    /// Notes the stores to, and loads from, group-shared memory and the barriers made since `from` ([`Module::made`]) as
+    /// one hand-over.
+    pub fn met(&mut self, from: u32, skip: Option<Skip>) {
+        let barrier = self.func_ids.get("dx.op.barrier").copied();
+        let mut met = Meeting { skip, ..Meeting::default() };
+        for i in from..self.made() {
+            match &self.insts[i as usize].op {
+                Op::Store(..) => met.stores.push(i),
+                Op::Load(_) => met.loads.push(i),
+                Op::Call(f, _) if Some(*f) == barrier => met.barriers.push(i),
+                _ => {}
+            }
+        }
+        self.meetings.push(met);
+    }
+
+    /// Notes what the hand-over noted last is for ([`Meeting::first`]).
+    pub fn met_for_first(&mut self, first: First) {
+        if let Some(met) = self.meetings.last_mut() {
+            met.first = Some(first);
+        }
+    }
+
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);
@@ -334,6 +422,17 @@ impl Module {
             })
             .collect();
         self.constant(ty, Const::Aggregate(ids))
+    }
+
+    /// The [`Module::fast_math_flags`] of a float operation on `a` and `b`: none beside a constant that is infinite or
+    /// no number. Programs multiply by infinity for a hard limit (saturated: 1 above zero, else 0), and Metal's compiler
+    /// takes a fast operation with infinity as undefined, so the limit was lost (8cb27ccf2d50c606).
+    fn float_flags(&self, a: V, b: V) -> u64 {
+        let endless = |v: V| match v {
+            V::Const(i) => matches!(self.consts[i as usize].1, Const::Float(x) if x & 0x7F80_0000 == 0x7F80_0000),
+            _ => false,
+        };
+        if endless(a) || endless(b) { 0 } else { self.fast_math_flags }
     }
 
     /// The value of an integer constant; `None` for anything else.
@@ -1759,8 +1858,9 @@ impl Module {
                 match &inst.op {
                     Op::Bin(op, a, b) => {
                         let is_fp = matches!(self.types[inst.ty.0 as usize], TypeDef::Float | TypeDef::Half);
-                        if is_fp && self.fast_math_flags != 0 {
-                            w.record(2, &[rel(*a), rel(*b), *op as u64, self.fast_math_flags]);
+                        let flags = if is_fp { self.float_flags(*a, *b) } else { 0 };
+                        if flags != 0 {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, flags]);
                         } else {
                             w.record(2, &[rel(*a), rel(*b), *op as u64]);
                         }
@@ -2165,6 +2265,19 @@ mod tests {
         assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 1);
         assert_eq!(signed(-3), 7);
         assert_eq!(signed(2), 4);
+    }
+
+    #[test]
+    fn an_operation_with_infinity_is_not_fast() {
+        let mut m = Module { fast_math_flags: 0x19, ..Default::default() };
+        let [one, inf, less, nan] = [1.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN].map(|x| m.f32(x.to_bits()));
+        assert_eq!(m.float_flags(one, one), 0x19);
+        for v in [inf, less, nan] {
+            assert_eq!([m.float_flags(v, one), m.float_flags(one, v)], [0, 0]);
+        }
+        // A whole number with the same bits is none.
+        let whole = m.i32(0x7F80_0000);
+        assert_eq!(m.float_flags(whole, one), 0x19);
     }
 
     /// A structured shader's shape: `stages` if/else diamonds in a row, each

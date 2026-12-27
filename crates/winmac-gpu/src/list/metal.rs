@@ -229,14 +229,16 @@ pub(crate) struct Segment {
     /// `WINMAC_METAL_RT`: the Metal structures and layer buffers its build and view commands
     /// name, kept alive until it finishes on the GPU.
     structures: Vec<crate::metal::rt::Kept>,
+    /// `(twin_ptr, rt::top_gen(), twin.structure_epoch())` last refreshed for heap-indexed RTAS slots.
+    heap_structures_epoch: Option<(usize, u64, u64)>,
     /// The wraps and spans its commands name, kept alive while it lives.
     pub(crate) pins: crate::metal::memory::Pins,
     /// `memory::move_epoch()` captured before the first command in this segment
     /// was recorded (0: no commands yet). When unchanged at submission and
     /// `!pins.had_miss`, no title address in `stream` could have moved.
     pub(crate) move_epoch: u64,
-    /// `WINMAC_WIRE_OVERLAY`: it draws wire coverage, into targets of this size.
-    pub(crate) wire_cover: Option<[u32; 2]>,
+    /// `WINMAC_WIRE_OVERLAY`: it draws wire coverage, into these targets.
+    pub(crate) wire_cover: Option<crate::metal::wire_overlay::Cover>,
     /// `WINMAC_WIRE_OVERLAY`: it ends with an upscale; the frame's wire coverage darkens its output.
     pub(crate) wire_resolve: Option<crate::metal::wire_overlay::Target>,
 }
@@ -395,6 +397,8 @@ pub(crate) struct Recording {
     /// The root views the last [`Recording::arguments`] put in its bytes.
     arg_fixes: ArgFixes,
     pipeline: usize,
+    /// Where the list is in a row of the wind's steps (`crate::wind_steps`).
+    wind_row: crate::wind_steps::Row,
     /// Graphics (0) and compute (1) root arguments.
     roots: [Vec<Root>; 2],
     /// The view and sampler heaps.
@@ -411,11 +415,16 @@ pub(crate) struct Recording {
     stage_args: Vec<(RenderStage, Vec<u8>, ArgFixes)>,
     /// `WINMAC_WIRE_OVERLAY`: the open pass's wire draws, drawn again when it ends.
     pass_wires: Vec<crate::metal::wire_overlay::Capture>,
+    /// `WINMAC_RAIN_LAYER`: the open pass's raindrops, and its size, depth and stencil, as they stand after it.
+    pass_rain: Vec<crate::metal::wire_overlay::Capture>,
+    pass_shape: crate::metal::rain_layer::Shape,
     colors: Vec<Option<RtvRecord>>,
     depth: Option<RtvRecord>,
     viewports: Vec<[f32; 6]>,
     scissors: Vec<[u32; 4]>,
     topology: u32,
+    /// Whether a program drawn with in the open pass may write title memory.
+    pass_writes: bool,
     blend: [f32; 4],
     stencil: u32,
     index: Option<(u64, u32, u32)>,
@@ -460,6 +469,7 @@ impl Default for Recording {
             current: Segment::default(),
             arg_fixes: ArgFixes::default(),
             pipeline: 0,
+            wind_row: Default::default(),
             roots: [Vec::new(), Vec::new()],
             heaps: [0; 2],
             heap_spans: [None; 2],
@@ -469,11 +479,14 @@ impl Default for Recording {
             arg_places: Vec::new(),
             stage_args: Vec::new(),
             pass_wires: Vec::new(),
+            pass_rain: Vec::new(),
+            pass_shape: Default::default(),
             colors: Vec::new(),
             depth: None,
             viewports: Vec::new(),
             scissors: Vec::new(),
             topology: 0,
+            pass_writes: false,
             blend: [1.0; 4],
             stencil: 0,
             index: None,
@@ -693,13 +706,21 @@ impl Recording {
 
     fn end_pass(&mut self) {
         if self.pass.take().is_some() {
-            self.current.stream.end_pass();
+            if std::mem::take(&mut self.pass_writes) {
+                self.current.stream.end_pass_written();
+            } else {
+                self.current.stream.end_pass();
+            }
             self.reset_pass_state();
+            if !self.pass_rain.is_empty() {
+                let drops = std::mem::take(&mut self.pass_rain);
+                crate::metal::rain_layer::draw(&mut self.current.stream, &drops, self.pass_shape);
+            }
             // `WINMAC_WIRE_OVERLAY`: the pass's wires, while what their draws read is still theirs.
             if !self.pass_wires.is_empty() {
                 let wires = std::mem::take(&mut self.pass_wires);
-                if let Some(size) = crate::metal::wire_overlay::cover(&mut self.current.stream, &wires) {
-                    self.current.wire_cover = Some(size);
+                if let Some(cover) = crate::metal::wire_overlay::cover(&mut self.current.stream, &wires) {
+                    self.current.wire_cover = Some(self.current.wire_cover.map_or(cover, |first| first.joined(cover)));
                 }
             }
         }
@@ -919,6 +940,29 @@ impl Recording {
         }
     }
 
+    /// Refreshes active bindless `ResourceDescriptorHeap` RTAS entries in the
+    /// bound view heap's twin before dispatching a heap-indexed ray-query shader.
+    fn refresh_heap_structures(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
+        if !p.heap_ray_queries {
+            return;
+        }
+        if p.heap_only_rtas && crate::mac_switches::ray_queries() {
+            if let Some((shader, _)) = p.stages.first() {
+                crate::metal::rt::heap_query_bound(&shader.hash);
+            }
+        }
+        let Some(twin) = self.view_twin() else { return };
+        if !twin.has_structures() {
+            return;
+        }
+        let epoch = (std::ptr::from_ref(twin) as usize, crate::metal::rt::top_gen(), twin.structure_epoch());
+        if self.current.heap_structures_epoch == Some(epoch) {
+            return;
+        }
+        twin.refresh_structures(&mut self.current.structures);
+        self.current.heap_structures_epoch = Some(epoch);
+    }
+
     /// The view and sampler heaps' Metal twins; with no view heap bound,
     /// ours (for title memory).
     #[inline]
@@ -975,9 +1019,17 @@ impl Recording {
         let (shader, visibility) = &p.stages[stage];
         let Some(translated) = shader.translated() else { return false };
         let t = &translated.host;
-        // `WINMAC_METAL_RT=only`: a program that walks the console's structures, with no replacement taken (a
-        // replacement that traces declares its structure slots), has nothing to walk: dropped and counted.
-        if compute && crate::mac_switches::metal_rt_only() && walks_cached(&shader.hash) && !t.root_srvs.iter().any(|s| crate::shader_replace::structure_view(t, *s).is_some()) {
+        // `WINMAC_METAL_RT=only`: a program that walks the console's structures, with no replacement or
+        // translated host ray query (table-bound structure slot or bindless heap query), has nothing to
+        // walk: dropped and counted.
+        let has_table_structure = t.root_srvs.iter().any(|s| crate::shader_replace::structure_view(t, *s).is_some());
+        if drop_unreplaced_walk(
+            compute,
+            crate::mac_switches::metal_rt_only(),
+            walks_cached(&shader.hash),
+            has_table_structure,
+            p.heap_ray_queries,
+        ) {
             crate::metal::rt::walk_dropped(&shader.hash);
             return false;
         }
@@ -1400,23 +1452,34 @@ impl Recording {
         })
     }
 
+    fn targetless(&self) -> bool {
+        self.colors.iter().all(|c| c.is_none()) && self.depth.is_none()
+    }
+
+    /// The size of a pass with no target: as large as the draw's viewport. (0, 0): not known.
+    fn no_target_size(&self) -> (u32, u32) {
+        self.viewports
+            .first()
+            .map(|v| ((v[0] + v[2]).ceil().clamp(0.0, 16384.0) as u32, (v[1] + v[3]).ceil().clamp(0.0, 16384.0) as u32))
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .or_else(|| {
+                self.scissors
+                    .first()
+                    .map(|s| ((s[0] + s[2]).min(16384), (s[1] + s[3]).min(16384)))
+                    .filter(|&(w, h)| w > 0 && h > 0)
+            })
+            .unwrap_or((0, 0))
+    }
+
+    /// How many layers a pass with no target of `size` has: a grid (a pixel for 32x32 of the picture) those its geometry
+    /// program writes ([`crate::pipeline::metal::grid_layers`]).
+    fn no_target_layers(size: (u32, u32)) -> u32 {
+        if size.0 <= 256 && size.1 <= 256 { crate::pipeline::metal::grid_layers() } else { 1 }
+    }
+
     /// Opens the render pass the targets need, unless it is open.
     fn pass(&mut self) -> bool {
-        let mut no_target_size = (0, 0);
-        if self.colors.iter().all(|c| c.is_none()) && self.depth.is_none() {
-            no_target_size = self
-                .viewports
-                .first()
-                .map(|v| ((v[0] + v[2]).ceil().clamp(0.0, 16384.0) as u32, (v[1] + v[3]).ceil().clamp(0.0, 16384.0) as u32))
-                .filter(|&(w, h)| w > 0 && h > 0)
-                .or_else(|| {
-                    self.scissors
-                        .first()
-                        .map(|s| ((s[0] + s[2]).min(16384), (s[1] + s[3]).min(16384)))
-                        .filter(|&(w, h)| w > 0 && h > 0)
-                })
-                .unwrap_or((0, 0));
-        }
+        let no_target_size = if self.targetless() { self.no_target_size() } else { (0, 0) };
         let key = PassKey {
             colors: std::array::from_fn(|i| self.colors.get(i).copied().flatten().map(|r| r.key())),
             depth: self.depth.map(|r| r.key()),
@@ -1580,7 +1643,7 @@ impl Recording {
             }
             size = no_target_size;
             colors.clear();
-            layers = 1;
+            layers = Self::no_target_layers(size);
         }
         self.current.stream.pass(
             &colors,
@@ -1592,6 +1655,12 @@ impl Recording {
         );
         self.pass = Some(key);
         self.pass_wires.clear();
+        self.pass_rain.clear();
+        self.pass_shape = crate::metal::rain_layer::Shape {
+            size: [size.0, size.1],
+            depth: depth.as_ref().map(|&(d, ..)| Attachment { load: 0, ..d }),
+            stencil: depth.as_ref().and_then(|&(_, _, s)| s).map(|(s, _)| Attachment { load: 0, ..s }),
+        };
         self.reset_pass_state();
         true
     }
@@ -1603,21 +1672,31 @@ impl Recording {
 
     /// `WINMAC_WIRE_OVERLAY`: keeps a wire draw of `p` (its non-fragment arguments as just bound, and the draw
     /// `emit` records), to be drawn again when the pass ends. The draw itself stays in the
-    /// G-buffer. Call right after `bind_draw`.
-    fn capture_wire(&mut self, p: &'static crate::pipeline::metal::MetalPipeline, emit: &dyn Fn(&mut crate::metal::Stream)) {
-        if !p.raster.scene_wire || !crate::metal::wire_overlay::on() || !p.has_wire_overlay() || self.pass_wires.len() >= crate::metal::wire_overlay::MOST {
+    /// G-buffer, unless this says true (`WINMAC_WIRE_OVERLAY_ONCE`): then the caller leaves it out. Call right after
+    /// `bind_draw`.
+    fn capture_wire(&mut self, p: &'static crate::pipeline::metal::MetalPipeline, emit: &dyn Fn(&mut crate::metal::Stream)) -> bool {
+        let kept = self.pass_wires.len();
+        self.keep_draw(p, emit, false);
+        self.pass_wires.len() > kept && p.wire_overlay().is_some() && crate::metal::wire_overlay::alone(&self.viewports)
+    }
+
+    /// [`Recording::capture_wire`], or with `layer` a draw of raindrops for `WINMAC_RAIN_LAYER`, which is not in the scene then.
+    fn keep_draw(&mut self, p: &'static crate::pipeline::metal::MetalPipeline, emit: &dyn Fn(&mut crate::metal::Stream), layer: bool) {
+        // `WINMAC_RAIN_LAYER`: drawn with the title's own pixel program, so with its arguments too.
+        if !layer && (!p.raster.scene_wire || !crate::metal::wire_overlay::on() || !p.has_wire_overlay() || self.pass_wires.len() >= crate::metal::wire_overlay::MOST) {
             return;
         }
         let heaps = self.heap_handles();
         let mut s = crate::metal::Stream::default();
         for (stage, args, fixes) in &self.stage_args[..p.stages.len()] {
-            if *stage != RenderStage::Fragment {
+            if layer || *stage != RenderStage::Fragment {
                 s.args(*stage, heaps, args);
                 s.fix_bytes(fixes);
             }
         }
         emit(&mut s);
-        self.pass_wires.push(crate::metal::wire_overlay::Capture { pipeline: p, viewports: self.viewports.clone(), stream: s });
+        let kept = crate::metal::wire_overlay::Capture { pipeline: p, viewports: self.viewports.clone(), stream: s };
+        if layer { self.pass_rain.push(kept) } else { self.pass_wires.push(kept) }
     }
 
     /// Records the draw's state and arguments; when `expand` is `Some((rects, first))`,
@@ -1633,13 +1712,14 @@ impl Recording {
             stages.resize_with(n_stages, || (RenderStage::Vertex, Vec::new(), Vec::new()));
         }
         let mut ok_stages = true;
+        let plain = self.grid_plain(p);
         for i in 0..n_stages {
             let stage = match p.stages[i].1 {
                 Visibility::Pixel => RenderStage::Fragment,
                 Visibility::Mesh => RenderStage::Mesh,
                 // The converter's geometry emulation runs the vertex
                 // program as an object program.
-                _ if p.geometry.is_some() => RenderStage::Object,
+                _ if p.geometry.is_some() && plain.is_none() => RenderStage::Object,
                 _ => RenderStage::Vertex,
             };
             let entry = &mut stages[i];
@@ -1657,6 +1737,7 @@ impl Recording {
             self.stage_args = stages;
             return None;
         }
+        self.pass_writes |= p.writes;
         // Prepare any expanded rectangle vertex buffers before writing into stream.
         let mut expanded_slots: Vec<(u32, Handle, u64, u32)> = Vec::new();
         if let Some((rects, first)) = expand {
@@ -1691,12 +1772,16 @@ impl Recording {
             }
         }
         let s = &mut self.current.stream;
-        let rpipe = p.handle_for(&self.pass_formats);
+        let rpipe = plain.unwrap_or_else(|| p.handle_for(&self.pass_formats));
         if self.pass_rpipe != Some((rpipe, p.depth)) {
             s.render_pipeline(rpipe, p.depth);
             self.pass_rpipe = Some((rpipe, p.depth));
         }
-        let r = p.raster;
+        let mut r = p.raster;
+        if p.grid_plain.is_some() && plain.is_none() {
+            // The grid's geometry program culls by the triangle's own facing.
+            r.cull = 0;
+        }
         let rkey = (r.cull, r.winding, r.fill, r.bias.map(f32::to_bits), r.clip);
         if self.pass_raster != Some(rkey) {
             s.raster(r.cull, r.winding, r.fill, r.bias, r.clip);
@@ -1895,6 +1980,60 @@ impl Recording {
         }
     }
 
+    /// `WINMAC_CONES_SMOOTH=1` (`swap`: 8 s in 16, to compare): the picture of `CS_ScreenSpaceBentCones` is smoothed
+    /// right after it is made (tools/metal/bridge/cones-smooth.h). `WINMAC_CONES_SMOOTH_ROUNDS` (1, to 2) and
+    /// `WINMAC_CONES_SMOOTH_TOLERANCE` (0.03 of the depth) are for tests.
+    fn smooth_cones(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
+        use crate::descriptor::View;
+        let Some((shader, _)) = p.stages.first() else { return };
+        // Each pixel, every second one, and that without normals.
+        if !matches!(shader.hash.as_str(), "fd6bee808eca9976" | "117143a278e9a631" | "6edbbef18c70bf09") {
+            return;
+        }
+        static MODE: std::sync::OnceLock<(u8, u32, f32)> = std::sync::OnceLock::new();
+        let &(mode, rounds, tolerance) = MODE.get_or_init(|| {
+            let number = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite());
+            let mode = match std::env::var("WINMAC_CONES_SMOOTH").as_deref() {
+                Ok("1") => 1,
+                Ok("swap") => 2,
+                _ => 0,
+            };
+            let rounds = number("WINMAC_CONES_SMOOTH_ROUNDS").unwrap_or(1.0).clamp(1.0, 2.0) as u32;
+            let tolerance = number("WINMAC_CONES_SMOOTH_TOLERANCE").unwrap_or(0.03).clamp(0.001, 1.0);
+            tracing::info!(mode, rounds, tolerance, "contact darkening smoothed (WINMAC_CONES_SMOOTH)");
+            (mode, rounds, tolerance)
+        });
+        if mode == 0 {
+            return;
+        }
+        // The cones: a texture written at table 1, dword 56; the depth: read at table 0, dword 752.
+        let texture = |table: usize, dwords: u64, written: bool| {
+            let Some(&Root::Table(at)) = self.roots[1].get(table) else { return None };
+            let pin = crate::descriptor::view(at + dwords * 4)?;
+            let placed = crate::descriptor::host::placed_texture(&pin);
+            let resource = match placed.as_ref().unwrap_or(&pin) {
+                &View::Unordered(r, ..) if written => r,
+                &View::Shader(r, _) if !written => r,
+                _ => 0,
+            };
+            crate::metal::texture::texture(resource as This)
+        };
+        let (Some(cones), Some(depth)) = (texture(1, 56, true), texture(0, 752, false)) else {
+            static MISSING: std::sync::Once = std::sync::Once::new();
+            MISSING.call_once(|| tracing::warn!("WINMAC_CONES_SMOOTH: the pass's textures were not found, left as it is"));
+            return;
+        };
+        let two = crate::metal::texture::kind::TWO;
+        let (Some(c), Some(d)) =
+            (cones.view((cones.format, two, 0, 1, 0, 1, 0)), depth.view((depth.format, two, 0, 1, 0, 1, 0)))
+        else {
+            return;
+        };
+        self.current.stream.smooth_cones(c.handle, d.handle, [cones.width, cones.height], tolerance, rounds, mode == 2);
+        self.current.keep.push(cones);
+        self.current.keep.push(depth);
+    }
+
     /// Clears or scales the 3D ray-traced alpha-light volume right after
     /// the alpha lighting's spatial filter (`WINMAC_ALPHA_LIGHT`, matching `draw::State::alpha_light`).
     fn alpha_light(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
@@ -1990,9 +2129,12 @@ fn view_level_and_slice(words: &[u32; 7], depth: bool) -> (u32, u32) {
 static OUT_OF_RANGE_VIEWS: AtomicU64 = AtomicU64::new(0);
 
 fn attachment(r: &RtvRecord, depth: bool) -> Option<(Attachment, Arc<MetalTexture>, (u32, u32), u32, u64)> {
-    let t = crate::metal::texture::texture(r.resource)?;
+    let mut t = crate::metal::texture::texture(r.resource)?;
     let (_, words) = r.key();
     let (described, format) = (words[0] != 0, words[1]);
+    if described && format != 0 && !format::has_depth(t.format) {
+        t = crate::metal::texture::viewable(t, r.resource, format::target(crate::resource::pc_format(format)));
+    }
     // Probe level first so 3D depth-plane count uses that mip's depth.
     let (level_probe, _, _) = view_subresources(&words, depth, 1);
     let slices = if t.kind == crate::metal::texture::kind::THREE {
@@ -2285,12 +2427,27 @@ extern "system" fn targets(this: This, count: u32, handles: *const u64, one_rang
 }
 
 impl Recording {
+    /// `WINMAC_CONSERVATIVE_GRID`: the pipeline without the geometry program, for a draw that goes without it: one that is
+    /// no triangle list, and one in a pass that has not the layers the program writes.
+    fn grid_plain(&self, p: &crate::pipeline::metal::MetalPipeline) -> Option<Handle> {
+        p.grid_plain.filter(|_| {
+            let layers = crate::pipeline::metal::grid_layers();
+            let layered = layers == 1 || self.targetless() && Self::no_target_layers(self.no_target_size()) == layers;
+            if !layered {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| tracing::warn!(targets = !self.targetless(), size = ?self.no_target_size(), "WINMAC_CONSERVATIVE_GRID: a grid in a pass without layers; drawn as before"));
+            }
+            primitive(self.topology) != Some(3) || !layered
+        })
+    }
+
     /// Whether the draw goes through the pipeline's geometry program (its
     /// sizes), the input being triangles: a rectangle list, or a triangle
     /// list for a pipeline that has one. `None` for other draws; a
     /// rectangle list without a geometry program is dropped (counted).
     fn geometry_draw(&self) -> Result<Option<crate::metal::stream::GeometrySizes>, ()> {
-        let sizes = crate::pipeline::metal_pipeline(self.pipeline as This).and_then(|p| p.geometry);
+        let p = crate::pipeline::metal_pipeline(self.pipeline as This);
+        let sizes = p.filter(|p| self.grid_plain(p).is_none()).and_then(|p| p.geometry);
         match (self.topology, sizes) {
             (RECTANGLE_LIST, None) => Err(()),
             (RECTANGLE_LIST, Some(s)) => Ok(Some(s)),
@@ -2324,8 +2481,9 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
                 Some(sizes) => r.current.stream.draw_geometry(sizes, None, vertices, instances, first, 0, first_instance),
                 None => {
                     let emit = |s: &mut crate::metal::Stream| s.draw(kind, first, vertices, instances, first_instance);
-                    emit(&mut r.current.stream);
-                    r.capture_wire(p, &emit);
+                    if !r.capture_wire(p, &emit) {
+                        emit(&mut r.current.stream);
+                    }
                 }
             }
         }
@@ -2363,8 +2521,9 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
                         s.draw_indexed(kind, indices, wide, (place.handle, offset), instances, base, first_instance);
                         s.fix_place(3, 4, address + skip, u64::from(size).saturating_sub(skip).max(1));
                     };
-                    emit(&mut r.current.stream);
-                    r.capture_wire(p, &emit);
+                    if !r.capture_wire(p, &emit) {
+                        emit(&mut r.current.stream);
+                    }
                 }
             }
         }
@@ -2377,8 +2536,9 @@ extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
     with(this, |r| {
         if let Some(p) = r.bind_draw().filter(|p| p.mesh) {
             let emit = |s: &mut crate::metal::Stream| s.draw_mesh([x, y, z], p.threads);
-            emit(&mut r.current.stream);
-            r.capture_wire(p, &emit);
+            if !r.capture_wire(p, &emit) {
+                emit(&mut r.current.stream);
+            }
         }
     });
 }
@@ -2443,6 +2603,19 @@ fn view_bytes_of(hash: &str) -> Option<(u8, u64)> {
         })
         .as_ref()?;
     (asked == hash && BINDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 128 == 127).then_some((*slot, *offset))
+}
+
+/// `WINMAC_METAL_RT=only`: drop a compute dispatch that walks the console's structures
+/// when it took neither a table-bound structure view nor a bindless heap ray query.
+#[inline]
+fn drop_unreplaced_walk(
+    compute: bool,
+    rt_only: bool,
+    walks: bool,
+    has_table_structure: bool,
+    heap_ray_queries: bool,
+) -> bool {
+    compute && rt_only && walks && !heap_ray_queries && !has_table_structure
 }
 
 /// [`crate::shader_replace::walks`], kept by hash.
@@ -2593,12 +2766,25 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
             desc.flags,
         );
         r.current.stream.barrier();
+        // `WINMAC_RAIN_LAYER`: the frame's raindrops over the output.
+        if target.usage & 3 == 3 {
+            let seen = depth.as_ref().filter(|d| desc.flags & 0x8 != 0 && d.usage & 1 != 0);
+            let upscale = crate::metal::rain_layer::Upscale {
+                input: desc.input_size,
+                output: desc.output_size,
+                jitter: desc.jitter,
+                depth_resource_id: seen.map_or(0, |d| d.resource_id),
+                near: desc.near_plane,
+            };
+            crate::metal::rain_layer::over(&mut r.current.stream, target.handle, &upscale);
+        }
         // `WINMAC_WIRE_OVERLAY`: the frame's wire coverage goes over the output right after this upscale,
         // in submission order (`metal::queue`), so before any pass recorded after it in this list.
         let wire_resolve = crate::metal::wire_overlay::on()
             && depth.as_ref().is_some_and(|d| d.usage & 1 != 0 && d.resource_id != 0)
             && target.usage & 3 == 3;
         if wire_resolve && let Some(ref d) = depth {
+            crate::metal::wire_overlay::upscaled(desc.jitter);
             r.current.wire_resolve = Some(crate::metal::wire_overlay::Target {
                 dst: target.handle,
                 depth_resource_id: d.resource_id,
@@ -2650,6 +2836,12 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         if groups.contains(&0) {
             return;
         }
+        // The wind's pressure smoothed fewer times (`WINMAC_WIND_STEPS`).
+        if let Some(keep) = crate::wind_steps::keep()
+            && r.wind_row.leaves_out(crate::pipeline::is_wind_step(r.pipeline as This), keep)
+        {
+            return;
+        }
         let Some(p) = crate::metal::metal()
             .and(form.or_else(|| crate::pipeline::metal_pipeline(r.pipeline as This)))
             .filter(|p| p.compute)
@@ -2695,6 +2887,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             }
         }
         r.apply_pending_twin_uses();
+        r.refresh_heap_structures(p);
         r.initialize_probe_rays(p);
         // A barrier held at the end of the stream that is about memory this dispatch cannot reach stays behind
         // it: the dispatch need not wait for the ones before it.
@@ -2721,6 +2914,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         r.arg_buf = args;
         r.arg_fixes = arg_fixes;
         r.ambient(p);
+        r.smooth_cones(p);
         r.alpha_light(p);
     });
 }
@@ -3232,6 +3426,60 @@ unsafe fn group_textures(groups: &[BarrierGroup]) -> Result<(Vec<This>, [u64; 2]
     Ok((textures, records, need_barrier, scope))
 }
 
+/// The textures `groups` take out of unordered access, once each.
+///
+/// # Safety
+/// Each group's `records` is null or `count` records of its kind.
+unsafe fn group_written(groups: &[BarrierGroup]) -> Vec<This> {
+    const UNORDERED: u32 = 0x10;
+    let mut out: Vec<This> = Vec::new();
+    for g in groups.iter().filter(|g| g.kind == GROUP_TEXTURE && !g.records.is_null() && g.count <= RECORDS_READ) {
+        for i in 0..g.count as usize {
+            // SAFETY: `g.count` records; the accesses before and after are the third and fourth words.
+            let (before, after, resource) = unsafe {
+                let base = g.records.add(i * TEXTURE_RECORD.0);
+                (
+                    base.add(8).cast::<u32>().read_unaligned(),
+                    base.add(12).cast::<u32>().read_unaligned(),
+                    base.add(TEXTURE_RECORD.1).cast::<This>().read_unaligned(),
+                )
+            };
+            if before & UNORDERED != 0
+                && after & UNORDERED == 0
+                && after != BARRIER_ACCESS_NO_ACCESS
+                && !resource.is_null()
+                && !out.contains(&resource)
+            {
+                out.push(resource);
+            }
+        }
+    }
+    out
+}
+
+/// The depth textures `groups` take out of unordered access, to be brought up to date from their writable twins
+/// ([`Recording::use_depth_twin`]), as [`barrier`] does for a transition. It cannot wait for the texture's next
+/// use: a shader may read it by an index into the heap, which no list sees. The title fills its lamps' shadow
+/// maps with a dispatch and reads them so; a map nothing was drawn into afterwards kept what it held before.
+///
+/// `WINMAC_DEPTH_TWIN_GROUPS=0` leaves them as they are.
+///
+/// # Safety
+/// As [`group_written`]; the resources named are live.
+unsafe fn group_twins(groups: &[BarrierGroup]) -> Vec<(Arc<MetalTexture>, bool)> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("WINMAC_DEPTH_TWIN_GROUPS").as_deref() != Ok("0")) {
+        return Vec::new();
+    }
+    // SAFETY: the caller's.
+    unsafe { group_written(groups) }
+        .into_iter()
+        .filter_map(crate::metal::texture::texture)
+        .filter(|t| format::has_depth(t.format) && t.depth_twin().is_some())
+        .map(|t| (t, true))
+        .collect()
+}
+
 /// mac, `WINMAC_METAL_BARRIER_REACH=1` (off unless set; needs `WINMAC_METAL_SCOPED_BARRIERS`): a barrier the
 /// title asks for with barrier groups is about the textures and buffers it names. Metal's barriers are about
 /// stages, so each made the next dispatch wait for every one before it, about 690 times a frame, most of
@@ -3420,37 +3668,41 @@ fn after_group_census(p: &crate::pipeline::metal::MetalPipeline, group: (u64, u6
 
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     GROUP_COUNTS[0].fetch_add(1, Ordering::Relaxed);
-    if !barrier_groups_read() || count == 0 || count > GROUPS_READ || groups.is_null() {
+    if count == 0 || count > GROUPS_READ || groups.is_null() {
         barrier(this, 0, std::ptr::null());
         return;
     }
     // SAFETY: the title passes `count` groups, each with its records.
-    let read = unsafe {
-        group_textures(std::slice::from_raw_parts(
-            groups.cast::<BarrierGroup>(),
-            count as usize,
-        ))
-    };
-    match read {
-        Err(why) => barrier_apply(this, Some(why), true, None, false, &[], Vec::new(), false, false),
+    let groups = unsafe { std::slice::from_raw_parts(groups.cast::<BarrierGroup>(), count as usize) };
+    // SAFETY: as above; the textures it names are live.
+    let twins = unsafe { group_twins(groups) };
+    if !barrier_groups_read() {
+        barrier_apply(this, Some("barrier: groups not read"), true, None, false, &[], twins, false, false);
+        return;
+    }
+    // SAFETY: as above.
+    match unsafe { group_textures(groups) } {
+        Err(why) => barrier_apply(this, Some(why), true, None, false, &[], twins, false, false),
         Ok((textures, records, need_barrier, scope)) => {
             GROUP_COUNTS[1].fetch_add(1, Ordering::Relaxed);
             GROUP_COUNTS[2].fetch_add(records[0], Ordering::Relaxed);
             GROUP_COUNTS[3].fetch_add(records[1], Ordering::Relaxed);
-            if !need_barrier && barrier_groups_filter() {
+            let twinned = !twins.is_empty();
+            if !need_barrier && !twinned && barrier_groups_filter() {
                 GROUP_COUNTS[4].fetch_add(1, Ordering::Relaxed);
                 return;
             }
             if need_barrier {
                 AFTER_GROUP.with(|g| g.set(Some((records[0], records[1], scope))));
             }
-            let scoped = barrier_groups_scoped().then_some(scope);
+            // The copies out of the twins wait for the writes and are waited for: a barrier about every stage.
+            let scoped = (barrier_groups_scoped() && !twinned).then_some(scope);
             // The open pass ends as it did (keeping it open across calls that name none of its targets was
             // measured: no fewer passes a frame). A clear waits for the next pass on its target, and no pass
             // is open while one waits (a clear ends it): whatever reads the target runs the clear first, a
             // pass that opens, a dispatch, a copy, the segment's end. A barrier reads nothing, so a clear of
             // a texture it names goes on waiting.
-            barrier_apply(this, None, true, scoped, need_barrier && barrier_reach(), &textures, Vec::new(), true, true);
+            barrier_apply(this, None, true, scoped, need_barrier && !twinned && barrier_reach(), &textures, twins, true, true);
         }
     }
 }
@@ -3777,6 +4029,7 @@ impl Recording {
                 return true;
             }
             self.apply_pending_twin_uses();
+            self.refresh_heap_structures(p);
             if let Some(wait) = drain_before(self.pipeline as This) {
                 self.current.stream.drain(wait);
             }
@@ -3791,6 +4044,7 @@ impl Recording {
             self.arg_buf = arguments;
             self.arg_fixes = arg_fixes;
             self.ambient(p);
+            self.smooth_cones(p);
             self.alpha_light(p);
             return true;
         }
@@ -3927,9 +4181,23 @@ impl Recording {
                 }
             }
         };
-        emit(&mut self.current.stream);
+        // `WINMAC_RAIN_LAYER`: raindrops go into their layer when the pass ends, not into the scene.
+        let layer = geometry.is_none() && crate::metal::rain_layer::takes(self.pass_shape.size) && p.rain_layer();
+        if !layer {
+            emit(&mut self.current.stream);
+        }
+        if !layer && crate::metal::rain_layer::repeated(p.stages.iter().map(|(s, _)| s.hash.as_str())) {
+            let again = crate::metal::rain_layer::repeats();
+            for &(x, y) in again {
+                self.current.stream.viewports(&crate::metal::rain_layer::moved(&self.viewports, x, y));
+                emit(&mut self.current.stream);
+            }
+            if !again.is_empty() {
+                self.current.stream.viewports(&self.viewports);
+            }
+        }
         if geometry.is_none() {
-            self.capture_wire(p, &emit);
+            self.keep_draw(p, &emit, layer);
         }
         true
     }
@@ -4130,8 +4398,18 @@ impl Recording {
                 // D32_FLOAT): Metal copies no texels between two formats, but
                 // its blits move a depth-stencil texture's depth plane to and
                 // from a buffer, so bounce it through one.
-                if from.format != to.format && depth32_pair(from.format, to.format) && depth_plane_copy() {
-                    let row = u64::from(size[0]) * 4;
+                // So does a colour texture made without the usage for views of another format
+                // (`WINMAC_METAL_VIEW_USAGE`): made again with it, it would lose what is to be copied.
+                let texel = match (from_elem, to_elem) {
+                    (Some((a, 1)), Some((b, 1)))
+                        if a == b && plain(&from) && plain(&to) && from.samples == 1 && to.samples == 1 && from.cannot_view(to.format) =>
+                    {
+                        Some(a)
+                    }
+                    _ => (from.format != to.format && depth32_pair(from.format, to.format) && depth_plane_copy()).then_some(4),
+                };
+                if let Some(texel) = texel {
+                    let row = u64::from(size[0]) * texel;
                     let image = row * u64::from(size[1]);
                     let bytes = (image * u64::from(size[2])) as usize;
                     let Some(scratch) = crate::metal::metal().and_then(|m| m.blit_scratch(bytes)) else {
@@ -4824,7 +5102,18 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
 mod tests {
     use super::*;
     use super::super::CopyLocation;
-    use crate::resource::{PlacedFootprint, buffer_bytes, test_buffer, test_texture, texture_memory};
+    use crate::resource::{PlacedFootprint, buffer_bytes, test_buffer, test_texture, test_texture_with, texture_memory};
+
+    #[test]
+    fn rt_only_keeps_heap_ray_query_walks_and_drops_unreplaced_walks() {
+        assert!(drop_unreplaced_walk(true, true, true, false, false));
+        assert!(!drop_unreplaced_walk(true, true, true, false, true));
+        assert!(!drop_unreplaced_walk(true, true, true, true, false));
+        assert!(!drop_unreplaced_walk(true, true, true, true, true));
+        assert!(!drop_unreplaced_walk(false, true, true, false, false));
+        assert!(!drop_unreplaced_walk(true, false, true, false, false));
+        assert!(!drop_unreplaced_walk(true, true, false, false, false));
+    }
 
     #[test]
     fn stage_constants_keep_offsets_and_clear_reused_words() {
@@ -4843,6 +5132,69 @@ mod tests {
                 assert_eq!(&out[out.len() - 4..], &[0x78, 0x56, 0x34, 0x12]);
             }
         }
+    }
+
+    /// A texture record with accesses `before` and `after`, both sides compute.
+    fn access_record(resource: usize, before: u32, after: u32) -> [u8; 64] {
+        let mut r = [0u8; 64];
+        r[0..4].copy_from_slice(&0x80u32.to_le_bytes());
+        r[4..8].copy_from_slice(&0x80u32.to_le_bytes());
+        r[8..12].copy_from_slice(&before.to_le_bytes());
+        r[12..16].copy_from_slice(&after.to_le_bytes());
+        r[24..32].copy_from_slice(&resource.to_le_bytes());
+        r
+    }
+
+    /// The textures a group takes out of unordered access, once each: not those that go into it, stay in it or
+    /// are let go of.
+    #[test]
+    fn barrier_groups_name_the_textures_written_unordered() {
+        let textures = [
+            access_record(0x1000, 0x10, 0x80), // written, then read by shaders
+            access_record(0x2000, 0x80, 0x10), // read, then written
+            access_record(0x3000, 0x10, 0x10), // written, then written
+            access_record(0x4000, 0x10, BARRIER_ACCESS_NO_ACCESS),
+            access_record(0x5000, 0x10, 0x20), // written, then a depth target
+            access_record(0x1000, 0x10, 0x80),
+            access_record(0, 0x10, 0x80),
+        ]
+        .concat();
+        let groups = [
+            BarrierGroup { kind: GROUP_BUFFER, count: 1, records: textures.as_ptr() },
+            BarrierGroup { kind: GROUP_TEXTURE, count: 7, records: textures.as_ptr() },
+            BarrierGroup { kind: GROUP_TEXTURE, count: 0, records: std::ptr::null() },
+        ];
+        // SAFETY: the records above.
+        assert_eq!(unsafe { group_written(&groups) }, [0x1000 as This, 0x5000 as This]);
+    }
+
+    /// A depth texture written through its twin is copied from it by the group that takes it out of unordered
+    /// access, once; a colour texture has no twin to copy from.
+    #[test]
+    fn barrier_groups_bring_a_depth_texture_up_to_date() {
+        use crate::metal::texture::TWIN;
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED barrier_groups_bring_a_depth_texture_up_to_date: no Metal bridge (WINMAC_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        let depth = test_texture(16, 16, 55, 1); // DXGI_FORMAT_D16_UNORM
+        let colour = test_texture(16, 16, 28, 1); // DXGI_FORMAT_R8G8B8A8_UNORM
+        let records = [access_record(depth as usize, 0x10, 0x80), access_record(colour as usize, 0x10, 0x80)].concat();
+        let groups = [BarrierGroup { kind: GROUP_TEXTURE, count: 2, records: records.as_ptr() }];
+        // SAFETY: the records above, of live textures.
+        let twins = unsafe { group_twins(&groups) };
+        let texture = crate::metal::texture::texture(depth).expect("depth metal texture");
+        assert_eq!(twins.len(), 1);
+        assert!(Arc::ptr_eq(&twins[0].0, &texture) && twins[0].1);
+
+        let mut r = Recording::default();
+        r.use_depth_twin(&texture, TWIN, true);
+        assert!(r.current.stream.is_empty(), "a write to the twin copies nothing");
+        r.use_depth_twin(&twins[0].0, crate::metal::texture::DEPTH, false);
+        let copied = r.current.stream.words().len();
+        assert!(copied > 0, "the depth texture is behind its twin");
+        r.use_depth_twin(&twins[0].0, crate::metal::texture::DEPTH, false);
+        assert_eq!(r.current.stream.words().len(), copied, "it is up to date");
     }
 
     /// Barrier groups as the title builds them: the textures named, once each; a buffer record names no
@@ -5147,6 +5499,66 @@ mod tests {
         assert!(bytes[512..1536].iter().all(|&v| v == 0));
         assert!(bytes[1536..].iter().all(|&v| v == 0x5a));
         crate::metal::memory::unwrap(at as usize, 0);
+    }
+
+    /// `WINMAC_METAL_VIEW_USAGE=3` on a real GPU: a texture shaders write is made without pixel-format-view usage, a copy
+    /// to another format of its texel size takes its texels as they are, and a view in another format has it made
+    /// again with the usage. Run with the switch set; without it the texture has the usage and the copy is a view's.
+    #[test]
+    fn a_texture_made_without_the_view_flag_is_copied_and_viewed_in_another_format_on_metal() {
+        let name = "a_texture_made_without_the_view_flag_is_copied_and_viewed_in_another_format_on_metal";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (WINMAC_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        use crate::metal::texture::kind::TWO;
+        let plain = std::env::var("WINMAC_METAL_VIEW_USAGE").is_ok_and(|v| v == "3");
+        const UNORDERED: u32 = 4;
+        // R16G16_FLOAT and R32_FLOAT: texels of one size, neither with shader atomics.
+        let [a, b] = [34, 41].map(|dxgi| test_texture_with(16, 16, dxgi, 1, UNORDERED));
+        let from = crate::metal::texture::texture(a).expect("Metal texture");
+        assert_eq!(from.usage & 0x10 == 0, plain, "usage {:#x}", from.usage);
+        assert_eq!(from.cannot_view(format::mtl::R32_FLOAT), plain);
+        let out = m.new_buffer(65536).expect("readback");
+        let read = |handle: u64| {
+            let mut s = Stream::default();
+            s.download(handle, 0, 0, [0; 3], [16, 16, 1], out.handle, 0, 256, 256 * 16);
+            let serial = m.submit(&mut s).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+            // SAFETY: 16 rows of 256 bytes; the GPU is done.
+            let words = unsafe { std::slice::from_raw_parts(out.cpu as *const u32, 16 * 64) };
+            (0..16 * 16).map(|i| words[i / 16 * 64 + i % 16]).collect::<Vec<u32>>()
+        };
+        let fill = |view: u64, value: [f32; 2]| {
+            let mut s = Stream::default();
+            s.clear_uav(1, view, 0, 16 | (16 << 32), 1, [value[0].to_bits(), value[1].to_bits(), 0, 0]);
+            let serial = m.submit(&mut s).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        };
+        // 1.0 and -2.0 as halves, 0x3c00 and 0xc000.
+        fill(from.handle, [1.0, -2.0]);
+        assert!(read(from.handle).iter().all(|&t| t == 0xc000_3c00), "{:x?}", &read(from.handle)[..4]);
+
+        let mut r = Recording::default();
+        assert!(r.copy_region(&CopyLocation::whole(b), [0; 3], &CopyLocation::whole(a), None));
+        r.close();
+        for segment in &r.done {
+            let serial = m.submit_words(segment.stream.words()).expect("the stream decodes");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        }
+        let to = crate::metal::texture::texture(b).expect("Metal texture");
+        assert!(read(to.handle).iter().all(|&t| t == 0xc000_3c00), "the copy moves the texels as they are");
+        assert_eq!(crate::metal::texture::texture(a).unwrap().handle, from.handle, "a copy does not have its source made again");
+
+        let again = crate::metal::texture::texture_as(a, 41).expect("viewed as R32_FLOAT");
+        assert_ne!(again.usage & 0x10, 0);
+        assert_eq!(again.handle != from.handle, plain, "made again only where it had to be");
+        let view = again.view((format::mtl::R32_FLOAT, TWO, 0, 1, 0, 1, 0)).expect("a view in the other format");
+        fill(view.handle, [0.25, 0.0]);
+        assert!(read(again.handle).iter().all(|&t| t == 0.25f32.to_bits()), "the view writes the texture");
+        assert_eq!(crate::metal::texture::texture(a).unwrap().handle, again.handle, "and it stays");
+        assert_eq!(m.errors(), 0);
+        m.release(out.handle);
     }
 
     /// Verifies blit-based depth-twin sync (twin -> depth/stencil -> twin) for

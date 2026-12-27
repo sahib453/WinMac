@@ -1,5 +1,5 @@
 // Native mod UI, included by metal-bridge.sh. All GPU buffers are copied during
-// entry 31; retained presentation command buffers keep old resources alive.
+// entry 32; retained presentation command buffers keep old resources alive.
 struct mod_ui_input {
     uint32_t size, flags;
     float width, height, dt, mouse_x, mouse_y, wheel_x, wheel_y;

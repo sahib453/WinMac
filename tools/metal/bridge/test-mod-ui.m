@@ -9,6 +9,8 @@
 #include <assert.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 typedef uint64_t u64;
 typedef uint32_t NTSTATUS;
@@ -25,7 +27,10 @@ static struct { void (*on_main_thread)(dispatch_block_t); } *macdrv;
 #else
 #define WINMAC_HAVE_MTL4 0
 #endif
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-function"
 #include "hdr.h"
+#pragma clang diagnostic pop
 #include "mod-ui.m"
 
 static void submit(struct mod_ui_input *input, struct mod_ui_frame *frame)
@@ -164,11 +169,19 @@ int main(int argc, const char **argv)
             struct display_args display = {0};
             assert(calls[30](&display) == 0);
             assert(display.paper_white >= 80 && display.paper_white <= 500);
+            size_t page = (size_t)getpagesize();
+            void *mapping = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            assert(mapping != MAP_FAILED);
+            struct { u64 at, len, answer, tag; } writable = {.at = (u64)mapping, .len = page};
+            assert(calls[31](&writable) == 0 && writable.answer == 1);
+            assert(mprotect(mapping, page, PROT_READ) == 0);
+            assert(calls[31](&writable) == 0 && writable.answer == 0);
+            assert(munmap(mapping, page) == 0);
             struct mod_ui_input input = {.size = sizeof input};
             struct mod_ui_frame frame = {.size = sizeof frame};
             struct mod_ui_args args = {.op = 1, .input = (u64)&input, .frame = (u64)&frame};
-            assert(calls[31](&args) == 0 && args.ok);
-            printf("Live bridge ABI %llu: HDR call 30 and native UI call 31 passed\n", init.abi);
+            assert(calls[32](&args) == 0 && args.ok);
+            printf("Live bridge ABI %llu: HDR call 30, writable-memory call 31 and native UI call 32 passed\n", init.abi);
             return 0;
         }
         device = MTLCreateSystemDefaultDevice();
@@ -215,7 +228,8 @@ int main(int argc, const char **argv)
             uint32_t pixels[16 * 16];
             render((uint8_t *)pixels, 16, 16);
             assert((pixels[0] & 1023) == 1023 && ((pixels[0] >> 20) & 1023) == 0);
-            double p = pow(display.paper_white / 10000.0, 0.1593017578125);
+            double layer_white = display.paper_white * HDR_LAYER_WHITE / HDR_REFERENCE_WHITE;
+            double p = pow(layer_white / 10000.0, 0.1593017578125);
             int white_pq = (int)lround(1023 * pow((0.8359375 + 18.8515625 * p) /
                 (1.0 + 18.6875 * p), 78.84375));
             uint32_t center = pixels[8 * 16 + 8];
