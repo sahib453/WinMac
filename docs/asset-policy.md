@@ -53,3 +53,5 @@ it holds no long hex or base64 runs and it starts with none of the signatures
 of executables, shader containers, textures, media or archives. The two
 exceptions above are listed with their reasons in `xtask/src/policy.rs`;
 `shaders/replace/` is exempt as a directory.
+The repository metadata in `.github/CODEOWNERS` is allowed as text and still
+passes the same size and content checks.
