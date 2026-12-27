@@ -819,6 +819,9 @@ pub fn run(
     // The title's instance table is not emptied under its readers (`WINMAC_HANDLE_FIX=1`), and a lookup in it ends.
     // SAFETY: the mapped title image; no title thread runs yet.
     let lookups_end = unsafe { crate::instance_table::install(image.base(), image.info().size_of_image as usize) };
+    // Each thread keeps the pipeline objects the title's lookup gave it (`WINMAC_KEPT_PIPELINES`).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { winmac_loader::kept_pipelines::install(image.base(), image.info().size_of_image as usize) };
     // The small guard of the same lookup (`WINMAC_GUARD_LOOKUP=1`, winmac_loader::probe_guard) patches the same
     // instructions: only where the fix above is off or could not be placed.
     if !lookups_end && std::env::var("WINMAC_GUARD_LOOKUP").as_deref() == Ok("1") {
