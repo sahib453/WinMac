@@ -810,6 +810,10 @@ pub fn run(
         crate::slot_lock::install(image.base(), image.info().size_of_image as usize);
         crate::rain_volume::install(image.base(), image.info().size_of_image as usize);
     }
+    // The title's wait for the GPU sleeps until the fence moves (`WINMAC_FENCE_SLEEP=1`).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    #[cfg(windows)]
+    unsafe { crate::fence_sleep::install(image.base(), image.info().size_of_image as usize) };
     // Four rewrites of hot title code (`WINMAC_HOT_CODE`).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { winmac_loader::hot_code::install(image.base(), image.info().size_of_image as usize) };
