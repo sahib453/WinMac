@@ -67,13 +67,17 @@ static RECT_ARENAS: std::sync::Mutex<std::collections::VecDeque<(crate::metal::S
 /// Under governor pressure, trims idle rect arenas above a warm floor
 /// (oldest first, paced per pass) without touching active burst arenas.
 pub(crate) fn trim_rect_arenas(frame: u64) {
-    const RECT_PRESSURE_KEEP: usize = 4;
-    const RECT_IDLE_FRAMES: u64 = 60;
-    const RECT_TRIM_PER_PASS: usize = 2;
+    static AGGRESSIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let aggressive = *AGGRESSIVE.get_or_init(|| crate::switch::on("WINMAC_PRESSURE_POOL_TRIM"));
+    let (keep, idle_frames, trim_per_pass) = if aggressive {
+        (2usize, 30u64, 8usize)
+    } else {
+        (4usize, 60u64, 2usize)
+    };
 
     let dropped = {
         let mut idle = RECT_ARENAS.lock().unwrap_or_else(|e| e.into_inner());
-        crate::metal::texture::drain_idle_front(&mut idle, frame, RECT_PRESSURE_KEEP, RECT_IDLE_FRAMES, RECT_TRIM_PER_PASS)
+        crate::metal::texture::drain_idle_front(&mut idle, frame, keep, idle_frames, trim_per_pass)
     };
     if !dropped.is_empty()
         && let Some(m) = crate::metal::metal()
@@ -292,7 +296,7 @@ impl Segment {
             };
             let buf = match idle {
                 Some(b) => b,
-                None => crate::metal::metal()?.new_buffer(size)?,
+                None => crate::metal::metal()?.new_staging_buffer(size)?,
             };
             self.rect_arenas.push(RectArena(buf, size));
             self.rect_used = 0;

@@ -316,7 +316,7 @@ static u64 hand_out(id object) { return (u64)(uintptr_t)(__bridge_retained void 
 // Bytes held outside the heap pools, by kind: wrapped title memory, standalone
 // buffers and standalone textures. Printed by say_memory.
 static _Atomic long long mem_wrap, mem_buf, mem_tex;
-static NSMutableArray<id<MTLHeap>> *tex_heaps, *rt_heaps, *buf_heaps;
+static NSMutableArray<id<MTLHeap>> *tex_heaps, *rt_heaps, *buf_heaps, *staging_buf_heaps;
 // tex_heap_lock guards tex_heaps and rt_heaps, buf_heap_lock buf_heaps. say_memory reads the pools under them
 // too: unlocked, its enumeration raced a prune on another thread and the process ended with an uncaught
 // NSGenericException ("Collection was mutated while being enumerated").
@@ -338,16 +338,17 @@ static _Atomic long long placed_heaps, placed_heap_bytes;
 static id<MTLBuffer> rt_diag_buf;
 static void say_memory(const char *when)
 {
-    int nt = 0, nr = 0, nb = 0;
-    double gt, ut = 0, gr, ur = 0, gb, ub = 0;
+    int nt = 0, nr = 0, nb = 0, ns = 0;
+    double gt, ut = 0, gr, ur = 0, gb, ub = 0, gs = 0, us = 0;
     os_unfair_lock_lock(&tex_heap_lock);
     gt = pool_gib(tex_heaps, &nt, &ut); gr = pool_gib(rt_heaps, &nr, &ur);
     os_unfair_lock_unlock(&tex_heap_lock);
     os_unfair_lock_lock(&buf_heap_lock);
     gb = pool_gib(buf_heaps, &nb, &ub);
+    if (staging_buf_heaps) gs = pool_gib(staging_buf_heaps, &ns, &us);
     os_unfair_lock_unlock(&buf_heap_lock);
-    fprintf(stderr, "winmac_metal: by kind: wraps %.2f GiB, buffers %.2f GiB, textures %.2f GiB, tex heaps %d (%.2f GiB, %.2f used), rt heaps %d (%.2f GiB, %.2f used), buf heaps %d (%.2f GiB, %.2f used)\n",
-            mem_wrap / 1073741824.0, mem_buf / 1073741824.0, mem_tex / 1073741824.0, nt, gt, ut, nr, gr, ur, nb, gb, ub);
+    fprintf(stderr, "winmac_metal: by kind: wraps %.2f GiB, buffers %.2f GiB, textures %.2f GiB, tex heaps %d (%.2f GiB, %.2f used), rt heaps %d (%.2f GiB, %.2f used), buf heaps %d (%.2f GiB, %.2f used), staging heaps %d (%.2f GiB, %.2f used)\n",
+            mem_wrap / 1073741824.0, mem_buf / 1073741824.0, mem_tex / 1073741824.0, nt, gt, ut, nr, gr, ur, nb, gb, ub, ns, gs, us);
     if (atomic_load(&placed_heaps))
         fprintf(stderr, "winmac_metal: alias pool heaps %lld (%.2f GiB)\n", atomic_load(&placed_heaps), atomic_load(&placed_heap_bytes) / 1073741824.0);
     os_unfair_lock_lock(&residency_lock);
@@ -3432,6 +3433,48 @@ static id<MTLLibrary> ir_load_file(NSString *path, uint32_t magic, NSString **ou
 // dual-source blending (`dual`) writes its second target as the first
 // target's second source. Uses an in-memory and on-disk IR cache with
 // single-flight deduplication; only cache misses invoke `libmetalirconverter`
+// Bounded LRU eviction for `ir_cache` (`WINMAC_IR_CACHE_CAP=1` -> 128 entries, or an explicit positive count).
+// Reloads evicted entries lazily from `ir_cache_dir` on rare cache misses.
+static NSMutableArray<NSString *> *ir_cache_order;
+static NSUInteger ir_cache_cap(void)
+{
+    static long cap = -1;
+    if (cap < 0) {
+        const char *e = getenv("WINMAC_IR_CACHE_CAP");
+        if (!e || !e[0] || !strcmp(e, "0") || !strcasecmp(e, "off")) {
+            cap = 0;
+        } else if (!strcmp(e, "1") || !strcasecmp(e, "on")) {
+            cap = 128;
+        } else {
+            long n = strtol(e, NULL, 10);
+            cap = n > 0 ? (n < 16 ? 16 : n > 8192 ? 8192 : n) : 0;
+        }
+        if (cap > 0) fprintf(stderr, "winmac_metal: WINMAC_IR_CACHE_CAP=%ld entries\n", cap);
+    }
+    return (NSUInteger)cap;
+}
+static void ir_cache_store_locked(NSString *key, NSArray *val)
+{
+    if (!key || !val) return;
+    NSUInteger cap = ir_cache_cap();
+    ir_cache[key] = val;
+    if (!cap) return;
+    if (!ir_cache_order) ir_cache_order = [NSMutableArray new];
+    [ir_cache_order removeObject:key];
+    [ir_cache_order addObject:key];
+    while (ir_cache_order.count > cap) {
+        NSString *old = ir_cache_order.firstObject;
+        [ir_cache_order removeObjectAtIndex:0];
+        if (old) [ir_cache removeObjectForKey:old];
+    }
+}
+static void ir_cache_touch_locked(NSString *key)
+{
+    if (!key || !ir_cache_cap() || !ir_cache_order) return;
+    [ir_cache_order removeObject:key];
+    [ir_cache_order addObject:key];
+}
+
 // (via multi-process pool in prebuild mode, or in-process on a reusable 16 MiB stack).
 static id<MTLFunction> convert_as_ex(u64 dxil, u64 len, int mode, long *vertex_output, int dual,
                                      char *err, size_t errlen, NSString **json, struct converted_fn *out_fn)
@@ -3444,6 +3487,7 @@ static id<MTLFunction> convert_as_ex(u64 dxil, u64 len, int mode, long *vertex_o
     // 1. In-memory IR cache lookup.
     os_unfair_lock_lock(&ir_cache_lock);
     NSArray *cached = ir_cache[key];
+    if (cached) ir_cache_touch_locked(key);
     os_unfair_lock_unlock(&ir_cache_lock);
     if (cached) {
         library = cached[0];
@@ -3483,7 +3527,7 @@ static id<MTLFunction> convert_as_ex(u64 dxil, u64 len, int mode, long *vertex_o
         if (lib) {
             library = lib;
             os_unfair_lock_lock(&ir_cache_lock);
-            ir_cache[key] = @[library, entry, reflected ?: @""];
+            ir_cache_store_locked(key, @[library, entry, reflected ?: @""]);
             os_unfair_lock_unlock(&ir_cache_lock);
         }
     }
@@ -3494,7 +3538,7 @@ static id<MTLFunction> convert_as_ex(u64 dxil, u64 len, int mode, long *vertex_o
             if (lib) {
                 library = lib;
                 os_unfair_lock_lock(&ir_cache_lock);
-                ir_cache[key] = @[library, entry, reflected ?: @""];
+                ir_cache_store_locked(key, @[library, entry, reflected ?: @""]);
                 os_unfair_lock_unlock(&ir_cache_lock);
                 if (file_path && external_cache_path(file_path)) {
                     (void)link(fb_path.UTF8String, file_path.UTF8String);
@@ -3606,7 +3650,7 @@ static id<MTLFunction> convert_as_ex(u64 dxil, u64 len, int mode, long *vertex_o
             return nil;
         }
         os_unfair_lock_lock(&ir_cache_lock);
-        ir_cache[key] = @[library, entry, reflected ?: @""];
+        ir_cache_store_locked(key, @[library, entry, reflected ?: @""]);
         os_unfair_lock_unlock(&ir_cache_lock);
         if (file_path && external_cache_path(file_path)) {
             NSData *e_data = [entry dataUsingEncoding:NSUTF8StringEncoding];
@@ -8740,6 +8784,12 @@ static NTSTATUS memory(void *p)
             os_unfair_lock_unlock(&tex_heap_lock);
             os_unfair_lock_lock(&buf_heap_lock);
             pool_bytes_locked(buf_heaps, &a->buf, &a->buf_used);
+            if (staging_buf_heaps) {
+                u64 st = 0, su = 0;
+                pool_bytes_locked(staging_buf_heaps, &st, &su);
+                a->buf += st;
+                a->buf_used += su;
+            }
             os_unfair_lock_unlock(&buf_heap_lock);
             os_unfair_lock_lock(&residency_lock);
             a->resident = residency.allocatedSize;
@@ -9046,8 +9096,21 @@ static NSUInteger buf_heap_bytes(void)
 // backing a physical-page section, made resident (directly or via its heap).
 // With `ok` 2 on the way in (WINMAC_METAL_ALIAS_LAZY, as call 4 has it for wraps): a buffer of its own, in no
 // heap and not resident, so that a page of it nothing writes does not exist; call 17 makes it resident.
-// With ok=3 the GPU writes all consumed bytes before use. Older bridges
-// treat this as an ordinary resident buffer and still clear it.
+// With ok=3 the GPU writes all consumed bytes before use.
+// With ok=4 (WINMAC_SPLIT_BUF_HEAPS=1) the buffer is transient staging/arena memory placed in a dedicated
+// 32 MiB `staging_buf_heaps` pool so long-lived small buffers never pin burst staging slabs.
+// Older bridges treat unknown modes as ordinary resident buffers.
+static int split_buf_heaps_on(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("WINMAC_SPLIT_BUF_HEAPS");
+        v = (e && (!strcmp(e, "1") || !strcasecmp(e, "on"))) ? 1 : 0;
+        if (v) fprintf(stderr, "winmac_metal: WINMAC_SPLIT_BUF_HEAPS=1: transient staging buffers use dedicated 32 MiB heaps\n");
+    }
+    return v;
+}
+static const NSUInteger STAGING_HEAP_BYTES = 32ull << 20;
 struct new_buffer_args { u64 len, ok, handle, gpu, cpu; };
 static NTSTATUS make_buffer(void *p)
 {
@@ -9056,6 +9119,7 @@ static NTSTATUS make_buffer(void *p)
         if (a->len == 0) return 0;
         int deferred = a->ok == 2;
         int blit_scratch = a->ok == 3;
+        int staging = (a->ok == 4) && split_buf_heaps_on();
         a->ok = 0;
         MTLResourceOptions opts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
         id<MTLBuffer> b = nil;
@@ -9064,14 +9128,16 @@ static NTSTATUS make_buffer(void *p)
         // (256 MiB default, configurable via WINMAC_METAL_BUF_HEAP_MB); verify
         // 16 KiB page alignment required by mach_vm_remap.
         if (!deferred && a->len <= BUF_HEAP_MAX_ALLOC && (a->len & 0xffffull) == 0) {
-            NSUInteger heap_bytes = buf_heap_bytes();
+            NSUInteger heap_bytes = staging ? STAGING_HEAP_BYTES : buf_heap_bytes();
             MTLSizeAndAlign sa = [device heapBufferSizeAndAlignWithLength:a->len options:opts];
             if (sa.size > 0 && sa.size <= heap_bytes) {
                 os_unfair_lock_lock(&buf_heap_lock);
                 if (!buf_heaps) buf_heaps = [NSMutableArray new];
-                NSUInteger count = buf_heaps.count;
+                if (staging && !staging_buf_heaps) staging_buf_heaps = [NSMutableArray new];
+                NSMutableArray<id<MTLHeap>> *target_pool = staging ? staging_buf_heaps : buf_heaps;
+                NSUInteger count = target_pool.count;
                 for (NSUInteger k = 0; k < count; k++) {
-                    id<MTLHeap> h = buf_heaps[k];
+                    id<MTLHeap> h = target_pool[k];
                     if ([h maxAvailableSizeWithAlignment:sa.align] >= sa.size) {
                         id<MTLBuffer> cand = [h newBufferWithLength:a->len options:opts];
                         if (cand && ((uintptr_t)cand.contents & 0x3fffull) == 0) {
@@ -9082,7 +9148,7 @@ static NTSTATUS make_buffer(void *p)
                     }
                 }
                 if (!b) {
-                    { NSUInteger kp[3]; keep_heaps(kp); prune_heap_pool_locked(buf_heaps, kp[2]); }
+                    { NSUInteger kp[3]; keep_heaps(kp); prune_heap_pool_locked(target_pool, kp[2]); }
                     MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
                     hd.type = MTLHeapTypeAutomatic;
                     hd.storageMode = MTLStorageModeShared;
@@ -9092,7 +9158,7 @@ static NTSTATUS make_buffer(void *p)
                     id<MTLHeap> h = [device newHeapWithDescriptor:hd];
                     if (h) {
                         make_resident(h);
-                        [buf_heaps addObject:h];
+                        [target_pool addObject:h];
                         id<MTLBuffer> cand = [h newBufferWithLength:a->len options:opts];
                         if (cand && ((uintptr_t)cand.contents & 0x3fffull) == 0) {
                             b = cand;

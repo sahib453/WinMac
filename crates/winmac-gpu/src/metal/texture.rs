@@ -532,8 +532,10 @@ fn in_frame_reset() -> bool {
 }
 
 fn evict_dead_targets(frame: u64) {
-    /// Frames without a look-up before a target may go: some ten seconds.
-    const TARGET_AGE: u64 = 300;
+    /// Frames without a look-up before a target may go: some ten seconds (or ~3 s under pressure when opted in).
+    static RT_PRESSURE: OnceLock<bool> = OnceLock::new();
+    let rt_pressure = *RT_PRESSURE.get_or_init(|| crate::switch::on("WINMAC_RT_PRESSURE_EVICT"));
+    let target_age: u64 = if rt_pressure && super::governor::over() > 0 { 90 } else { 300 };
     if !target_evict() {
         return;
     }
@@ -545,7 +547,7 @@ fn evict_dead_targets(frame: u64) {
         for (&k, t) in &guard.map {
             if t.target
                 && t.reset_orphan.load(Ordering::Relaxed)
-                && frame.saturating_sub(t.last_used.load(Ordering::Relaxed)) >= TARGET_AGE
+                && frame.saturating_sub(t.last_used.load(Ordering::Relaxed)) >= target_age
             {
                 old.push((k, t.memory, t.width, t.height));
             }
@@ -571,7 +573,7 @@ fn evict_dead_targets(frame: u64) {
             t.target
                 && t.reset_orphan.load(Ordering::Relaxed)
                 && Arc::strong_count(t) == 1
-                && frame.saturating_sub(t.last_used.load(Ordering::Relaxed)) >= TARGET_AGE
+                && frame.saturating_sub(t.last_used.load(Ordering::Relaxed)) >= target_age
         });
         if still && let Some(t) = s.map.remove(&k) {
             t.evicted.store(true, Ordering::Release);
@@ -744,7 +746,16 @@ pub(crate) fn evict_unused(frame: u64) {
     const UNUSED_HIGH: u64 = 256 << 20;
     const UNUSED_LOW: u64 = 64 << 20;
     const TOTAL_HIGH: u64 = 3 << 30;
-    const MIN_AGE: u64 = 30;
+    static PRESSURE_EVICT: OnceLock<bool> = OnceLock::new();
+    let pressure_evict = *PRESSURE_EVICT.get_or_init(|| {
+        let on = crate::switch::on("WINMAC_PRESSURE_EVICT");
+        if on {
+            tracing::info!("WINMAC_PRESSURE_EVICT=1: scaling cold texture and wrap eviction under heavy governor pressure");
+        }
+        on
+    });
+    let over_now = super::governor::over();
+    let min_age: u64 = if pressure_evict && over_now > (256 << 20) { 15 } else { 30 };
     let (live_b, unused_b, mut cands) = {
         let (mut lb, mut ub) = (0u64, 0u64);
         let mut cands: Vec<(u64, (MemoryKey, u64), usize, u64)> = Vec::new();
@@ -759,7 +770,7 @@ pub(crate) fn evict_unused(frame: u64) {
                 } else {
                     ub += t.est_bytes;
                     let lu = t.last_used.load(Ordering::Relaxed);
-                    if frame.saturating_sub(lu) >= MIN_AGE {
+                    if frame.saturating_sub(lu) >= min_age {
                         cands.push((lu, k, t.memory, t.est_bytes));
                     }
                 }
@@ -792,7 +803,7 @@ pub(crate) fn evict_unused(frame: u64) {
         crate::list::metal::trim_rect_arenas(frame);
         crate::texback::trim_metal_free(frame);
     }
-    const MAX_EVICT_PER_PASS: usize = 256;
+    let max_evict_per_pass: usize = if pressure_evict && over > 0 { 1024 } else { 256 };
     let fixed = unused_b > UNUSED_HIGH || live_b + unused_b > TOTAL_HIGH;
     if fixed || over > 0 {
         drain_depth_twin_pool();
@@ -805,14 +816,14 @@ pub(crate) fn evict_unused(frame: u64) {
         let mut evicted = Vec::new();
         for (_, k, mem, sz) in cands {
             let fixed_done = !fixed || (rem_unused <= UNUSED_LOW && live_b + rem_unused <= TOTAL_HIGH);
-            if (fixed_done && gone_b >= over) || evicted.len() >= MAX_EVICT_PER_PASS {
+            if (fixed_done && gone_b >= over) || evicted.len() >= max_evict_per_pass {
                 break;
             }
             let mut s = shard(mem).0.write().unwrap_or_else(|e| e.into_inner());
             let ok = s.map.get(&k).is_some_and(|t| {
                 !t.target
                     && t.live_slots.load(Ordering::Acquire) == 0
-                    && frame.saturating_sub(t.last_used.load(Ordering::Relaxed)) >= MIN_AGE
+                    && frame.saturating_sub(t.last_used.load(Ordering::Relaxed)) >= min_age
             });
             if ok && let Some(t) = s.map.remove(&k) {
                 t.evicted.store(true, Ordering::Release);
@@ -3057,15 +3068,23 @@ fn release_raw_chunk(raw: RawChunk) {
 /// (oldest first, paced per pass) so burst allocations return to `buf_heaps`
 /// without causing alloc/`memset` churn on active streaming frames.
 fn trim_staging_pools(frame: u64) {
-    const POOL_IDLE_FRAMES: u64 = 60;
-    const PRESSURE_KEEP_CHUNKS: usize = 4;
-    const PRESSURE_KEEP_SMALL: usize = 32;
-    const TRIM_CHUNKS_PER_PASS: usize = 2;
-    const TRIM_SMALL_PER_PASS: usize = 16;
+    static AGGRESSIVE: OnceLock<bool> = OnceLock::new();
+    let aggressive = *AGGRESSIVE.get_or_init(|| {
+        let on = crate::switch::on("WINMAC_PRESSURE_POOL_TRIM");
+        if on {
+            tracing::info!("WINMAC_PRESSURE_POOL_TRIM=1: draining idle staging, rect, and read-back pools faster under governor pressure");
+        }
+        on
+    });
+    let (pool_idle_frames, keep_chunks, keep_small, trim_chunks, trim_small) = if aggressive {
+        (30u64, 2usize, 16usize, 8usize, 64usize)
+    } else {
+        (60u64, 4usize, 32usize, 2usize, 16usize)
+    };
 
     let dropped_large = {
         let mut free = FREE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
-        drain_idle_front(&mut free, frame, PRESSURE_KEEP_CHUNKS, POOL_IDLE_FRAMES, TRIM_CHUNKS_PER_PASS)
+        drain_idle_front(&mut free, frame, keep_chunks, pool_idle_frames, trim_chunks)
     };
     for raw in dropped_large {
         release_raw_chunk(raw);
@@ -3073,7 +3092,7 @@ fn trim_staging_pools(frame: u64) {
 
     let dropped_small = {
         let mut free = FREE_SMALL.lock().unwrap_or_else(|e| e.into_inner());
-        drain_idle_front(&mut free, frame, PRESSURE_KEEP_SMALL, POOL_IDLE_FRAMES, TRIM_SMALL_PER_PASS)
+        drain_idle_front(&mut free, frame, keep_small, pool_idle_frames, trim_small)
     };
     for raw in dropped_small {
         release_raw_chunk(raw);
@@ -3105,7 +3124,7 @@ impl StagingChunk {
             return Some(Self { raw: Some(raw) });
         }
         let m = super::metal()?;
-        if let Some(b) = m.new_buffer(size) {
+        if let Some(b) = m.new_staging_buffer(size) {
             return Some(Self {
                 raw: Some(RawChunk { at: b.cpu as *mut u8, len: size, handle: b.handle, virtual_alloc: false }),
             });

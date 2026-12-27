@@ -69,5 +69,6 @@ static void prune_empty_tex_heaps(void)
     os_unfair_lock_unlock(&tex_heap_lock);
     os_unfair_lock_lock(&buf_heap_lock);
     prune_heap_pool_locked(buf_heaps, keep[2]);
+    prune_heap_pool_locked(staging_buf_heaps, keep[2]);
     os_unfair_lock_unlock(&buf_heap_lock);
 }

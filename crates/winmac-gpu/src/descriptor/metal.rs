@@ -3684,8 +3684,17 @@ fn sweep_idle_shadows(frame: u64) {
     let_go_idle_shadows(frame);
 }
 
-/// Lets go every shadow that no slot shows and none has shown since frame `frame - SHADOW_IDLE_FRAMES`: how many.
+/// Lets go every shadow that no slot shows and none has shown since frame `frame - idle_frames`: how many.
 fn let_go_idle_shadows(frame: u64) -> usize {
+    static PRESSURE_SWEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let pressure_sweep = *PRESSURE_SWEEP.get_or_init(|| {
+        let on = crate::switch::on("WINMAC_SHADOW_PRESSURE_SWEEP");
+        if on {
+            tracing::info!("WINMAC_SHADOW_PRESSURE_SWEEP=1: faster idle shadow view release and map shrinking under pressure");
+        }
+        on
+    });
+    let idle_frames = if pressure_sweep && crate::metal::governor::over() > 0 { 90 } else { SHADOW_IDLE_FRAMES };
     let mut gone = Vec::new();
     {
         // Under the write lock no slot can take a hold of a shadow ([`shadow_typed_view`] holds the lock for that),
@@ -3694,7 +3703,7 @@ fn let_go_idle_shadows(frame: u64) -> usize {
         let Some(map) = guard.as_mut() else { return 0 };
         map.retain(|_, shadows| {
             shadows.retain(|_, s| {
-                let idle = s.uses.slots.load(Ordering::Acquire) == 0 && s.uses.idle_since.load(Ordering::Relaxed) + SHADOW_IDLE_FRAMES <= frame;
+                let idle = s.uses.slots.load(Ordering::Acquire) == 0 && s.uses.idle_since.load(Ordering::Relaxed) + idle_frames <= frame;
                 if idle {
                     gone.push((s.view_handle, s.buf, s.alloc_bytes, s.data_bytes));
                 }
@@ -3702,6 +3711,9 @@ fn let_go_idle_shadows(frame: u64) -> usize {
             });
             !shadows.is_empty()
         });
+        if pressure_sweep && map.capacity() >= 64 && map.capacity() > map.len().saturating_mul(4) {
+            map.shrink_to_fit();
+        }
         if !gone.is_empty() {
             // As in [`wrap_gone`]: a refresh's plan never holds a shadow that has gone.
             SHADOW_GENERATION.fetch_add(1, Ordering::Relaxed);
@@ -4364,6 +4376,8 @@ fn typed_view(
 /// for at least [`TYPED_IDLE_FRAMES`]) across all [`TYPED`] shards so dynamic
 /// typed buffer views on long-lived wraps do not accumulate indefinitely.
 pub(crate) fn evict_unused_typed(frame: u64) {
+    static PRESSURE_SWEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let pressure_sweep = *PRESSURE_SWEEP.get_or_init(|| crate::switch::on("WINMAC_SHADOW_PRESSURE_SWEEP"));
     for shard in &TYPED {
         let mut evicted: Vec<Arc<TypedView>> = Vec::new();
         {
@@ -4382,6 +4396,9 @@ pub(crate) fn evict_unused_typed(frame: u64) {
                     });
                     !by_wrap.is_empty()
                 });
+                if pressure_sweep && map.capacity() >= 64 && map.capacity() > map.len().saturating_mul(4) {
+                    map.shrink_to_fit();
+                }
             }
         }
         // Drop evicted `Arc<TypedView>` values outside the shard lock so

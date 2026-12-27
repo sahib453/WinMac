@@ -2545,11 +2545,14 @@ fn select_cold_unexposed_wraps(
 }
 
 fn evict_cold_unexposed_wraps(frame: u64) {
-    if !evict_idle_wraps_on() || super::governor::over() == 0 {
+    let over_now = super::governor::over();
+    if !evict_idle_wraps_on() || over_now == 0 {
         return;
     }
-    const MIN_AGE: u64 = 300;
-    const MAX_EVICT_WRAPS: usize = 32;
+    static PRESSURE_EVICT: OnceLock<bool> = OnceLock::new();
+    let pressure_evict = *PRESSURE_EVICT.get_or_init(|| crate::switch::on("WINMAC_PRESSURE_EVICT"));
+    let min_age: u64 = if pressure_evict && over_now > (256 << 20) { 120 } else { 300 };
+    let max_evict_wraps: usize = if pressure_evict { 128 } else { 32 };
     let cands: Vec<ColdWrapCandidate> = {
         let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
@@ -2558,7 +2561,7 @@ fn evict_cold_unexposed_wraps(frame: u64) {
                 continue;
             }
             let last_used = w.last_used.load(Ordering::Relaxed);
-            if frame.saturating_sub(last_used) < MIN_AGE {
+            if frame.saturating_sub(last_used) < min_age {
                 continue;
             }
             out.push(ColdWrapCandidate {
@@ -2581,7 +2584,7 @@ fn evict_cold_unexposed_wraps(frame: u64) {
     let wids: Vec<u64> = cands.iter().map(|c| c.wrap_id).collect();
     let exposed = super::pages::exposed_or_covered_ids(&page_ids);
     let pinned = crate::descriptor::metal::live_uses_in_batch(&wids);
-    let chosen = select_cold_unexposed_wraps(&cands, frame, MIN_AGE, &exposed, &pinned, MAX_EVICT_WRAPS);
+    let chosen = select_cold_unexposed_wraps(&cands, frame, min_age, &exposed, &pinned, max_evict_wraps);
     if chosen.is_empty() {
         return;
     }
@@ -2601,7 +2604,7 @@ fn evict_cold_unexposed_wraps(frame: u64) {
                 || !w.owned
                 || w.lazy.load(Ordering::Acquire)
                 || w.touched.load(Ordering::Acquire)
-                || frame.saturating_sub(w.last_used.load(Ordering::Relaxed)) < MIN_AGE
+                || frame.saturating_sub(w.last_used.load(Ordering::Relaxed)) < min_age
             {
                 continue;
             }

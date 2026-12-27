@@ -456,6 +456,21 @@ impl Metal {
         self.allocate_buffer(len, 0)
     }
 
+    /// Allocates a transient staging or arena buffer (`WINMAC_SPLIT_BUF_HEAPS=1`
+    /// places it in a dedicated 32 MiB `staging_buf_heaps` pool so long-lived
+    /// small buffers cannot pin burst staging heaps).
+    pub(crate) fn new_staging_buffer(&self, len: usize) -> Option<SharedBuffer> {
+        static SPLIT: OnceLock<bool> = OnceLock::new();
+        let split = *SPLIT.get_or_init(|| {
+            let on = crate::switch::on("WINMAC_SPLIT_BUF_HEAPS");
+            if on {
+                tracing::info!("WINMAC_SPLIT_BUF_HEAPS=1: transient staging buffers use dedicated 32 MiB heaps");
+            }
+            on
+        });
+        self.allocate_buffer(len, if split { 4 } else { 0 })
+    }
+
     /// Only expose the GPU handle. The download must write every block
     /// the following upload reads, including partial edge blocks.
     pub(crate) fn blit_scratch(&self, bytes: usize) -> Option<Handle> {

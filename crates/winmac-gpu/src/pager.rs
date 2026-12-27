@@ -1963,12 +1963,25 @@ static IDLE_STEPS: AtomicUsize = AtomicUsize::new(0);
 /// held meanwhile, so a hand-out waits for it; the frame line does not
 /// ([`line`]).
 fn reaper() {
+    static PRESSURE_REAP: OnceLock<bool> = OnceLock::new();
+    let pressure_reap = *PRESSURE_REAP.get_or_init(|| {
+        let on = crate::switch::on("WINMAC_PAGER_PRESSURE_REAP");
+        if on {
+            tracing::info!("WINMAC_PAGER_PRESSURE_REAP=1: reaping empty 32 MiB pager steps after 750 ms under governor pressure");
+        }
+        on
+    });
     loop {
         std::thread::sleep(std::time::Duration::from_millis(500));
         if IDLE_STEPS.load(Relaxed) == 0 {
             continue;
         }
-        let Some(before) = std::time::Instant::now().checked_sub(IDLE) else { continue };
+        let idle = if pressure_reap && crate::metal::governor::over() > 0 {
+            std::time::Duration::from_millis(750)
+        } else {
+            IDLE
+        };
+        let Some(before) = std::time::Instant::now().checked_sub(idle) else { continue };
         let started = std::time::Instant::now();
         let batch = state().as_mut().map(|s| s.collect_reap(before));
         let Some((due, decommitter)) = batch else { continue };

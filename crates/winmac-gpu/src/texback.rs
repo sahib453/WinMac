@@ -771,13 +771,17 @@ fn drain_idle_metal_free<T>(
 /// floor (oldest first, paced per pass) and buries them outside the lock.
 #[cfg(windows)]
 pub(crate) fn trim_metal_free(frame: u64) {
-    const METAL_FREE_PRESSURE_KEEP: usize = 4;
-    const METAL_FREE_IDLE_FRAMES: u64 = 60;
-    const METAL_FREE_TRIM_PER_PASS: usize = 2;
+    static AGGRESSIVE: OnceLock<bool> = OnceLock::new();
+    let aggressive = *AGGRESSIVE.get_or_init(|| crate::switch::on("WINMAC_PRESSURE_POOL_TRIM"));
+    let (keep, idle_frames, trim_per_pass) = if aggressive {
+        (2usize, 30u64, 8usize)
+    } else {
+        (4usize, 60u64, 2usize)
+    };
 
     let dropped = {
         let mut free = METAL_FREE.lock().unwrap_or_else(|e| e.into_inner());
-        drain_idle_metal_free(&mut free, frame, METAL_FREE_PRESSURE_KEEP, METAL_FREE_IDLE_FRAMES, METAL_FREE_TRIM_PER_PASS)
+        drain_idle_metal_free(&mut free, frame, keep, idle_frames, trim_per_pass)
     };
     for handle in dropped {
         crate::metal::memory::bury(handle);
