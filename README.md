@@ -225,6 +225,14 @@ Each entry says which Macs it applies to, by chip and Apple GPU family: M1 is fa
 
 **If an AI agent is setting WinMac up for you:** it must read this section, find your chip, and tell you which entries apply to your Mac before the first start.
 
+### Long Metal bridge rebuilds
+
+**Applies to Apple family 10 (M5), measured on M5 Pro only.** In the default build, the x86-64 Wine library and ARM64
+shader preparation library build in parallel. A clean build took about half as long on the M5 Pro and used about 390 MiB
+more peak build memory.
+Set `WINMAC_BRIDGE_PARALLEL=0` for a serial build. Other families use serial builds by default and can opt into parallel
+builds with `WINMAC_BRIDGE_PARALLEL=1`.
+
 ### HUD flicker with HDR10 and frame generation
 
 **Applies to: Apple family 10 (M5), measured on M5 Pro only.** On the Metal 4 presenter the last HDR10 draw can already contain the HUD. When it moves with the background in generated frames, the HUD flickers. Fixed by default since 26 Dec 2026 (`WINMAC_METALFX_FG_SCENE`, on with HDR). It separates the scene before the HUD blend and checks fast road edges, shadows and windshield reflections against both rendered pictures. It needs extra GPU work and a coverage texture. `WINMAC_METALFX_FG_SCENE=0` goes back. See [tuning](docs/tuning.md#hdr10-with-a-separate-hud).

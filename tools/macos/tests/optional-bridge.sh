@@ -5,8 +5,11 @@ cd "$(dirname "$0")/../../.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 sed -n '/^# 8\. The native Metal bridge/,/^# Leave the running app/p' setup.sh > "$work/build-step"
-# Substitute a compiler failure in the actual optional helper build.
-sed -n '/^guard=/,/^fi$/p' tools/macos/metal-bridge.sh | sed 's|/usr/bin/clang|./clang|' > "$work/guard-step"
+# Exercise the guard's staged build and publication with a failing compiler.
+{
+    sed -n '/^    guard="\$tmp_dir\/dualsense-volume"/,/^    fi$/p' tools/macos/metal-bridge.sh | sed 's|/usr/bin/clang|./clang|'
+    sed -n '/^if \[ -f "\$tmp_dir\/dualsense-volume" \]; then$/,/^fi$/p' tools/macos/metal-bridge.sh
+} > "$work/guard-step"
 cd "$work"
 mkdir -p tools/macos/fsr4 tools/metal/{bridge,frame-replay,fg-projection,fsr4} bin
 touch tools/metal/bridge/{dualsense.m,dualsense-volume.m,dualsense-usb.h} tools/metal/frame-replay/frame-capture.h
@@ -18,9 +21,9 @@ echo "$@" > flags
 exit 1
 SH
 chmod +x clang
-mkdir -p out/x86_64-unix
+mkdir -p out/x86_64-unix staging
 echo old > out/x86_64-unix/dualsense-volume
-out=out unix_dir=x86_64-unix bridge=tools/metal/bridge /bin/sh -eu guard-step 2> error
+out=out unix_dir=x86_64-unix bridge=tools/metal/bridge tmp_dir=staging /bin/sh -eu guard-step 2> error
 test ! -e out/x86_64-unix/dualsense-volume
 grep -q 'Temporary DualSense volume is unavailable' error
 if grep -q -- -Werror flags; then exit 1; fi
