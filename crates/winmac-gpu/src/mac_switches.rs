@@ -332,6 +332,193 @@ pub(crate) fn dxil_fast_math() -> bool {
     })
 }
 
+/// Whether `winmac_shader::emit::Options::light_descalar` applies: only with
+/// `WINMAC_LIGHT_DESCALAR=1`.
+pub(crate) fn light_descalar() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_LIGHT_DESCALAR").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_LIGHT_DESCALAR=1: lanes of light loops in translated compute shaders take their own lights");
+        }
+        on
+    })
+}
+
+/// `winmac_shader::emit::Options::lazy_mat_sink`: `WINMAC_LAZY_MAT_SINK=1` or
+/// `2`; anything else is off.
+pub(crate) fn lazy_mat_sink() -> u8 {
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        let level = match std::env::var("WINMAC_LAZY_MAT_SINK").ok().as_deref().map(str::trim) {
+            Some("1") => 1,
+            Some("2") => 2,
+            _ => 0,
+        };
+        if level != 0 {
+            tracing::info!(level, "WINMAC_LAZY_MAT_SINK: reads of read-only buffers move down to where translated shaders use them");
+        }
+        level
+    })
+}
+
+/// Whether `winmac_shader::emit::Options::counted_loops` applies: only with
+/// `WINMAC_COUNTED_LOOPS=1`.
+pub(crate) fn counted_loops() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_COUNTED_LOOPS").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_COUNTED_LOOPS=1: loops that end by themselves are not counted in translated shaders");
+        }
+        on
+    })
+}
+
+/// Whether `winmac_shader::emit::Options::no_loop_discard` applies: only with
+/// `WINMAC_NO_LOOP_DISCARD=1`.
+pub(crate) fn no_loop_discard() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_NO_LOOP_DISCARD").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_NO_LOOP_DISCARD=1: loops add no discard to translated pixel shaders");
+        }
+        on
+    })
+}
+
+/// Whether `winmac_shader::emit::Options::meet_together` applies: only with
+/// `WINMAC_MEET_TOGETHER=1`.
+pub(crate) fn meet_together() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_MEET_TOGETHER").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_MEET_TOGETHER=1: hand-overs in a row share one group wait in translated compute shaders");
+        }
+        on
+    })
+}
+
+/// `winmac_shader::emit::Options::join_reads`: `WINMAC_JOIN_READS=1` or `2`;
+/// anything else is off. Only where the converter adds no bounds checks to any
+/// program: with them a read of four dwords across a view's end may lose those
+/// inside.
+pub(crate) fn join_reads() -> u8 {
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        let var = |name: &str| std::env::var(name).ok();
+        let asked = var("WINMAC_JOIN_READS");
+        let (bounds, bounds_for) = (var("WINMAC_METAL_BOUNDS"), var("WINMAC_METAL_BOUNDS_FOR"));
+        let level = join_reads_from(asked.as_deref(), bounds.as_deref(), bounds_for.as_deref());
+        if level != 0 {
+            tracing::info!(level, "WINMAC_JOIN_READS: neighbouring dwords of read-only buffers are read together in translated shaders");
+        } else if join_reads_from(asked.as_deref(), Some("0"), None) != 0 {
+            tracing::warn!("WINMAC_JOIN_READS is off: it needs WINMAC_METAL_BOUNDS=0 and no WINMAC_METAL_BOUNDS_FOR");
+        }
+        level
+    })
+}
+
+fn join_reads_from(value: Option<&str>, bounds: Option<&str>, bounds_for: Option<&str>) -> u8 {
+    let unchecked = bounds.map(str::trim) == Some("0") && matches!(bounds_for.map(str::trim), None | Some("" | "0"));
+    match value.map(str::trim) {
+        Some("1") if unchecked => 1,
+        Some("2") if unchecked => 2,
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod join_reads_tests {
+    use super::join_reads_from;
+
+    #[test]
+    fn reads_are_joined_only_without_bounds_checks() {
+        assert_eq!(join_reads_from(None, Some("0"), None), 0);
+        assert_eq!(join_reads_from(Some("1"), Some("0"), None), 1);
+        assert_eq!(join_reads_from(Some(" 2 "), Some("0"), Some("0")), 2);
+        assert_eq!(join_reads_from(Some("0"), Some("0"), None), 0);
+        for (bounds, bounds_for) in [(None, None), (Some("1"), None), (Some("0"), Some("1"))] {
+            assert_eq!(join_reads_from(Some("2"), bounds, bounds_for), 0);
+        }
+    }
+}
+
+/// Whether `winmac_shader::emit::Options::remat_ro` applies: only with
+/// `WINMAC_REMAT_RO=1`.
+pub(crate) fn remat_ro() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_REMAT_RO").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_REMAT_RO=1: reads of read-only buffers are made again where translated shaders use them");
+        }
+        on
+    })
+}
+
+/// Whether `winmac_shader::emit::Options::remat_cheap` applies: only with
+/// `WINMAC_REMAT_CHEAP=1`.
+pub(crate) fn remat_cheap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_REMAT_CHEAP").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_REMAT_CHEAP=1: cheap values are made again after crowded blocks of translated shaders");
+        }
+        on
+    })
+}
+
+/// `winmac_shader::emit::Options::tgsm_spill`: `WINMAC_TGSM_SPILL=1` or `2`;
+/// anything else is off.
+pub(crate) fn tgsm_spill() -> u8 {
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        let level = tgsm_spill_from(std::env::var("WINMAC_TGSM_SPILL").ok().as_deref());
+        if level != 0 {
+            tracing::info!(level, "WINMAC_TGSM_SPILL: long-lived values of large compute programs wait in thread-group shared memory");
+        }
+        level
+    })
+}
+
+fn tgsm_spill_from(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    }
+}
+
+/// Whether `winmac_shader::emit::Options::first_lane` applies: only with
+/// `WINMAC_FIRST_LANE=1`.
+pub(crate) fn first_lane() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_FIRST_LANE").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_FIRST_LANE=1: needless reads of the wave's first lane are left out of translated shaders");
+        }
+        on
+    })
+}
+
+/// Whether `winmac_shader::emit::Options::typed_fuse` applies: only with
+/// `WINMAC_TYPED_FUSE=1`.
+pub(crate) fn typed_fuse() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_TYPED_FUSE").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_TYPED_FUSE=1: typed buffer reads that branch alike share one branch in translated shaders");
+        }
+        on
+    })
+}
+
 /// Whether exact shorter f16 roundings apply
 /// (`winmac_shader::emit::Options::f16_lean`, `lower::f16_lean`): only with
 /// `WINMAC_F16_LEAN=1`. Produces the same bits as the default exact forms.
