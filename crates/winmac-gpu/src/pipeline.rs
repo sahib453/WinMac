@@ -534,6 +534,21 @@ fn ray_clean_options(_stage: &str, _container: &[u8]) -> Option<winmac_shader::e
     None
 }
 
+/// Keep the prewarmer and live translator on the same per-program options.
+#[cfg(any(windows, target_os = "macos"))]
+fn program_options(
+    stage: &str,
+    container: &[u8],
+    options: Option<winmac_shader::emit::Options>,
+) -> winmac_shader::emit::Options {
+    let mut options = options.or_else(|| ray_clean_options(stage, container)).unwrap_or_else(crate::shader_cache::runtime_options);
+    // Here and not in `shader_cache.rs`: that file's text is part of every translation's key.
+    if options.halves_local && crate::mac_switches::halves_local_for(container) {
+        options = crate::mac_switches::halves_apart(options);
+    }
+    options
+}
+
 /// The translation, and whether it came from the cache.
 #[cfg(any(windows, target_os = "macos"))]
 fn translate(
@@ -541,11 +556,7 @@ fn translate(
     container: &[u8],
     options: Option<winmac_shader::emit::Options>,
 ) -> (Result<Translated, String>, bool) {
-    let mut options = options.or_else(|| ray_clean_options(stage, container)).unwrap_or_else(crate::shader_cache::runtime_options);
-    // Here and not in `shader_cache.rs`: that file's text is part of every translation's key.
-    if options.halves_local && crate::mac_switches::halves_local_for(container) {
-        options = crate::mac_switches::halves_apart(options);
-    }
+    let options = program_options(stage, container, options);
     let (host, cached) = crate::shader_cache::host_shader_with(container, options);
     (host.and_then(|host| with_resources(container, host)), cached)
 }
@@ -1654,6 +1665,40 @@ impl Prebuild {
         }
     }
 
+    /// Reuse stage one's translation for a standalone graphics warm only. The Metal
+    /// converter consumes host DXIL and the root signature, never the live resource
+    /// walk. Keep the usual walk for replacements and for different program options.
+    pub fn warm_graphics_ir(
+        container: &[u8],
+        host: &winmac_shader::emit::HostShader,
+    ) -> Result<(), String> {
+        let (stage, vis) = Self::graphics_stage(host.stage).ok_or("expected a graphics shader")?;
+        if !Self::can_reuse_ir(stage, container) {
+            return Self::warm_shader_ir(stage, container);
+        }
+        let m = crate::metal::metal().ok_or("no Metal backend")?;
+        metal::MetalPipeline::warm_host_ir(m, host, vis)
+    }
+
+    fn graphics_stage(stage: winmac_shader::HwStage) -> Option<(&'static str, winmac_shader::emit::root::Visibility)> {
+        use winmac_shader::{HwStage, emit::root::Visibility};
+        match stage {
+            HwStage::Vs => Some(("vertex", Visibility::Vertex)),
+            HwStage::Ms => Some(("mesh", Visibility::Mesh)),
+            HwStage::Ps => Some(("pixel", Visibility::Pixel)),
+            _ => None,
+        }
+    }
+
+    fn can_reuse_ir(stage: &str, container: &[u8]) -> bool {
+        if crate::shader_replace::on() {
+            return false;
+        }
+        let hash = blake3::hash(container);
+        let special = lighting_options(stage, &hash.to_hex()[..16]);
+        program_options(stage, container, special) == crate::shader_cache::runtime_options()
+    }
+
     /// Stage-2 Metal IR pre-warming for a standalone vertex, mesh, or pixel
     /// shader container (populates `<cache>/metal/.../ir/*.ir` ahead of play).
     pub fn warm_shader_ir(stage: &'static str, container: &[u8]) -> Result<(), String> {
@@ -1851,6 +1896,54 @@ mod tests {
             None
         });
         assert_eq!(*seen.borrow(), [("vertex", 0x1000, 7)]);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn graphics_warm_excludes_compute_and_preserves_visibility() {
+        use winmac_shader::{HwStage, emit::root::Visibility};
+        assert_eq!(Prebuild::graphics_stage(HwStage::Vs), Some(("vertex", Visibility::Vertex)));
+        assert_eq!(Prebuild::graphics_stage(HwStage::Ps), Some(("pixel", Visibility::Pixel)));
+        assert_eq!(Prebuild::graphics_stage(HwStage::Ms), Some(("mesh", Visibility::Mesh)));
+        assert_eq!(Prebuild::graphics_stage(HwStage::Cs), None);
+    }
+
+    /// Optional local equivalence check. The directory is read only and no shader is printed.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    #[ignore = "requires WINMAC_TEST_IR_DIR with local containers"]
+    fn graphics_ir_matches_second_lookup() {
+        let path = std::env::var_os("WINMAC_TEST_IR_DIR").unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        crate::shader_cache::use_shader_cache(cache.path().into()).unwrap();
+        let mut files: Vec<_> = std::fs::read_dir(path).unwrap().flatten()
+            .flat_map(|d| std::fs::read_dir(d.path()).into_iter().flatten().flatten())
+            .map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "bin")).collect();
+        files.sort();
+        let mut checked = 0;
+        let mut old = std::time::Duration::ZERO;
+        let mut new = std::time::Duration::ZERO;
+        for path in files {
+            let bytes = crate::read_file(&path).unwrap();
+            let Ok(host) = crate::shader_cache::host_shader(&bytes).0 else { continue };
+            let Some((stage, vis)) = Prebuild::graphics_stage(host.stage) else { continue };
+            let t = std::time::Instant::now();
+            if !Prebuild::can_reuse_ir(stage, &bytes) { continue; }
+            let eligibility = t.elapsed();
+            let t = std::time::Instant::now();
+            let baseline = Shader::new(stage, &bytes);
+            let translated = baseline.translated().unwrap();
+            let a = metal::MetalPipeline::ir_input(&translated.host, vis).unwrap();
+            old += t.elapsed();
+            let t = std::time::Instant::now();
+            let b = metal::MetalPipeline::ir_input(&host, vis).unwrap();
+            new += eligibility + t.elapsed();
+            assert!(a == b, "different Metal converter input");
+            checked += 1;
+            if checked == 128 { break; }
+        }
+        eprintln!("checked={checked} second_lookup={old:?} reuse={new:?}");
+        assert!(checked > 0);
     }
 
     /// A spilled container leaves memory, is on disk whole, and one already

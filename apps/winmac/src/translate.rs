@@ -549,6 +549,7 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
         && std::env::var("WINMAC_PREWARM_METAL").as_deref() != Ok("0")
         && std::env::var_os("WINMAC_METAL_NO_CACHE").is_none()
         && std::env::var("WINMAC_METAL_CACHE").as_deref() != Ok("0");
+    let reuse_ir = std::env::var("WINMAC_REUSE_IR_INPUT").as_deref() == Ok("1");
     if warm_metal {
         winmac_gpu::pipeline::enable_prebuild_mode();
     }
@@ -630,7 +631,12 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
                                                 HwStage::Ps => "pixel",
                                                 _ => unreachable!(),
                                             };
-                                            if winmac_gpu::pipeline::Prebuild::warm_shader_ir(stage, container).is_ok() {
+                                            let result = if reuse_ir {
+                                                winmac_gpu::pipeline::Prebuild::warm_graphics_ir(container, host)
+                                            } else {
+                                                winmac_gpu::pipeline::Prebuild::warm_shader_ir(stage, container)
+                                            };
+                                            if result.is_ok() {
                                                 metal_counts[0].fetch_add(1, Ordering::Relaxed);
                                             } else {
                                                 metal_counts[3].fetch_add(1, Ordering::Relaxed);

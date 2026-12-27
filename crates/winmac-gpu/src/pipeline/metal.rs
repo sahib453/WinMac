@@ -625,17 +625,35 @@ impl MetalPipeline {
         let translated = stage_shader
             .translated()
             .ok_or_else(|| "shader did not translate".to_owned())?;
+        Self::warm_host_ir(m, &translated.host, vis)
+    }
+
+    pub(super) fn warm_host_ir(
+        m: &crate::metal::Metal,
+        host: &winmac_shader::emit::HostShader,
+        vis: Visibility,
+    ) -> Result<(), String> {
+        if let Some(container) = Self::ir_input(host, vis)? {
+            m.warm_shader_ir(&container)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn ir_input(
+        host: &winmac_shader::emit::HostShader,
+        vis: Visibility,
+    ) -> Result<Option<Vec<u8>>, String> {
         if vis == Visibility::Mesh
             && super::link_mesh_outputs()
-            && winmac_shader::emit::mesh_outputs(&translated.host.dxil)
+            && winmac_shader::emit::mesh_outputs(&host.dxil)
                 .is_some_and(|o| o.bytes() > super::link_mesh_over())
         {
-            return Ok(());
+            return Ok(None);
         }
-        let l = layout(&[(&translated.host, vis)], vis == Visibility::All, true);
-        let container = with_root_signature(&translated.host.dxil, &l.root.for_stage(vis).serialize())
+        let l = layout(&[(host, vis)], vis == Visibility::All, true);
+        let container = with_root_signature(&host.dxil, &l.root.for_stage(vis).serialize())
             .map_err(|e| format!("root signature: {e}"))?;
-        m.warm_shader_ir(&container)
+        Ok(Some(container))
     }
 
     fn build(
