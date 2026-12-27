@@ -17,11 +17,12 @@ if [ -z "$mingw_cc" ] && command -v brew >/dev/null 2>&1; then
     mingw_cc="$(brew --prefix)/bin/x86_64-w64-mingw32-gcc"
 fi
 [ -x "$mingw_cc" ] || { echo "msc-pool.sh: x86_64-w64-mingw32-gcc not found" >&2; exit 1; }
-sh tools/macos/metal-bridge.sh "$tmp/out" "$mingw_cc"
+WINMAC_BRIDGE_PARALLEL=1 sh tools/macos/metal-bridge.sh "$tmp/out" "$mingw_cc"
 test -f "$tmp/out/x86_64-unix/winmac_metal.so"
 test -f "$tmp/out/arm64-unix/winmac_metal.dylib"
 test -x "$tmp/out/x86_64-unix/winmac-msc-worker"
 test -f "$tmp/out/x86_64-windows/winmac_metal.dll"
+sh tools/macos/native-bridge.sh "$tmp/out/arm64-unix/winmac_metal.dylib"
 file "$tmp/out/x86_64-unix/winmac_metal.so" | grep -q 'x86_64'
 file "$tmp/out/arm64-unix/winmac_metal.dylib" | grep -q 'arm64'
 nm -gU "$tmp/out/arm64-unix/winmac_metal.dylib" | grep -q ___wine_unix_call_funcs

@@ -8,11 +8,9 @@
 # full path (WINMAC_METAL_DLL) or from beside winmac.exe; Wine then loads
 # the WINEDLLPATH copy and binds the library to it.
 #
-# WINDOWS_CC is the llvm-mingw clang for x86_64-w64-mingw32. The sources are
-# kept here because the repository's asset policy allows shell scripts but
-# not C or Objective-C files. The library is x86_64 because winmac.exe runs
-# under Rosetta: one process, one architecture. macOS 15 is the floor: the
-# backend keeps all its memory resident through one MTLResidencySet.
+# WINMAC_BRIDGE_ARCH=arm64 selects native ARM64 Wine. Pass the ARM64EC
+# Windows compiler to build the aarch64-unix and aarch64-windows pair.
+# Both modes also produce an ARM64 dylib for native shader preparation.
 set -e
 out="$1"
 cc="$2"
@@ -52,44 +50,55 @@ case "$bridge_arch" in
         exit 2
         ;;
 esac
+# Peak build memory with overlapping clang jobs was measured on M5 Pro only.
+parallel="${WINMAC_BRIDGE_PARALLEL:-auto}"
+case "$parallel" in
+    auto)
+        case "$(sysctl -n machdep.cpu.brand_string 2>/dev/null || :)" in
+            'Apple M5'|'Apple M5 '*) parallel=1 ;;
+            *) parallel=0 ;;
+        esac
+        ;;
+    0|1) ;;
+    *) echo "unsupported WINMAC_BRIDGE_PARALLEL: $parallel (expected auto, 0 or 1)" >&2; exit 2 ;;
+esac
 mkdir -p "$out/$unix_dir" "$out/$win_dir" "$out/arm64-unix"
-# The opt-in volume guard is a separate program. Never leave an old guard
-# beside a new bridge if this SDK cannot build it.
-guard="$out/$unix_dir/dualsense-volume"
-if ! /usr/bin/clang -arch arm64 -mmacosx-version-min=15.0 -O2 -fobjc-arc -Wall -Wno-unused-function \
-    "$bridge/dualsense-volume.m" -framework Foundation -framework CoreAudio -framework QuartzCore \
-    -framework IOKit -o "$guard"; then
-    rm -f "$guard"
-    echo "Temporary DualSense volume is unavailable for $out. Continuing without it." >&2
-fi
-so="$out/$unix_dir/winmac_metal.so"
-dylib="$out/arm64-unix/winmac_metal.dylib"
-dll="$out/$win_dir/winmac_metal.dll"
 # Keep final basenames inside a temp directory so PE export tables (emitted
 # on ARM64EC) record `winmac_metal.dll` rather than a temp suffix, which
 # Wine 12's find_builtin_dll matches when binding the Unix library.
 tmp_dir=$(mktemp -d "$out/bridge.tmp.XXXXXX")
 bridge_src="$tmp_dir/winmac_metal_bridge.m"
-so_tmp="$tmp_dir/winmac_metal.so"
-dll_tmp="$tmp_dir/winmac_metal.dll"
-trap 'rm -rf "$tmp_dir"' EXIT
+jobs=
+starting_jobs=0
+interrupted=0
+interrupt() {
+    if [ "$starting_jobs" = 1 ]; then
+        interrupted=$1
+    else
+        exit "$1"
+    fi
+}
+stop_jobs() {
+    # Each background job has a process group that includes its compiler's children.
+    for pid in $jobs; do
+        kill -TERM -- "-$pid" 2>/dev/null || :
+    done
+    for pid in $jobs; do
+        wait "$pid" 2>/dev/null || :
+    done
+}
+trap 'stop_jobs; rm -rf "$tmp_dir"' EXIT
+trap 'interrupt 129' HUP
+trap 'interrupt 130' INT
+trap 'interrupt 143' TERM
 
-# The optional native FSR 4 adapter (WINMAC_BUILD_FSR4=1, tools/macos/fsr4) targets macOS 26. The standard build
-# does not require that SDK, a model or the C++ runtime.
-set -- -mmacosx-version-min=15.0
 if [ "${WINMAC_BUILD_FSR4:-0}" = 1 ]; then
-    # The optional FSR bridge replaces the whole Metal library. Include
-    # the same opt-in speaker path so changing upscalers keeps wired audio.
+    # The FSR bridge also includes the opt-in wired controller speaker.
     usb_flags="$usb_flags -DWM_USB_SPEAKER"
-    fsr_src="$(cd "$(dirname "$0")" && pwd)/fsr4"
-    fsr_dir="$out/fsr4"
-    mkdir -p "$fsr_dir"
-    WINMAC_BRIDGE_ARCH="$clang_arch" sh "$fsr_src/build.sh" "${WINMAC_FSR4_ROOT:-$HOME/Library/Application Support/fsr4-native-macos}" "$fsr_dir/winmac_fsr4.o"
-    set -- -mmacosx-version-min=26.0 -DWINMAC_HAVE_FSR4=1 -I"$fsr_dir" -x none "$fsr_dir/winmac_fsr4.o" -lc++
 fi
 
 # The launcher needs the same family before the title chooses its output size.
-cat > "$out/winmac-family.h" <<'HEADER'
+cat > "$tmp_dir/winmac-family.h" <<'HEADER'
 #import <Metal/Metal.h>
 static int winmac_family(id<MTLDevice> gpu)
 {
@@ -99,22 +108,6 @@ static int winmac_family(id<MTLDevice> gpu)
     return 0;
 }
 HEADER
-/usr/bin/clang -O2 -fobjc-arc -include "$out/winmac-family.h" -x objective-c - \
-    -framework Metal -framework Foundation -o "$out/gpu-family" <<'PROBE'
-#include <stdio.h>
-int main(void) {
-    @autoreleasepool { printf("%d\n", winmac_family(MTLCreateSystemDefaultDevice())); }
-    return 0;
-}
-PROBE
-
-if [ "$clang_arch" = x86_64 ]; then
-    /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O3 -g \
-        -Wall -Wno-unused-function -o "$out/x86_64-unix/winmac-msc-worker" \
-        "$bridge/msc-worker.c" -lpthread
-    codesign -s - -f "$out/x86_64-unix/winmac-msc-worker" 2>/dev/null
-fi
-
 cat > "$bridge_src" <<'OBJC'
 // The unix side of WinMac's Metal backend. Wine calls these entries from
 // winmac.exe through ntdll's __wine_unix_call with one argument pointer, on
@@ -9371,31 +9364,64 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     memory_writable,
 };
 OBJC
-/usr/bin/clang -include "$out/winmac-family.h" -arch "$clang_arch" "$@" -O2 -g -fobjc-arc -fvisibility=hidden \
-    -iquote "$(dirname "$0")/../metal/frame-replay" \
-    -iquote "$(dirname "$0")/../metal/bridge" \
-    -Wall -Wno-unused-function -dynamiclib -install_name @rpath/winmac_metal.so -o "$so_tmp" \
-    -I"$bridge" "$controller" $usb_flags -framework CoreAudio -framework GameController -framework CoreHaptics \
-    -I"$(dirname "$0")/../.." -x objective-c "$bridge_src" -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit
-codesign -s "${WINE_SIGNING_IDENTITY:--}" -f "$so_tmp" 2>/dev/null || codesign -s - -f "$so_tmp" 2>/dev/null
-nm -gU "$so_tmp" | grep -q ___wine_unix_call_funcs || { echo "$so: no __wine_unix_call_funcs" >&2; exit 1; }
-mv -f "$so_tmp" "$so"
-
-if [ "$clang_arch" = x86_64 ]; then
-    /usr/bin/clang -include "$out/winmac-family.h" -arch arm64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
+build_library() {
+    arch=$1
+    name=$2
+    identity=$3
+    shift 3
+    /usr/bin/clang -include "$tmp_dir/winmac-family.h" -arch "$arch" "$@" -O2 -g -fobjc-arc -fvisibility=hidden \
         -iquote "$(dirname "$0")/../metal/frame-replay" \
         -iquote "$(dirname "$0")/../metal/bridge" \
-        -Wall -Wno-unused-function -dynamiclib -install_name @rpath/winmac_metal.dylib -o "$dylib" \
+        -Wall -Wno-unused-function -dynamiclib -install_name "@rpath/$name" -o "$tmp_dir/$name" \
         -I"$bridge" "$controller" $usb_flags -framework CoreAudio -framework GameController -framework CoreHaptics \
         -I"$(dirname "$0")/../.." -x objective-c "$bridge_src" -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit
-    codesign -s - -f "$dylib" 2>/dev/null
-    nm -gU "$dylib" | grep -q ___wine_unix_call_funcs || { echo "$dylib: no __wine_unix_call_funcs" >&2; exit 1; }
-else
-    cp -f "$so" "$dylib"
-fi
-[ "$cc" = none ] && exit 0
+    codesign -s "$identity" -f "$tmp_dir/$name" 2>/dev/null || codesign -s - -f "$tmp_dir/$name" 2>/dev/null
+    nm -gU "$tmp_dir/$name" | grep -q ___wine_unix_call_funcs || { echo "$name: no __wine_unix_call_funcs" >&2; exit 1; }
+}
 
-"$cc" -O2 -shared -o "$dll_tmp" -x c - <<'C'
+build_wine_library() {
+    set -- -mmacosx-version-min=15.0
+    if [ "${WINMAC_BUILD_FSR4:-0}" = 1 ]; then
+        fsr_src="$(cd "$(dirname "$0")" && pwd)/fsr4"
+        fsr_dir="$tmp_dir/fsr4"
+        mkdir -p "$fsr_dir"
+        WINMAC_BRIDGE_ARCH="$clang_arch" sh "$fsr_src/build.sh" "${WINMAC_FSR4_ROOT:-$HOME/Library/Application Support/fsr4-native-macos}" "$fsr_dir/winmac_fsr4.o"
+        set -- -mmacosx-version-min=26.0 -DWINMAC_HAVE_FSR4=1 -I"$fsr_dir" -x none "$fsr_dir/winmac_fsr4.o" -lc++
+    fi
+    build_library "$clang_arch" winmac_metal.so "${WINE_SIGNING_IDENTITY:--}" "$@"
+    if [ "$clang_arch" = arm64 ]; then
+        cp -f "$tmp_dir/winmac_metal.so" "$tmp_dir/winmac_metal.dylib"
+    fi
+}
+
+build_helpers() {
+    # The opt-in volume guard is a separate program. Never leave an old guard
+    # beside a new bridge if this SDK cannot build it.
+    guard="$tmp_dir/dualsense-volume"
+    if ! /usr/bin/clang -arch arm64 -mmacosx-version-min=15.0 -O2 -fobjc-arc -Wall -Wno-unused-function \
+        "$bridge/dualsense-volume.m" -framework Foundation -framework CoreAudio -framework QuartzCore \
+        -framework IOKit -o "$guard"; then
+        rm -f "$guard"
+        echo "Temporary DualSense volume is unavailable for $out. Continuing without it." >&2
+    fi
+    /usr/bin/clang -O2 -fobjc-arc -include "$tmp_dir/winmac-family.h" -x objective-c - \
+        -framework Metal -framework Foundation -o "$tmp_dir/gpu-family" <<'PROBE'
+#include <stdio.h>
+int main(void) {
+    @autoreleasepool { printf("%d\n", winmac_family(MTLCreateSystemDefaultDevice())); }
+    return 0;
+}
+PROBE
+
+    if [ "$clang_arch" = x86_64 ]; then
+        /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O3 -g \
+            -Wall -Wno-unused-function -o "$tmp_dir/winmac-msc-worker" \
+            "$bridge/msc-worker.c" -lpthread
+        codesign -s - -f "$tmp_dir/winmac-msc-worker" 2>/dev/null
+    fi
+
+    [ "$cc" != none ] || return 0
+    "$cc" -O2 -shared -o "$tmp_dir/winmac_metal.dll" -x c - <<'C'
 /* The PE side of the Metal bridge: nothing but a module for Wine to bind
    winmac_metal.so to. WinMac finds the library's calls through ntdll. */
 #include <windows.h>
@@ -9405,11 +9431,67 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
     return TRUE;
 }
 C
-# Wine treats a PE file as builtin when "Wine builtin DLL" and a NUL are at
-# offset 0x40 (server/mapping.c). That is in the DOS stub, before the PE
-# header (its offset is the 32-bit word at 0x3c), which must start at 0x60
-# or later for the 32 bytes to fit.
-pe=$(od -An -t u4 -j 60 -N 4 "$dll_tmp" | tr -d ' ')
-[ "$pe" -ge 96 ] || { echo "$dll: PE header at $pe, inside the builtin mark" >&2; exit 1; }
-{ printf 'Wine builtin DLL'; head -c 16 /dev/zero; } | dd of="$dll_tmp" bs=1 seek=64 conv=notrunc 2>/dev/null
-mv -f "$dll_tmp" "$dll"
+    # Wine treats a PE file as builtin when "Wine builtin DLL" and a NUL are at
+    # offset 0x40 (server/mapping.c). That is in the DOS stub, before the PE
+    # header (its offset is the 32-bit word at 0x3c), which must start at 0x60
+    # or later for the 32 bytes to fit.
+    pe=$(od -An -t u4 -j 60 -N 4 "$tmp_dir/winmac_metal.dll" | tr -d ' ')
+    [ "$pe" -ge 96 ] || { echo "$out/$win_dir/winmac_metal.dll: PE header at $pe, inside the builtin mark" >&2; exit 1; }
+    { printf 'Wine builtin DLL'; head -c 16 /dev/zero; } | dd of="$tmp_dir/winmac_metal.dll" bs=1 seek=64 conv=notrunc 2>/dev/null
+}
+
+if [ "$parallel" = 1 ]; then
+    # At most two large clang jobs and one job for the small helpers and PE stub.
+    # The offline ARM64 library can start before the Wine library's FSR adapter.
+    # Defer signal cleanup until every started group has been recorded.
+    starting_jobs=1
+    set -m
+    build_helpers &
+    jobs=$!
+    build_wine_library &
+    jobs="$jobs $!"
+    if [ "$clang_arch" = x86_64 ]; then
+        build_library arm64 winmac_metal.dylib - -mmacosx-version-min=15.0 &
+        jobs="$jobs $!"
+    fi
+    set +m
+    starting_jobs=0
+    [ "$interrupted" = 0 ] || exit "$interrupted"
+    for pid in $jobs; do
+        wait "$pid"
+        jobs=${jobs#"$pid"}
+        jobs=${jobs# }
+    done
+else
+    build_helpers
+    build_wine_library
+    if [ "$clang_arch" = x86_64 ]; then
+        build_library arm64 winmac_metal.dylib - -mmacosx-version-min=15.0
+    fi
+fi
+
+# Native shader preparation compares the two libraries' modification times.
+if [ "$tmp_dir/winmac_metal.so" -nt "$tmp_dir/winmac_metal.dylib" ]; then
+    touch -r "$tmp_dir/winmac_metal.so" "$tmp_dir/winmac_metal.dylib"
+fi
+if [ -d "$tmp_dir/fsr4" ]; then
+    mkdir -p "$out/fsr4"
+    mv -f "$tmp_dir/fsr4/winmac_fsr4.h" "$tmp_dir/fsr4/winmac_fsr4.o" "$out/fsr4/"
+fi
+mv -f "$tmp_dir/winmac-family.h" "$tmp_dir/gpu-family" "$out/"
+if [ -f "$tmp_dir/dualsense-volume" ]; then
+    mv -f "$tmp_dir/dualsense-volume" "$out/$unix_dir/"
+else
+    rm -f "$out/$unix_dir/dualsense-volume"
+fi
+if [ "$clang_arch" = x86_64 ]; then
+    cp -R "$tmp_dir/winmac-msc-worker.dSYM" "$out/$unix_dir/"
+    cp -R "$tmp_dir/winmac_metal.dylib.dSYM" "$out/arm64-unix/"
+    mv -f "$tmp_dir/winmac-msc-worker" "$out/$unix_dir/"
+fi
+mv -f "$tmp_dir/winmac_metal.dylib" "$out/arm64-unix/"
+mv -f "$tmp_dir/winmac_metal.so" "$out/$unix_dir/"
+# WINDOWS_CC=none leaves any previously built PE stub in place.
+if [ "$cc" != none ]; then
+    mv -f "$tmp_dir/winmac_metal.dll" "$out/$win_dir/"
+fi
