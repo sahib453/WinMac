@@ -125,6 +125,16 @@ struct CatalogueTests {
                 .replacingOccurrences(of: "= 3x", with: "= default"), cleared)
             precondition(F10.setting(cleared, ["present_filter": "Nearest", "mouse_speed": "3x"]) == text, "Undo gives the same file")
         }
+        // High Fidelity warns about saved F10 overrides and preserves the user's HDR calibration.
+        var calibrated = Settings()
+        calibrated.choose("WINMAC_HDR_SCENE_WHITE", "250")
+        calibrated.choose("WINMAC_HDR_SHADOWS", "0.5")
+        let high = ConfigMapping.highFidelity(on: calibrated, fsr: ["fsr4-lite"])
+        precondition(high.chosen("WINMAC_HDR_SCENE_WHITE") == "250" && high.chosen("WINMAC_HDR_SHADOWS") == "0.5")
+        let savedPicture = ["hdr": "off", "frame_rate": "30", "present_filter": "nearest", "frame_generation": "on"]
+        let overrides = Set(F10.wins(savedPicture, over: high, in: c).map(\.key))
+        precondition(overrides == ["hdr", "frame_rate", "present_filter"], "\(overrides)")
+
         // The frame-rate limit is the title's own unless the launcher asks for one.
         var s = Settings()
         precondition(F10.wins(["frame_rate": "30"], over: s, in: c).isEmpty)
@@ -218,6 +228,22 @@ struct CatalogueTests {
         precondition(list[0].from == "2304 × 1440 (16:10)" && list[0].to == "1280 × 720" && list[1].to == "20%" && list[1].from == "50% (default)")
         precondition(list[2].to == "Off" && list[3].from == "On" && list[3].to == "Off (default)" && list[3].name == "Smoother contact shadows")
         precondition(ConfigFacts.difference(from: mine, to: mine, in: c).isEmpty)
+
+        // A single change must still let the player reapply High Fidelity.
+        let preset = ConfigMapping.highFidelity(on: Settings(), fsr: ["fsr4-lite"])
+        var edited = preset
+        edited.values[upscaler.id] = "temporal"
+        let changes = ConfigFacts.difference(from: edited, to: preset, in: c)
+        precondition(changes.count == 1 && changes[0].from == "MetalFX temporal" && changes[0].to == "FSR 4 Lite")
+        edited = preset
+        edited.extra["WINMAC_HDR"] = "0"
+        precondition(ConfigFacts.difference(from: edited, to: preset, in: c).map(\.id) == ["WINMAC_HDR"])
+        edited = preset
+        edited.extra["WINMAC_RAY_QUERIES"] = "0"
+        let restored = ConfigMapping.highFidelity(on: edited, fsr: ["fsr4-lite"])
+        let rays = ConfigFacts.difference(from: edited, to: restored, in: c)
+        precondition(rays.count == 1 && rays[0].id == "WINMAC_RAY_QUERIES" && rays[0].to == "1")
+        precondition(ConfigFacts.difference(from: preset, to: restored, in: c).isEmpty)
 
         // The Play page names what is the player's own, and leaves the controls out of it.
         let own = ConfigFacts.own(mine, in: c)
