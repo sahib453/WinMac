@@ -866,11 +866,24 @@ pub fn ui_size(o: &Options) -> Option<(u32, u32)> {
     Some(hud_k(o).map_or(res, |k| ((res.0 as f64 * k).round() as u32, (res.1 as f64 * k).round() as u32)))
 }
 
+/// The patches of `o`'s output size; `fit_pools`: Series S's pools as that size needs them (`crate::pools`).
+pub(crate) fn sized(o: &Options, read: Read, fit_pools: bool) -> Option<Vec<Patch>> {
+    let Some(res) = o.res else {
+        return Some(Vec::new());
+    };
+    let ui = ui_size(o).unwrap_or(res);
+    let mut p = resolution(res, ui, pool_px(o), o.hosted, read)?;
+    if fit_pools {
+        crate::pools::fit(&mut p, o, ui);
+    }
+    Some(p)
+}
+
 pub fn patch_list(o: &Options, read: Read) -> Result<Vec<Patch>, Vec<usize>> {
-    let mut p = Vec::new();
-    if let Some(res) = o.res {
-        let ui = ui_size(o).unwrap_or(res);
-        p.extend(resolution(res, ui, pool_px(o), o.hosted, read).ok_or_else(Vec::new)?);
+    let fit_pools = crate::pools::wanted(&|name| std::env::var(name).ok());
+    let mut p = sized(o, read, fit_pools).ok_or_else(Vec::new)?;
+    if fit_pools && let Some(line) = crate::pools::line(&p) {
+        eprintln!("{line}");
     }
     if let Some(scale) = o.fov {
         p.extend(fov(scale, read).ok_or_else(Vec::new)?);
@@ -1125,14 +1138,44 @@ mod tests {
         assert!(!usable.is_empty() && usable.iter().all(|a| *a < HIGH_BASE), "nothing fits above: {:#x?}", usable.first());
     }
 
+    /// Where this system stops handing out memory. Windows goes up to `USER_END`; Wine on macOS stops lower, so
+    /// the top is found by asking.
+    #[cfg(windows)]
+    fn top_of_memory() -> usize {
+        let fits = |at: usize| {
+            // SAFETY: reserves a fresh block or fails, and releases only the block it got.
+            unsafe {
+                let p = super::VirtualAlloc(at as *mut _, 0x10000, 0x2000, 0x01); // reserve, no access
+                !p.is_null() && VirtualFree(p, 0, 0x8000) != 0 // release
+            }
+        };
+        if fits(USER_END - 0x100_0000) {
+            return USER_END;
+        }
+        let (mut low, mut high) = (0x7000_0000_0000usize, USER_END);
+        while high - low > 0x10000 {
+            let mid = (low + (high - low) / 2) & !0xffff;
+            if fits(mid) { low = mid } else { high = mid }
+        }
+        high
+    }
+
+    #[cfg(windows)]
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualFree(address: *mut std::ffi::c_void, bytes: usize, kind: u32) -> i32;
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_game_at_the_top_of_the_address_space_still_gets_its_memory() {
         // A header with only the image size; alloc_near reads nothing else.
         let size = super::BUILDS[0].1;
         let read = |rva: usize, _: usize| Some(match rva { 0x3c => 0x80u32, 0xd0 => size, _ => 0 }.to_le_bytes().to_vec());
-        let at = super::alloc_near(HIGH_BASE, &read, super::HUD_MEM).expect("memory near the game");
-        assert!(at + super::HUD_MEM <= HIGH_BASE);
+        // As close to the top as the game was at HIGH_BASE.
+        let base = top_of_memory() - (USER_END - HIGH_BASE);
+        let at = super::alloc_near(base, &read, super::HUD_MEM).expect("memory near the game");
+        assert!(at + super::HUD_MEM <= base);
         let byte = at as *mut u8;
         // SAFETY: the block just allocated, and nothing else has it.
         unsafe {

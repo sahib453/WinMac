@@ -23,6 +23,16 @@ class ComputeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "frame marker"):
             list(measure(log, 1, frame_marker="0xa", unmixed_only=True))
 
+    def test_metal4_effects(self):
+        log = [START, row("0x4f7000", 10, 0, 5), row("0x4f7100", 4, 0, 2),
+               row("0x4f7200", 12, 0, 4), row("0xb", 3, 0, 8)]
+        for details in (False, True):
+            rows = list(measure(log, 1, details=details, frame_marker="temporal_upscale", unmixed_only=True))
+            self.assertEqual([r.split()[-1] for r in rows],
+                             ["frame_generation", "temporal_upscale", "spatial_upscale", "0xb"])
+            self.assertEqual(rows[0].split()[0], "2.4000")
+            self.assertEqual(rows, list(measure(log, 1, details=details, frame_marker="0x4f7000")))
+
     def test_no_single_pipeline(self):
         with self.assertRaisesRegex(ValueError, "no single-pipeline"):
             list(measure([START, row("0xa", 5, 1, 10)], 1, unmixed_only=True))
@@ -32,6 +42,20 @@ class ComputeTests(unittest.TestCase):
                "compute pipeline 0xa dxil 100 bytes fnv 0000000000000001",
                START, row("0xa", 2, 0, 4)]
         self.assertTrue(list(measure(log, 1))[0].endswith("0xa"))
+
+    def test_compiler_figures(self):
+        log = ["winmac_metal: compute pipeline 0xa dxil 100 bytes fnv 00000000000000aa",
+               "winmac_metal: compute pipeline 0xb dxil 200 bytes fnv 00000000000000bb",
+               "winmac_metal: compute pipeline 0xc dxil 300 bytes fnv 00000000000000cc",
+               START, row("0xa", 9, 0, 4), row("0xb", 5, 0, 2), row("0xc", 1, 0, 1),
+               "winmac_metal: program stats fnv 00000000000000aa: 126 registers, 1600 spilled bytes, 5400 instructions, "
+               "? shared registers, 0 shared spilled bytes, 0 bytes of group memory",
+               "winmac_metal: program stats fnv 00000000000000bb: none (this macOS version does not give them)"]
+        rows = [r.split() for r in measure(log, 1, details=True, stats=True)]
+        self.assertEqual([r[-4:-1] for r in rows], [["126", "1600", "5400"], ["-"] * 3, ["-"] * 3])
+        plain = [r.split() for r in measure(log, 1, details=True)]
+        self.assertEqual([r[:7] for r in plain], [r[:7] for r in rows])
+        self.assertNotIn("1600", " ".join(plain[0]))
 
 
 if __name__ == "__main__":

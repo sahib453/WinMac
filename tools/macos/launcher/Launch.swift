@@ -35,7 +35,9 @@ struct Option: Identifiable {
 }
 
 let quick = [
-    Option("CONSOLE", "Console profile", "series-x:Series X", "Series X needs more memory and GPU power."),
+    // "ps5-pro" is the launcher's own value: the game gets Series X with WINMAC_PRO_LOOK (`environment`). It is the only
+    // thing saved, so another choice here puts everything back as it was.
+    Option("CONSOLE", "Console profile", "series-x:Series X|ps5-pro:PS5 Pro look (Series X, more detail)", "Series X needs more memory and GPU power."),
     Option("OUTPUT", "Output size", "1280x720:1280 × 720|1664x936:1664 × 936|1728x1080:1728 × 1080 (16:10)|1920x1080:1920 × 1080|2304x1440:2304 × 1440 (16:10)|2560x1440:2560 × 1440|3840x2160:3840 × 2160", "Series S normally outputs 1920 × 1080. The 16:10 sizes fill a MacBook screen with no black bars; At 2304 × 1440 on Series S, set Render quality to 44% to keep most of the frame rate. 2560 × 1440 and 3840 × 2160 need the Series X profile."),
     Option("RAYS", "Lighting", "0:No rays (fill)|1:Hardware rays|compute:Compute rays|hybrid:Hybrid (experimental)")
 ]
@@ -153,20 +155,20 @@ enum PadOptions {
     ]
     static let observers = [
         Option("DUALSENSE_MAP", "Map gestures", "1:On|0:Off", "Enable map drag and pinch. Touchpad click always sends View."),
-        Option("DUALSENSE_AUDIO", "USB audio observer", "1:On|0:Off", "Enables USB playback by default. A muted or unavailable controller output falls back to ordinary vibration."),
+        Option("DUALSENSE_AUDIO", "USB audio observer", "1:On|0:Off", "Enables detailed grip effects over USB or Bluetooth by default. A muted or unavailable controller output falls back to ordinary vibration."),
         Option("DUALSENSE_USB_VOLUME", "Temporary USB volume", "0:Off|1:On", "Raise a silent controller to −12 dB for USB playback. Keep headphones unplugged. Restores the previous level when playback ends."),
-        Option("DUALSENSE_USB_DETAIL", "USB detail enhancement", "1:Standard|2:Strong|0:Off", "Boost quiet wired effects by up to 2.5× or 6×. Both settings preserve full-scale impacts."),
-        Option("DUALSENSE_SPEAKER", "USB speaker trial", "1:On|0:Off", "Enable wired speaker controls in F10. Requires the USB audio observer and USB playback."),
+        Option("DUALSENSE_USB_DETAIL", "USB detail enhancement", "1:Standard|2:Strong|0:Off", "Boost quiet effects by up to 2.5× or 6×. Both settings preserve full-scale impacts."),
+        Option("DUALSENSE_SPEAKER", "USB speaker trial", "1:On|0:Off", "Enable speaker controls in F10, for USB and Bluetooth. Requires the USB audio observer and USB playback."),
         Option("DUALSENSE_TRACE", "Diagnostic trace", "1:On|0:Off", "Write controller activity summaries to the session log.")
     ]
     static let live = [
         Option("DUALSENSE_TOUCHPAD", "Touchpad", "0:Click|1:Map|2:Swipes|3:Both", "Swipes tap the D-pad. Map gestures require the map observer."),
         Option("DUALSENSE_LIGHT_MODE", "Light bar", "0:System|1:Game|2:Custom|3:Off|4:Blue|5:Red|6:Amber|7:White", "Game colors require game effects."),
-        Option("DUALSENSE_AUDIO_MODE", "USB haptics", "0:Off|1:Trace only|2:USB playback", "One compatible wired pad required. F10 shows actual availability and fallback."),
-        Option("DUALSENSE_GAIN", "USB strength", steps, "Lower this for gentler USB vibration. Zero also mutes the controller speaker.")
+        Option("DUALSENSE_AUDIO_MODE", "USB haptics", "0:Off|1:Trace only|2:USB playback", "One DualSense on USB or Bluetooth required. F10 shows actual availability and fallback."),
+        Option("DUALSENSE_GAIN", "USB strength", steps, "Lower this for gentler vibration, also on Bluetooth. Zero also mutes the controller speaker.")
     ]
     static let speaker = [
-        Option("DUALSENSE_CONTROLLER_SPEAKER", "Controller speaker", "1:On|0:Off", "USB only. Turn on to enable wired audio for GPS and phone ringing on the next launch. Bluetooth keeps sound on your Mac."),
+        Option("DUALSENSE_CONTROLLER_SPEAKER", "Controller speaker", "1:On|0:Off", "Turn on to hear GPS and phone ringing from the pad on the next launch, over USB or Bluetooth."),
         Option("DUALSENSE_SCANNER", "Police scanner", "0:Off|1:Dispatch|2:Environmental radio|3:Automatic", "Dispatch plays when the game sends it. Automatic adds nearby radio during quiet periods. Off mutes only the scanner."),
         Option("DUALSENSE_SPEAKER_LEVEL", "Speaker volume", steps, "Zero mutes only the controller speaker.")
     ]
@@ -261,7 +263,7 @@ extension Settings {
         let tip = padValue("WINMAC_DUALSENSE_USB_VOLUME") == "1"
             ? "Temporary USB volume is on. Leave the headphone jack empty."
             : "If the controller volume is at minimum, see Advanced → Temporary USB volume."
-        return "USB only. Check F10 → DualSense → Test speaker after launch. " + tip
+        return "Check F10 → DualSense → Test speaker after launch. " + tip
     }
 
     func padActive(_ key: String, parent: [String: String] = PadOptions.inherited) -> Bool {
@@ -393,7 +395,7 @@ struct Settings: Codable {
     }
 
     func supportsOutput(_ size: String) -> Bool {
-        values["WINMAC_CONSOLE"] == "series-x" || !["2560x1440", "3840x2160"].contains(size)
+        ["series-x", "ps5-pro"].contains(values["WINMAC_CONSOLE"] ?? "") || !["2560x1440", "3840x2160"].contains(size)
     }
 
     var hardwareRays: Bool { values["RAYS"] == "1" }
@@ -476,6 +478,21 @@ struct Settings: Codable {
         MTLGPUFamily(rawValue: 1010).map(device.supportsFamily) ?? false
     } ?? false
 
+    /// Whether the PS5 Pro look is offered: Macs with 24 GB of memory or more. A variable so that the launcher test covers
+    /// both cases on any Mac.
+    static var proLook = ProcessInfo.processInfo.physicalMemory >> 30 >= 24
+
+    /// The Console profile choices listed.
+    var consoleChoices: [(String, String)] {
+        quick[0].choices.filter { $0.0 != "ps5-pro" || Self.proLook }
+    }
+
+    /// Under the Console profile's picker.
+    var consoleHint: String {
+        guard Self.proLook else { return quick[0].hint }
+        return quick[0].hint + " PS5 Pro look is Series X with the game's own picture settings turned up: more distant objects, sharper shadows and, with ray tracing on, full detail reflections. It makes the game prettier, not faster, and needs the most memory. Any other choice puts it all back."
+    }
+
     /// The Upscaler choices listed: the default is FSR 4 Lite already.
     var upscalerChoices: [(String, String)] {
         upscaler.choices.filter { $0.0 != "fsr4-lite" }
@@ -529,6 +546,36 @@ struct Settings: Codable {
         return options
     }
 
+    /// Switches that the game takes as on whenever they are there, 0 included. Off means leaving them out.
+    static let onWhenSet: Set<String> = ["WINMAC_METAL_CPU_TIMES", "WINMAC_METAL_NO_CACHE", "WINMAC_METAL_ZERO_SCAN"]
+
+    /// Why an option of `allOptions` is not used now, or nil while it is. Said beside its dimmed menu.
+    func inactiveReason(_ id: String) -> String? {
+        guard !active.contains(where: { $0.id == id }) else { return nil }
+        func name(_ key: String) -> String { allOptions.first { $0.id == key }?.name ?? key }
+        if id == wineRuntime.id { return "Needs macOS 27 or later." }
+        if id.hasPrefix("WINMAC_METALFX_FG") {
+            if !Self.frameGeneration { return "Needs macOS 26 or later." }
+            if fsrMode == nil && values[upscaler.id] ?? "temporal" != "temporal" {
+                return "Needs FSR 4 or MetalFX temporal. Change \(upscaler.name) first."
+            }
+            return "Turn on \(name("WINMAC_METALFX_FG")) first."
+        }
+        if xboxLayout && ["WINMAC_PROMPTS", "WINMAC_ONE_PAD"].contains(id) { return "The Xbox control layout decides this one." }
+        if compute.contains(where: { $0.id == id }) { return "Set \(name("RAYS")) to Compute rays first." }
+        if hybrid.contains(where: { $0.id == id }) { return "Set \(name("RAYS")) to Hybrid first." }
+        return "Not used with your other settings."
+    }
+
+    /// The option that decides a switch in place of a value set by hand under All switches, or nil when that value
+    /// reaches the game. `environment` below leaves out or replaces exactly these.
+    func decider(_ key: String) -> Option? {
+        if ignoredOverrides.contains(key) { return allOptions.first { $0.id == "RAYS" } }
+        if fsrMode != nil && ["WINMAC_FSR4", "WINMAC_FSR4_MODE"].contains(key) { return upscaler }
+        if arm64Translator != nil && ["WINMAC_WINE_ARM64", "WINMAC_ARM64_TRANSLATOR"].contains(key) { return wineRuntime }
+        return nil
+    }
+
     var environment: [String: String] {
         let keys = Set(active.map(\.id))
         var result = values.filter { key, value in
@@ -541,6 +588,7 @@ struct Settings: Codable {
         for (key, value) in extra where key == "WINEMSYNC" || Self.validCustomKey(key) {
             if !PadOptions.keys.contains(key) { result[key] = value }
         }
+        for key in Self.onWhenSet where result[key] == "0" { result.removeValue(forKey: key) }
         if let translator = arm64Translator {
             result["WINMAC_WINE_ARM64"] = "1"
             result["WINMAC_ARM64_TRANSLATOR"] = translator
@@ -552,6 +600,11 @@ struct Settings: Codable {
             result[upscaler.id] = "temporal"
             result["WINMAC_FSR4"] = "412"
             result["WINMAC_FSR4_MODE"] = mode
+        }
+        // A look saved on a bigger Mac runs as plain Series X where it isn't offered.
+        if result["WINMAC_CONSOLE"] == "ps5-pro" {
+            result["WINMAC_CONSOLE"] = "series-x"
+            if Self.proLook && result["WINMAC_PRO_LOOK"] == nil { result["WINMAC_PRO_LOOK"] = "1" }
         }
         if xboxLayout {
             result["WINMAC_PROMPTS"] = "xbox"

@@ -7,6 +7,7 @@ enum { DS_SCANNER = 0, DS_PAD_VOICE = 1, DS_SOURCES = 2 };
 
 typedef struct {
     unsigned head, count;
+    bool hold; // Bluetooth only: too few samples queued for a whole report
     double age[DS_RING];
     float data[DS_RING];
 } SpeakerRing;
@@ -133,7 +134,7 @@ static bool speaker_mix(SpeakerQueue *q, double now, float *mixed)
     *mixed = 0;
     for (unsigned i = 0; i < DS_SOURCES; i++) {
         SpeakerRing *ring = &q->sources[i];
-        while (ring->count) {
+        while (ring->count && !ring->hold) {
             unsigned at = ring->head;
             ring->head = (at + 1) % DS_RING;
             ring->count--;
@@ -191,7 +192,7 @@ static AudioDeviceID usb_find(bool describe);
 #include "dualsense-usb-mode.h"
 static IOHIDDeviceRef speaker_pad;
 static double jack_time;
-static bool jack_clear, speaker_routed, speaker_removed;
+static bool jack_clear, speaker_routed, speaker_removed, speaker_wireless;
 
 static void speaker_removal(void *context, IOReturn rc, void *sender)
 {
@@ -225,14 +226,26 @@ static void speaker_report(uint8_t report[48], bool enable)
     }
 }
 
+// Over USB macOS adds its own volume control. A Bluetooth pad only has these
+// registers, and the modest USB level is hard to hear: use the top of the
+// speaker's range with its +6 dB amplifier. F10 still scales the samples.
+static void wireless_level(uint8_t report[48], bool enable)
+{
+    report[2] |= 0x80;
+    if (enable) {
+        report[6] = 0x64;
+        report[38] = 2;
+    }
+}
+
 static bool speaker_select(bool on)
 {
     if (!speaker_pad) return false;
     if (!speaker_attached()) return !on;
     uint8_t report[48];
     speaker_report(report, on);
-    IOReturn rc = IOHIDDeviceSetReport(speaker_pad, kIOHIDReportTypeOutput,
-                                       report[0], report, sizeof(report));
+    if (speaker_wireless) wireless_level(report, on);
+    IOReturn rc = send_state(speaker_pad, report, speaker_wireless);
     // Unplug can also race the write. A live device's error still matters.
     if (!on && rc != kIOReturnSuccess && !speaker_attached()) return true;
     fprintf(stderr, "DualSense speaker path=%s result=0x%08x\n", on ? "speaker" : "jack", rc);
@@ -243,9 +256,10 @@ static bool speaker_select(bool on)
 static void jack_status(void *context, IOReturn rc, void *sender, IOHIDReportType type,
                         uint32_t reportID, uint8_t *data, CFIndex size)
 {
-    if (sender != speaker_pad || speaker_removed || type != kIOHIDReportTypeInput || reportID != 1) return;
+    if (sender != speaker_pad || speaker_removed || type != kIOHIDReportTypeInput ||
+        reportID != (speaker_wireless ? 0x31 : 1)) return;
     jack_time = CACurrentMediaTime();
-    jack_clear = !rc && no_headphones(data, size);
+    jack_clear = !rc && (speaker_wireless ? no_headphones_bt(data, size) : no_headphones(data, size));
     if (!jack_clear && speaker_routed) {
         os_unfair_lock_lock(&stream_lock);
         speaker.level = 0;
@@ -258,7 +272,8 @@ static void jack_status(void *context, IOReturn rc, void *sender, IOHIDReportTyp
 static bool speaker_open(void)
 {
     if (speaker_pad) return false;
-    speaker_pad = wired_pad();
+    speaker_wireless = !usb_io;
+    speaker_pad = find_pad(speaker_wireless ? @"Bluetooth" : @"USB");
     if (!speaker_pad) return false;
     if (IOHIDDeviceOpen(speaker_pad, kIOHIDOptionsTypeNone)) {
         CFRelease(speaker_pad);

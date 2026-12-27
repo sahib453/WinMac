@@ -11,8 +11,8 @@ const NATIVE: u8 = 1;
 const KEYS: u8 = 2;
 
 pub fn enable() {
-    if let Some((keys, menu)) = super::bound_keys() {
-        prompts::use_bound_keys(keys, menu);
+    if let Some(keys) = super::bound_keys() {
+        prompts::use_bound_keys(keys);
         if let Some(spin) = super::spin_key() {
             prompts::use_spin_key(spin);
         }
@@ -21,14 +21,13 @@ pub fn enable() {
 }
 
 pub fn current() -> Option<Style> {
-    style(LAST.load(Ordering::Relaxed), super::menu_prompts())
+    style(LAST.load(Ordering::Relaxed), super::keyboard_style())
 }
 
-fn style(last: u8, menu: bool) -> Option<Style> {
+fn style(last: u8, keyboard: Style) -> Option<Style> {
     match last {
         NATIVE => Some(Style::PlayStation),
-        KEYS if menu => Some(Style::MenuKeys),
-        KEYS => Some(Style::KeyCaps),
+        KEYS => Some(keyboard),
         _ => None,
     }
 }
@@ -116,12 +115,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_keyboard_prompts_change_with_menu_state() {
-        assert_eq!(style(KEYS, true), Some(Style::MenuKeys));
-        assert_eq!(style(KEYS, false), Some(Style::KeyCaps));
-        for menu in [true, false] {
-            assert_eq!(style(NATIVE, menu), Some(Style::PlayStation));
-            assert_eq!(style(XBOX, menu), None);
+    fn only_keyboard_prompts_change_with_context() {
+        for keys in [Style::KeyCaps, Style::MenuKeys, Style::DriveKeys, Style::FlightKeys] {
+            assert_eq!(style(KEYS, keys), Some(keys));
+            assert_eq!(style(NATIVE, keys), Some(Style::PlayStation));
+            assert_eq!(style(XBOX, keys), None);
         }
     }
 
@@ -174,7 +172,7 @@ mod tests {
         use winmac_core::pad::PadControl::*;
         let bindings = super::super::bind::Bindings::parse(include_str!("controls-defaults.txt"));
         let pc_keys = |control, mouse| {
-            super::super::prompt_keys(&bindings, false, mouse).into_iter().find(|p| p.0 == control).unwrap().1
+            super::super::prompt_keys(&bindings, Style::KeyCaps, mouse).into_iter().find(|p| p.0 == control).unwrap().1
         };
         assert_eq!(pc_keys(Y, false), [b'F']);
         assert_eq!(pc_keys(Right, false), [0x27, b'E']);
@@ -193,8 +191,18 @@ mod tests {
             assert!(pc_keys(control, true).is_empty());
         }
         let custom = super::super::bind::Bindings::parse("enter_vehicle = J\nright_stick_up = O\n");
-        let remapped = super::super::prompt_keys(&custom, false, false);
+        let remapped = super::super::prompt_keys(&custom, Style::KeyCaps, false);
         assert!(remapped.contains(&(Y, vec![b'J'])));
         assert!(remapped.contains(&(RightStickUp, vec![b'O'])));
+    }
+
+    #[test]
+    fn driving_labels_respect_rebindings_and_mouse_filter() {
+        use winmac_core::pad::PadControl::*;
+        let map = super::super::bind::Bindings::parse("drive_gas = I\ncover = Q, K\nhandbrake = J");
+        let labels = super::super::prompt_keys(&map, Style::DriveKeys, false);
+        assert!(labels.contains(&(RightShoulder, vec![b'K'])));
+        assert!(labels.contains(&(RightTrigger, vec![b'I', b'W'])));
+        assert!(labels.contains(&(A, vec![b'J'])));
     }
 }

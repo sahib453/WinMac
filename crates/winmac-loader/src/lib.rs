@@ -26,6 +26,8 @@ mod crash;
 pub mod descriptor_sites;
 #[cfg(windows)]
 mod after;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod bone_matrices;
 #[cfg(windows)]
 pub mod callhook;
 #[cfg(windows)]
@@ -51,6 +53,8 @@ pub mod wide;
 mod patch;
 pub mod prepare;
 pub(crate) mod publish;
+#[cfg(any(windows, test))]
+mod whole_pages;
 pub mod resolve;
 #[cfg(windows)]
 mod stacks;
@@ -66,6 +70,8 @@ mod clzero;
 pub use clzero::translate_clear_loops;
 #[cfg(windows)]
 mod insertq;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod hidden_check;
 #[cfg(windows)]
 pub mod hot_code;
 #[cfg(windows)]
@@ -73,6 +79,16 @@ pub mod amd_sites;
 #[cfg(windows)]
 pub use insertq::translate_insertq;
 pub mod scene;
+#[cfg(windows)]
+pub mod wait_events;
+#[cfg(windows)]
+pub mod texture_records;
+#[cfg(windows)]
+pub mod stale_jobs;
+#[cfg(windows)]
+pub mod empty_reads;
+#[cfg(windows)]
+pub mod first_level;
 #[cfg(windows)]
 mod rewrite;
 #[cfg(windows)]
@@ -82,8 +98,8 @@ mod windows;
 pub use crash::save_on_crash;
 #[cfg(windows)]
 pub use crash::{
-    locate, log_crash, log_crashes_to, nop_clwb_loops, note_title_output, report_crashes,
-    report_unhandled,
+    locate, log_crash, log_crashes_to, nop_clwb_loops, note_hang_check, note_title_output,
+    report_crashes, report_unhandled,
 };
 #[cfg(windows)]
 pub use patch::patch_code;

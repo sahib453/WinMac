@@ -343,6 +343,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "lz4_flex"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
+
+[[package]]
 name = "matchers"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -941,7 +947,7 @@ dependencies = [
 
 [[package]]
 name = "winmac"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "anyhow",
  "blake3",
@@ -961,7 +967,7 @@ dependencies = [
 
 [[package]]
 name = "winmac-core"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "anyhow",
  "serde",
@@ -974,14 +980,14 @@ dependencies = [
 
 [[package]]
 name = "winmac-formats"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "fast-bcpack",
 ]
 
 [[package]]
 name = "winmac-game"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "memchr",
  "miniz_oxide",
@@ -996,7 +1002,7 @@ dependencies = [
 
 [[package]]
 name = "winmac-gpu"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1018,10 +1024,11 @@ dependencies = [
 
 [[package]]
 name = "winmac-hle"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "blake3",
  "fast-bcpack",
+ "lz4_flex",
  "miniz_oxide",
  "opus-pure",
  "tempfile",
@@ -1040,7 +1047,7 @@ dependencies = [
 
 [[package]]
 name = "winmac-loader"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1055,7 +1062,7 @@ dependencies = [
 
 [[package]]
 name = "winmac-metal-host"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "blake3",
  "block2",
@@ -1068,7 +1075,7 @@ dependencies = [
 
 [[package]]
 name = "winmac-metal-proto"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "windows",
  "windows-sys",
@@ -1076,7 +1083,7 @@ dependencies = [
 
 [[package]]
 name = "winmac-pe"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "object",
  "thiserror",
@@ -1084,7 +1091,7 @@ dependencies = [
 
 [[package]]
 name = "winmac-pipeline"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1095,7 +1102,7 @@ dependencies = [
 
 [[package]]
 name = "winmac-shader"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "miniz_oxide",
  "thiserror",
@@ -1107,7 +1114,7 @@ dependencies = [
 
 [[package]]
 name = "winmac-ultrawide"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "miniz_oxide",
 ]
@@ -1120,7 +1127,7 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "xtask"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "anyhow",
  "clap",

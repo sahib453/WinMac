@@ -1,7 +1,7 @@
 # DualSense on Mac
 
-**Choose Bluetooth** for wireless controls, ordinary vibration and adaptive triggers.
-**Choose USB** to try detailed grip effects and hear selected sounds through the controller.
+USB and Bluetooth offer the same features, including detailed grip effects and selected sounds
+through the controller. **Choose USB** for the lowest delay on those two.
 Native DualSense support is experimental, off by default and available with the Metal backend.
 
 ## USB and Bluetooth support
@@ -13,13 +13,12 @@ Native DualSense support is experimental, off by default and available with the 
 | Adaptive driving triggers and optional speed limiter | Supported game build | Supported game build |
 | Map drag and pinch to zoom | Supported game build | Supported game build |
 | Light bar | Presets and optional game effects | Presets and optional game effects |
-| Audio-based grip effects from the game's stereo haptics track | Experimental USB playback | Ordinary rumble only |
-| Controller speaker for ringing, navigation and scanner audio | Separate speaker trial | Sounds stay on the Mac |
+| Audio-based grip effects from the game's stereo haptics track | Experimental | Experimental, 3 kHz and 8-bit |
+| Controller speaker for ringing, navigation and scanner audio | Separate speaker trial | Separate speaker trial |
 | Live settings in F10 | Yes, with native feedback | Yes, with native feedback |
 
 The driving, map, game effects and audio features depend on the supported Series build and
-the corresponding launch options. The table describes support in this branch. Bluetooth
-speaker playback and audio-based haptics are future work.
+the corresponding launch options. The table describes support in this branch.
 
 ## First setup
 
@@ -45,6 +44,26 @@ speaker playback and audio-based haptics are future work.
 4. Choose **Done** to return to Controls. After starting the game, press **F10** or click the touchpad and Options together.
    Use **L1/R1** to reach DualSense. Saved choices override the launcher on live rows.
    Select **Default** on a row to follow the launcher again.
+
+## Bluetooth audio
+
+macOS has no sound device for a DualSense on Bluetooth. WinMac sends the same grip and speaker
+audio to the pad as controller reports instead, 47 a second. The settings are shared with USB
+and keep their names: **USB audio observer**, **USB haptics**, **USB strength**, **USB detail
+enhancement** and **Controller speaker** all apply to a wireless pad. **Temporary USB volume** does not.
+
+- Connect one DualSense. Unplug its cable, or macOS uses USB.
+- Expect roughly 50 ms or more of delay on grip effects and controller sounds (estimated, not measured).
+- Tested on Apple family 9 (one M4, macOS 27.2.1) only: 47 reports a second without write errors, and grip
+  effects felt while driving. Other Macs may put the Bluetooth link to sleep between reports, which can
+  cause gaps. Use USB there.
+- The speaker uses the top of the pad's own range with its +6 dB amplifier, because macOS has no volume
+  control for it. Start with **Speaker volume** at 3.
+- Nothing is sent after two seconds without grip effects or controller sounds.
+- If writes fail, WinMac returns to ordinary vibration and retries after two seconds.
+
+`sh tools/metal/bridge/test-dualsense-bt.sh` checks the reports and resampling offline. Add `--play`
+with the game closed to feel left, right and both grips, then hear notes on the pad.
 
 ## Wired audio
 
@@ -89,7 +108,7 @@ to play two notes. This works even when the scanner is off.
   the next launch and check that the game build is supported. Reconnecting a cable cannot load
   the speaker component during play.
   Check F10 for a ready wired device and a saved mute or zero level.
-  The controller's own audio output can also be muted. WinMac never changes the Mac’s default output. On Bluetooth, changing USB strength cannot enable these effects.
+  The controller's own audio output can also be muted. WinMac never changes the Mac’s default output.
 
 See [all live controls](tuning.md#dualsense-page), [launch defaults](tuning.md#dualsense-launch-defaults)
 and [diagnostics](macos.md#dualsense-diagnostics).

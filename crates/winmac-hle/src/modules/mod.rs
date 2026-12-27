@@ -35,6 +35,7 @@ pub mod frame_waits;
 pub mod sleep_direct;
 #[cfg(windows)]
 mod read_ahead;
+pub mod task_yields;
 pub mod read_stats;
 pub mod rpcrt4;
 pub mod speech;
@@ -102,7 +103,7 @@ pub(crate) fn all() -> Vec<HleModule> {
     #[cfg(windows)]
     if frame_waits::on() {
         all.push(frame_waits::module());
-    } else if sleep_direct::on() {
+    } else if sleep_direct::on() || task_yields::on() {
         // macOS port: the title's Sleep without Wine's yield (the counting module passes its own on).
         all.push(sleep_direct::module());
     }

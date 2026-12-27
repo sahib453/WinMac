@@ -30,8 +30,12 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::sync::OnceLock;
+use std::time::Duration;
 
-use super::{Held, Item, Pumped, ValueWait, World};
+use super::{Held, Item, Pumped, Test, ValueWait, World};
+
+// shortcut: Metal has no host valve. Budget from enqueue, not per head, until all wait addresses are readable.
+const UNREADABLE_LIMIT: Duration = Duration::from_secs(10);
 
 /// Whether the pump joins pieces across queues (`WINMAC_COALESCE_PIECES=1`;
 /// off unless set, read once).
@@ -121,6 +125,8 @@ enum Verdict {
     /// All hold: `via` of them by the piece's writes, `unknown` with a
     /// comparison we do not know (taken as holding).
     Ready { via: u32, unknown: u32 },
+    /// No other dependency remains, but memory could not be read.
+    Unreadable { via: u32, unknown: u32 },
     /// The piece's last write that reaches one of them leaves a value it
     /// does not take (or one not known now): the piece runs first.
     Piece,
@@ -137,7 +143,7 @@ fn verdict<S>(
     read: &dyn Fn(u64, u8) -> Option<u64>,
     met_ahead: &dyn Fn(&ValueWait) -> bool,
 ) -> Verdict {
-    let (mut via, mut unknown, mut memory) = (0, 0, false);
+    let (mut via, mut unknown, mut memory, mut unreadable) = (0, 0, false, false);
     for wait in waits {
         let from_piece = piece.iter().rev().find_map(|(s, _)| leaves(s, wait));
         let resolved = from_piece.or_else(|| pending_leaves.and_then(|f| f(wait)));
@@ -145,14 +151,21 @@ fn verdict<S>(
             Some(Some(true)) => via += 1,
             Some(_) => return Verdict::Piece,
             None => match wait.holds(read) {
-                Some(true) => {}
-                Some(false) if met_ahead(wait) => {}
-                Some(false) => memory = true,
-                None => unknown += 1,
+                Test::Met => {}
+                Test::Unknown => unknown += 1,
+                Test::Unmet | Test::Unreadable if met_ahead(wait) => {}
+                Test::Unmet => memory = true,
+                Test::Unreadable => unreadable = true,
             },
         }
     }
-    if memory { Verdict::Memory } else { Verdict::Ready { via, unknown } }
+    if memory {
+        Verdict::Memory
+    } else if unreadable {
+        Verdict::Unreadable { via, unknown }
+    } else {
+        Verdict::Ready { via, unknown }
+    }
 }
 
 /// What the pump does with a queue's head.
@@ -219,7 +232,7 @@ impl<S> Held<S> {
                             // What a piece left to the host GPU owes may be
                             // what they wait for: finished first, as
                             // without the switch, and looked at again.
-                            if matches!(v, Verdict::Memory) {
+                            if matches!(v, Verdict::Memory | Verdict::Unreadable { .. }) {
                                 let next: Vec<&S> = if w.ahead {
                                     let after = behind.map_while(|(item, ..)| match item {
                                         Item::Segment(s, none) if none.is_empty() => Some(&*s),
@@ -233,6 +246,15 @@ impl<S> Held<S> {
                                     v = verdict(waits, &piece.segments, leaves, pending_leaves, w.read, w.met_ahead);
                                 }
                             }
+                            // Give even an old head a retry. Only a second failed read
+                            // can use the valve, never a readable mismatch or a pending write.
+                            if matches!(v, Verdict::Unreadable { .. }) {
+                                v = if !*fresh && since.elapsed() >= UNREADABLE_LIMIT {
+                                    verdict(waits, &piece.segments, leaves, pending_leaves, w.read, w.met_ahead)
+                                } else {
+                                    Verdict::Memory
+                                };
+                            }
                             match v {
                                 // Not found waiting: the piece runs in this pump.
                                 Verdict::Piece => Decision::Blocked,
@@ -240,12 +262,15 @@ impl<S> Held<S> {
                                     *fresh = false;
                                     Decision::Blocked
                                 }
-                                Verdict::Ready { via, unknown } => {
+                                Verdict::Ready { via, unknown } | Verdict::Unreadable { via, unknown } => {
                                     let crosses = !piece.segments.is_empty()
                                         && (piece.last != Some(queue) || via > 0 || fenced);
                                     if crosses && !can_join(&piece.segments, head) {
                                         Decision::GiveFirst
                                     } else {
+                                        if matches!(v, Verdict::Unreadable { .. }) {
+                                            tracing::warn!(queue, ?waits, "unreadable wait on work queued for {UNREADABLE_LIMIT:?} (safety valve)");
+                                        }
                                         done.unknown += unknown;
                                         if !*fresh {
                                             done.waited.push((queue, since.elapsed()));
@@ -444,6 +469,58 @@ mod tests {
             met_ahead: &|_| false,
             joining: Some(Joining { leaves: &leaves, pending_leaves: None, can_join: &can_join, run: &mut run }),
         })
+    }
+
+    #[test]
+    fn the_unreadable_valve_drains_old_work_without_overriding_other_waits() {
+        use std::cell::Cell;
+
+        let mut held = Held::new();
+        let signalled = Cell::new(false);
+        let pending = Cell::new(None);
+        let pending_leaves = |w: &ValueWait| if w.address == 0x100 { pending.get() } else { None };
+        let first = RefCell::new([None, None, Some(0)].into_iter());
+        let second = Cell::new(1);
+        let mut world = World {
+            read: &|at, _| if at == 0x200 { Some(second.get()) } else { first.borrow_mut().next().flatten() },
+            fence: &|_| 0,
+            run: &mut |_, _| unreachable!(),
+            signal: &mut |_, _| signalled.set(true),
+            owed: &mut |_, _| false,
+            ahead: false,
+            met_ahead: &|_| false,
+            joining: Some(Joining {
+                leaves: &|_, _| None,
+                pending_leaves: Some(&pending_leaves),
+                can_join: &|_, _| true,
+                run: &mut |_, _| {},
+            }),
+        };
+        for _ in 0..4 {
+            held.push(2, Item::Segment((), vec![ge(0x100, 1), ge(0x200, 1)]));
+        }
+        held.push(2, Item::Signal(5, 1));
+        for (_, since, _) in &mut held.queues[0].1 {
+            *since -= UNREADABLE_LIMIT;
+        }
+        held.push(2, Item::Segment((), vec![ge(0x100, 1)]));
+        assert_eq!(held.pump(&mut world).segments, 0, "even an old head gets a retry");
+        assert_eq!(held.pump(&mut world).segments, 0, "the final read found a mismatching value");
+        second.set(0);
+        assert_eq!(held.pump(&mut world).segments, 0);
+        second.set(1);
+        for write in [None, Some(false)] {
+            pending.set(Some(write));
+            assert_eq!(held.pump(&mut world).segments, 0);
+        }
+        assert!(!signalled.get());
+        pending.set(None);
+        assert_eq!(held.pump(&mut world).segments, 4, "drain the old backlog but not the fresh tail");
+        assert!(signalled.get());
+        pending.set(Some(Some(true)));
+        let p = held.pump(&mut world);
+        assert_eq!((p.segments, p.met_by_piece, p.unknown), (1, 1, 0));
+        assert!(held.is_empty());
     }
 
     /// The chain of `hold`'s `chained_waits_across_two_queues` (five pieces

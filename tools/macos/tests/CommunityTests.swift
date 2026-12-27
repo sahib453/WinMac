@@ -44,6 +44,15 @@ struct CommunityTests {
         precondition(onM1.first?.id == "c_m1max32bal")
         precondition(m1.matchScore(chip: "M2", family: 8, ram: 16) < any16.matchScore(chip: "M2", family: 8, ram: 16))
 
+        // Switches that name this Mac's folders and files stay when a config is applied, and are never shared.
+        let local = ["WINMAC_DATA_DIR": "/Volumes/Games/saves", "WINMAC_SAVES_FOLDER": "0", "WINMAC_CONFIG": "mine.toml"]
+        var tied = Settings()
+        tied.extra = local
+        let foreign = m5.switches.merging(["WINMAC_DATA_DIR": "x", "WINMAC_SAVES_FOLDER": "1", "WINMAC_CONFIG": "x.toml"]) { $1 }
+        precondition(ConfigMapping.apply(foreign, to: tied).extra == local, "this Mac's folders must stay")
+        precondition(SavedConfig(name: "Saved", switches: foreign).apply(to: tied).extra == local, "this Mac's folders must stay")
+        precondition(ConfigMapping.switches(from: tied).keys.allSatisfy { local[$0] == nil }, "this Mac's folders must not be shared")
+
         // Applying the maintainer's set: FSR 4 Lite and Balanced are the launcher's defaults, so they stay unset.
         var mine = Settings()
         mine.exe = "/game.exe"
@@ -69,6 +78,20 @@ struct CommunityTests {
         precondition(off.values["WINMAC_PROMPTS"] == nil, "a shared config must not change controls")
         let full = ConfigMapping.apply(["WINMAC_FSR4": "1", "WINMAC_FSR4_MODE": "full"], to: Settings())
         precondition(full.values[upscaler.id] == "fsr4-full")
+
+        // The PS5 Pro look is shared as Series X and its switch, and comes back as one choice, or as Series X on a Mac too small for it.
+        let look = Settings.proLook
+        Settings.proLook = true
+        var pro = Settings()
+        pro.values["WINMAC_CONSOLE"] = "ps5-pro"
+        let sent = ConfigMapping.switches(from: pro)
+        precondition(sent["WINMAC_CONSOLE"] == "series-x" && sent["WINMAC_PRO_LOOK"] == "1")
+        for big in [true, false] {
+            Settings.proLook = big
+            let back = ConfigMapping.apply(sent, to: Settings())
+            precondition(back.values["WINMAC_CONSOLE"] == (big ? "ps5-pro" : "series-x") && back.extra["WINMAC_PRO_LOOK"] == nil)
+        }
+        Settings.proLook = look
 
         // Sharing the current options leaves out the game folder, the controls and what the launcher adds itself.
         var current = applied

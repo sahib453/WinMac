@@ -26,7 +26,7 @@ struct PadStatus: Equatable {
         guard count > 0 else { return "Configure offline or connect via USB or Bluetooth. Other controllers use Wine." }
         let grip = split ? "Split grips" : haptics ? "Haptics reported" : "No haptics reported"
         let bar = light ? "Light bar" : "No light reported"
-        let usb = count > 1 ? "Connect just one for USB haptics." : "Check wired audio in F10."
+        let usb = count > 1 ? "Connect just one for detailed haptics." : "Check pad audio in F10."
         return "\(grip) · Adaptive triggers · Touchpad · \(bar). \(usb)"
     }
 }
@@ -41,7 +41,7 @@ struct DualSenseControls: View {
         HStack {
             VStack(alignment: .leading, spacing: 4) {
                 Text("DualSense").fontWeight(.medium)
-                Text("Input, vibration, adaptive triggers and wired audio.")
+                Text("Input, vibration, adaptive triggers and controller audio.")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             Spacer()

@@ -407,6 +407,9 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
     let _syncing = slots::Syncing::enter();
     // mac: its time, on either path (`WINMAC_HEAP_SYNC_FAST`'s line).
     let _timed = crate::descriptor::host::sync_fast::Timed::start(ran.is_some());
+    // mac (`WINMAC_DIRECT_TEXTURES`): slots of a texture that ended in memory the title still has are made again
+    // below.
+    metal::sweep_ended(crate::metal::direct::due(true, |_| None));
     // Held throughout: a heap is not dropped while its slots are made.
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     for &(start, _, at) in heaps.iter() {
@@ -1005,6 +1008,12 @@ const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 const _: () = assert!(size_of::<RtvRecord>() <= 112);
 
 impl RtvRecord {
+    /// A view of `resource` with description `desc` (none: the whole texture).
+    #[cfg(test)]
+    pub(crate) fn test(resource: This, desc: Option<[u32; 6]>) -> Self {
+        RtvRecord { tag: RTV_TAG, described: u32::from(desc.is_some()), resource, desc: desc.unwrap_or_default() }
+    }
+
     /// The subresources the view shows of its texture, as `(mip, first
     /// slice, slice count)`; a count of `u32::MAX` is every slice from the
     /// first (what a view with no description of an array texture shows). Of
@@ -1738,7 +1747,7 @@ fn views_current_into(records: &[[u32; 3]], out: &mut Vec<bool>) {
 /// mac (`crate::list::metal`, barriers by reach): the title memory (`[start, end)`, up to two ranges, `(0, 0)`
 /// for none) the view a descriptor slot's words (tag, index, generation) name is of. A slot that holds no view
 /// names none. `None`: it cannot be told (a record no longer current, a resource with no bound).
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 pub(crate) fn view_ranges([tag, i, generation]: [u32; 3]) -> Option<([(u64, u64); 2], bool)> {
     const NONE: (u64, u64) = (0, 0);
     if tag != VIEW_TAG || (i == 0 && generation == 0) {

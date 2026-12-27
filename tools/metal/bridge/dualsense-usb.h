@@ -252,6 +252,16 @@ static bool usb_output_only(AudioDeviceID device, AudioDeviceIOProcID io)
     return ok;
 }
 
+#if defined(WM_USB_AUDIO_TRIAL) && !defined(WM_USB_MOCK)
+#include "dualsense-bt.h"
+static bool output_open(void) { return usb_io || bt_pad; }
+#else
+static bool output_open(void) { return usb_io; }
+static bool bt_attached(void) { return false; }
+static bool bt_open(void) { return false; }
+static void bt_close(void) {}
+#endif
+
 #ifdef WM_USB_AUDIO_TRIAL
 #include "dualsense-usb-handoff.h"
 static double usb_opened_at;
@@ -272,6 +282,7 @@ static void usb_close(void)
         AudioDeviceStop(usb_device, usb_io);
         AudioDeviceDestroyIOProcID(usb_device, usb_io);
     }
+    bt_close();
     usb_io = NULL;
     usb_device = 0;
     usb_sending = false;
@@ -372,6 +383,17 @@ static bool audible_output(AudioDeviceID device, double now)
     return !quiet;
 }
 
+static void output_started(double now)
+{
+    os_unfair_lock_lock(&stream_lock);
+    stream.waiting_for_output = false;
+    os_unfair_lock_unlock(&stream_lock);
+#ifdef WM_USB_AUDIO_TRIAL
+    usb_opened_at = now;
+    usb_owns_grips = true;
+#endif
+}
+
 static void usb_update(uint64_t connection, unsigned mode, unsigned gain, double now)
 {
     if (!connection) mode = 0;
@@ -389,7 +411,7 @@ static void usb_update(uint64_t connection, unsigned mode, unsigned gain, double
 #ifdef WM_USB_AUDIO_TRIAL
     // Keep one owner across quiet passages. Only frames actually consumed
     // by Core Audio renew the grace period, never a callback on an empty ring.
-    usb_owns_grips = usb_io && now - fmax(usb_opened_at, stream.rendered_at) < 0.25;
+    usb_owns_grips = output_open() && now - fmax(usb_opened_at, stream.rendered_at) < 0.25;
 #else
     usb_owns_grips = usb_sending && stream.last_effect > 0 && now - stream.last_effect < 0.10;
 #endif
@@ -405,7 +427,7 @@ static void usb_update(uint64_t connection, unsigned mode, unsigned gain, double
                 (long long)time(NULL), stats.blocks,
                 stats.nonzero, stats.peak, sqrt(stats.squares / (stats.blocks * 2.0 * DS_FRAME)),
                 stats.rendered, stats.dropped, stats.clipped, stats.stale,
-                previous_mode == 2 ? "USB" : "trace", previous_gain, stream.detail, usb_io != NULL,
+                previous_mode == 2 ? "USB" : "trace", previous_gain, stream.detail, output_open(),
                 sqrt(stats.channels[0] / (stats.blocks * (double)DS_FRAME)),
                 sqrt(stats.channels[1] / (stats.blocks * (double)DS_FRAME)),
                 stats.crossings[0], stats.crossings[1], 1000 * stats.max_wait, stats.output_peak,
@@ -422,7 +444,7 @@ static void usb_update(uint64_t connection, unsigned mode, unsigned gain, double
     if (changed) usb_blocked = false;
     if (usb_blocked) {
         release_volume();
-        if (usb_io) {
+        if (output_open()) {
             fprintf(stderr, "winmac_metal: USB mode unavailable, returning to ordinary vibration until route changes\n");
             usb_close();
         }
@@ -443,12 +465,16 @@ static void usb_update(uint64_t connection, unsigned mode, unsigned gain, double
     if (now < usb_retry) return;
     usb_retry = now + 2.0;
     AudioDeviceID candidate = usb_find(false);
-    if (candidate == usb_device && usb_io && responsive) return;
+    if (candidate == usb_device && responsive && (usb_io || bt_attached())) return;
     usb_close();
     if (!candidate || atomic_load(&usb_retired)) {
         release_volume();
         usb_quiet = false;
         checked_device = 0;
+        // No sound device at all is how macOS shows a Bluetooth pad.
+        if (candidate || atomic_load(&usb_retired) || !bt_open()) return;
+        output_started(now);
+        fprintf(stderr, "winmac_metal: DualSense Bluetooth audio stream started (3 kHz grips)\n");
         return;
     }
     if (!audible_output(candidate, now)) {
@@ -467,12 +493,6 @@ static void usb_update(uint64_t connection, unsigned mode, unsigned gain, double
     }
     usb_device = candidate;
     usb_io = io;
-    os_unfair_lock_lock(&stream_lock);
-    stream.waiting_for_output = false;
-    os_unfair_lock_unlock(&stream_lock);
-#ifdef WM_USB_AUDIO_TRIAL
-    usb_opened_at = now;
-    usb_owns_grips = true;
-#endif
+    output_started(now);
     fprintf(stderr, "winmac_metal: DualSense USB actuator stream started (48 kHz)\n");
 }

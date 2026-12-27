@@ -23,7 +23,7 @@ use super::{
 use crate::modules::title_controls::Title;
 use crate::settings::options::Control;
 
-const MOUSE_LEFT: u8 = 0x01;
+pub(super) const MOUSE_LEFT: u8 = 0x01;
 const MOUSE_RIGHT: u8 = 0x02;
 const MOUSE_MIDDLE: u8 = 0x04;
 const F5: u8 = 0x74;
@@ -108,9 +108,54 @@ const MAP_PAN_PAY: f32 = 0.35;
 const FLY_RANGE: f32 = 150.0;
 const FLY_RETURN: f32 = 350_000.0;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(u8)]
+pub(super) enum Context {
+    #[default]
+    Foot,
+    Menu,
+    Drive,
+    Flight,
+}
+
+/// Reserved keys must also be excluded from the on-foot labels inherited in a vehicle.
+pub(super) fn claimed_keys(map: &Bindings, driving: bool, flying: bool) -> Vec<u8> {
+    let mut claimed: Vec<u8> = Vec::new();
+    let claim = |claimed: &mut Vec<u8>, actions: &[&str]| {
+        for action in actions {
+            claimed.extend_from_slice(map.keys(action));
+        }
+    };
+    if flying {
+        claim(
+            &mut claimed,
+            &[
+                "flight_throttle_up",
+                "flight_throttle_down",
+                "flight_yaw_left",
+                "flight_yaw_right",
+                "flight_pitch_down",
+                "flight_pitch_up",
+                "flight_roll_left",
+                "flight_roll_right",
+                "flight_fire",
+                "flight_gear",
+            ],
+        );
+    } else if driving {
+        claim(
+            &mut claimed,
+            &["handbrake", "horn", "radio_wheel", "headlights", "drive_gas", "drive_brake", "drive_left", "drive_right"],
+        );
+        claimed.extend([0xA0, 0xA1, 0xA2, 0xA3]); // Shift / Ctrl lean
+    }
+    claimed
+}
+
 /// What a poll asks of the mouse look.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Look {
+    pub context: Context,
     /// The camera does not turn: the mouse is on the wheel, a stick or the map.
     pub paused: bool,
     /// The camera's speed, over the settings menu's.
@@ -223,6 +268,15 @@ impl Play {
         let driving = title.driving && !self.on_foot_keys && option(Control::KeyboardDriving, "keyboard_driving") != 0.0;
         let tab = held("weapon_wheel");
         let mut look = Look {
+            context: if title.map || !title.playing {
+                Context::Menu
+            } else if flying {
+                Context::Flight
+            } else if driving && !tab {
+                Context::Drive
+            } else {
+                Context::Foot
+            },
             paused: false,
             speed: map.option("sensitivity"),
             zoom: 1.0,
@@ -314,35 +368,7 @@ impl Play {
         }
 
         // The keys a mode takes from their on-foot actions.
-        let mut claimed: Vec<u8> = Vec::new();
-        let claim = |claimed: &mut Vec<u8>, actions: &[&str]| {
-            for action in actions {
-                claimed.extend_from_slice(map.keys(action));
-            }
-        };
-        if flying {
-            claim(
-                &mut claimed,
-                &[
-                    "flight_throttle_up",
-                    "flight_throttle_down",
-                    "flight_yaw_left",
-                    "flight_yaw_right",
-                    "flight_pitch_down",
-                    "flight_pitch_up",
-                    "flight_roll_left",
-                    "flight_roll_right",
-                    "flight_fire",
-                    "flight_gear",
-                ],
-            );
-        } else if driving && !tab {
-            claim(
-                &mut claimed,
-                &["handbrake", "horn", "radio_wheel", "headlights", "drive_gas", "drive_brake", "drive_left", "drive_right"],
-            );
-            claimed.extend([0xA0, 0xA1, 0xA2, 0xA3]); // Shift / Ctrl lean
-        }
+        let claimed = claimed_keys(map, driving && !tab, flying);
 
         let mut buttons = 0;
         for &(action, bits) in BUTTONS {
@@ -684,6 +710,46 @@ mod tests {
             (1.0, 1.0, 1.0, LEFT_STICK)
         );
         assert!(!look.paused);
+    }
+
+    #[test]
+    fn labels_follow_the_active_layout() {
+        let mut play = Play::default();
+        let mut context = |keys: &[u8], title| {
+            play.apply(PadState::default(), keys, title, (0.0, 0.0), 0).1.context
+        };
+        assert_eq!(context(&[], FOOT), Context::Foot);
+        assert_eq!(context(&[], WHEEL), Context::Drive);
+        assert_eq!(context(&[9], WHEEL), Context::Foot);
+        assert_eq!(context(&[], Title { map: true, ..WHEEL }), Context::Menu);
+        assert_eq!(context(&[], PILOT), Context::Flight);
+        assert_eq!(context(&[F5], WHEEL), Context::Foot);
+        assert_eq!(context(&[], PILOT), Context::Foot);
+        assert_eq!(context(&[F5], WHEEL), Context::Drive);
+        assert_eq!(context(&[], FOOT), Context::Foot);
+    }
+
+    #[test]
+    fn vehicle_labels_match_the_buttons_actually_sent() {
+        use super::super::{Style, prompt_keys};
+        use winmac_core::pad::PadControl as C;
+        for (title, style, control, expected) in [
+            (WHEEL, Style::DriveKeys, C::RightShoulder, RIGHT_SHOULDER),
+            (WHEEL, Style::DriveKeys, C::Left, LEFT),
+            (WHEEL, Style::DriveKeys, C::A, A),
+            (WHEEL, Style::DriveKeys, C::X, X),
+            (WHEEL, Style::DriveKeys, C::LeftStick, LEFT_STICK),
+            (PILOT, Style::FlightKeys, C::A, A),
+            (PILOT, Style::FlightKeys, C::X, X),
+            (PILOT, Style::FlightKeys, C::B, B),
+            (PILOT, Style::FlightKeys, C::RightShoulder, RIGHT_SHOULDER),
+        ] {
+            let labels = prompt_keys(&Bindings::default(), style, true);
+            let key = labels.iter().find(|(c, _)| *c == control).unwrap().1[0];
+            assert_eq!(poll(&[key], title).0.buttons & expected, expected, "{control:?}");
+        }
+        assert_eq!(poll(b"Q", WHEEL).0.buttons, LEFT);
+        assert_eq!(poll(b"Q", FOOT).0.buttons, RIGHT_SHOULDER);
     }
 
     #[test]

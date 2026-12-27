@@ -39,6 +39,14 @@ const NOT_EQUAL: u32 = 6;
 const GREATER_EQUAL: u32 = 7;
 const ALWAYS: u32 = 8;
 
+#[derive(Debug, PartialEq, Eq)]
+enum Test {
+    Met,
+    Unmet,
+    Unreadable,
+    Unknown,
+}
+
 impl ValueWait {
     /// Whether the value it tests lies in the `bytes` bytes at `at` (even
     /// in part): a write there can change what it sees.
@@ -47,14 +55,16 @@ impl ValueWait {
             && self.address < at.saturating_add(bytes)
     }
 
-    /// Whether it holds with `read` giving the memory's value: `None` for a
-    /// comparison we do not know (counted by the caller, taken as holding)
-    /// and for memory that cannot be read (taken as not holding).
-    pub(crate) fn holds(&self, read: &dyn Fn(u64, u8) -> Option<u64>) -> Option<bool> {
-        if !(NEVER..=ALWAYS).contains(&self.comparison) {
-            return None;
+    /// Unknown comparisons pass and are counted. A failed read must wait.
+    fn holds(&self, read: &dyn Fn(u64, u8) -> Option<u64>) -> Test {
+        match self.comparison {
+            ALWAYS => return Test::Met,
+            NEVER => return Test::Unmet,
+            LESS..=GREATER_EQUAL => {}
+            _ => return Test::Unknown,
         }
-        self.holds_for(read(self.address, self.bytes)?)
+        let Some(raw) = read(self.address, self.bytes) else { return Test::Unreadable };
+        if self.holds_for(raw) == Some(true) { Test::Met } else { Test::Unmet }
     }
 
     /// Whether it holds for the memory value `raw` (masked here): `None` for
@@ -224,10 +234,9 @@ impl<S> Held<S> {
                             let mut ok = true;
                             for wait in waits.iter() {
                                 match wait.holds(w.read) {
-                                    Some(true) => {}
-                                    Some(false) if (w.met_ahead)(wait) => {}
-                                    Some(false) => ok = false,
-                                    None => done.unknown += 1,
+                                    Test::Met => {}
+                                    Test::Unknown => done.unknown += 1,
+                                    Test::Unmet | Test::Unreadable => ok &= (w.met_ahead)(wait),
                                 }
                             }
                             // What they wait for may be owed by a piece not
@@ -244,7 +253,9 @@ impl<S> Held<S> {
                                     Vec::new()
                                 };
                                 if (w.owed)(waits.as_slice(), &next) {
-                                    ok = waits.iter().all(|wait| wait.holds(w.read) != Some(false) || (w.met_ahead)(wait));
+                                    ok = waits.iter().all(|wait| {
+                                        matches!(wait.holds(w.read), Test::Met | Test::Unknown) || (w.met_ahead)(wait)
+                                    });
                                 }
                             }
                             if !ok {
@@ -305,7 +316,8 @@ impl<S> Held<S> {
             .filter_map(|(q, items)| {
                 let (head, since, _) = items.front()?;
                 let unmet = match head {
-                    Item::Segment(_, waits) => waits.iter().filter(|w| w.holds(read) == Some(false)).copied().collect(),
+                    Item::Segment(_, waits) => waits.iter()
+                        .filter(|w| matches!(w.holds(read), Test::Unmet | Test::Unreadable)).copied().collect(),
                     _ => Vec::new(),
                 };
                 Some((*q, items.len(), since.elapsed(), unmet))
@@ -417,15 +429,18 @@ mod tests {
         let w = |comparison, reference| ValueWait { address: 8, bytes: 4, comparison, reference, mask: 0xffff_ffff };
         let expect = [(NEVER, false), (LESS, false), (EQUAL, true), (LESS_EQUAL, true), (GREATER, false), (NOT_EQUAL, false), (GREATER_EQUAL, true), (ALWAYS, true)];
         for (cmp, holds) in expect {
-            assert_eq!(w(cmp, 5).holds(&read), Some(holds), "comparison {cmp}");
+            assert_eq!(w(cmp, 5).holds(&read), if holds { Test::Met } else { Test::Unmet }, "comparison {cmp}");
             assert_eq!(w(cmp, 5).holds_for(0x1_0000_0005), Some(holds), "holds_for {cmp}");
         }
         assert_eq!(w(0, 5).holds_for(5), None);
-        assert_eq!(w(LESS, 6).holds(&read), Some(true));
-        assert_eq!(w(GREATER, 4).holds(&read), Some(true));
-        assert_eq!(w(0, 5).holds(&read), None, "unknown comparison");
-        assert_eq!(w(9, 5).holds(&read), None);
-        assert_eq!(w(EQUAL, 5).holds(&|_, _| None), None, "unreadable memory");
+        assert_eq!(w(LESS, 6).holds(&read), Test::Met);
+        assert_eq!(w(GREATER, 4).holds(&read), Test::Met);
+        let missing = |_, _| None;
+        assert_eq!(w(0, 5).holds(&missing), Test::Unknown);
+        assert_eq!(w(9, 5).holds(&missing), Test::Unknown);
+        assert_eq!(w(ALWAYS, 5).holds(&missing), Test::Met);
+        assert_eq!(w(NEVER, 5).holds(&missing), Test::Unmet);
+        assert_eq!(w(EQUAL, 5).holds(&missing), Test::Unreadable);
     }
 
     #[test]
@@ -645,6 +660,71 @@ mod tests {
         assert_eq!(p.waited.len(), 1);
         assert!(held.is_empty());
         assert_eq!(fake.borrow().log, ["q2: late", "signal 5 1"]);
+    }
+
+    #[test]
+    fn unreadable_memory_holds_the_queue() {
+        check_unreadable(false, false);
+    }
+
+    #[test]
+    fn unreadable_memory_holds_the_joined_queue() {
+        check_unreadable(true, false);
+    }
+
+    #[test]
+    fn unreadable_memory_still_holds_after_a_submission_finishes() {
+        for joined in [false, true] {
+            check_unreadable(joined, true);
+        }
+    }
+
+    fn check_unreadable(joined: bool, on_completion: bool) {
+        use std::cell::Cell;
+
+        let mut held = Held::new();
+        held.push(2, Item::Segment((), vec![ge(0x100, 1)]));
+        held.push(2, Item::Signal(5, 1));
+        let value = Cell::new(None);
+        let completion = Cell::new(None);
+        let signalled = Cell::new(false);
+        let mut run = |_, _: Vec<((), bool)>| {};
+        let mut world = World {
+            read: &|_, _| value.get(),
+            fence: &|_| 0,
+            run: &mut |_, _| {},
+            signal: &mut |_, _| signalled.set(true),
+            owed: &mut |_, _| {
+                let Some(raw) = completion.take() else { return false };
+                value.set(raw);
+                true
+            },
+            ahead: false,
+            met_ahead: &|_| false,
+            joining: joined.then_some(Joining {
+                leaves: &|_, _| None,
+                pending_leaves: None,
+                can_join: &|_, _| true,
+                run: &mut run,
+            }),
+        };
+        let publish = |raw| {
+            if on_completion {
+                completion.set(Some(raw));
+            } else {
+                value.set(raw);
+            }
+        };
+        for raw in [None, Some(0)] {
+            publish(raw);
+            let p = held.pump(&mut world);
+            assert_eq!((p.segments, p.unknown, signalled.get()), (0, 0, false), "joined={joined}, read={raw:?}");
+            assert_eq!(held.blocked(world.read)[0].3, [ge(0x100, 1)]);
+        }
+        publish(Some(1));
+        let p = held.pump(&mut world);
+        assert_eq!((p.segments, p.waited.len(), signalled.get()), (1, 1, true));
+        assert!(held.is_empty());
     }
 
     #[test]

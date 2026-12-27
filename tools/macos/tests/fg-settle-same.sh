@@ -38,6 +38,7 @@ static uint64_t mtl4_pres_push(id<MTLBuffer> b, size_t *used, const void *p, siz
 #include "tools/metal/fg-projection/projected.h"
 #include "tools/metal/bridge/fg-settle.h"
 static id<MTLTexture> fg_scene_cover; // fg-scene.h
+__attribute__((unused)) static BOOL fg_shadow_checks(void) { return NO; } // its default
 static void mtl4_fg_project_sync_residency(void)
 {
     static id last;
@@ -259,6 +260,7 @@ int main(int argc, char **argv)
             *(void **)&way[ways].init = dlsym(l, "step_init"); *(void **)&way[ways].keep = dlsym(l, "step_keep"); *(void **)&way[ways].make = dlsym(l, "step_make");
             if (!way[ways].init(device)) { fprintf(stderr, "%s: not ready\n", argv[i]); return 1; }
         }
+        unsetenv("WINMAC_METALFX_FG_FLOW_DIV");
         got[0] = malloc(N * 4); got[1] = malloc(N * 4);
         BOOL same = YES;
         float *z = malloc(M * 4), *m = malloc(M * 8), *see = malloc(N * 12);

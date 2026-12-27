@@ -464,11 +464,17 @@ fn warm_stamp(dir: &Path, pack: &Path) -> Option<PathBuf> {
         "WINMAC_OUTPUT",
         "WINMAC_CONSOLE",
         "WINMAC_CONSERVATIVE_HIZ",
+        "WINMAC_MAKEUP_FIX",
+        "WINMAC_CUBE_ARRAYS",
+        "WINMAC_KEEP_LEGACY_ZERO",
+        "WINMAC_LIGHT_LIMITS",
+        "WINMAC_LANE_BRANCHES",
         "WINMAC_GPU",
         "WINMAC_PREWARM_METAL",
         "WINMAC_METAL_MTL4_COMPILER",
         "WINMAC_METAL_IR_FLAGS",
         "WINMAC_METAL_BOUNDS",
+        "WINMAC_METAL_BOUNDS_FOR",
         "WINMAC_METAL_NATIVE_SAMPLES",
         "WINMAC_METAL_F16_RNE",
         "WINMAC_METAL_REQ_TPG",
@@ -486,6 +492,9 @@ fn warm_stamp(dir: &Path, pack: &Path) -> Option<PathBuf> {
                 key.update(value.as_encoded_bytes());
             }
         }
+    }
+    if winmac_gpu::full_reflections::on() {
+        key.update(b"full reflections");
     }
     if let Some(m) = winmac_gpu::pipeline::msc_lib_metadata() {
         key.update(&m.len().to_le_bytes());
@@ -559,6 +568,8 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
     let counts = [const { AtomicUsize::new(0) }; 3];
     // Metal Stage-2 IR warmed, compute PSOs built, compute PSOs already cached, Metal failures.
     let metal_counts = [const { AtomicUsize::new(0) }; 4];
+    // A file that could not be read through must not be stamped as warmed.
+    let read_failed = std::sync::atomic::AtomicBool::new(false);
     for root in &paths {
         for entry in walkdir::WalkDir::new(root)
             .into_iter()
@@ -651,14 +662,17 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
                     })
                     .collect();
                 let producer = s.spawn(|| {
-                    let _ = crate::discovery::visit_with_total(
+                    if let Err(e) = crate::discovery::visit_with_total(
                         path,
                         |est| total.store(est, Ordering::Release),
                         |bytes| {
                             discovered.fetch_add(1, Ordering::Relaxed);
                             tx.send(bytes.into_owned()).is_ok()
                         },
-                    );
+                    ) {
+                        tracing::warn!("{}: read failed: {e}", path.display());
+                        read_failed.store(true, Ordering::Relaxed);
+                    }
                     drop(tx);
                 });
                 let [c, t, r] = &counts;
@@ -726,7 +740,8 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
             println!("metal_archive {summary}");
         }
     }
-    if let Some(path) = stamp.filter(|_| cached + translated > 0 && bytes > 0 && metal_ran) {
+    let complete = !read_failed.into_inner();
+    if let Some(path) = stamp.filter(|_| complete && cached + translated > 0 && bytes > 0 && metal_ran) {
         std::fs::write(path, WARM_DONE)?;
     }
     if pipelines {

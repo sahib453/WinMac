@@ -282,12 +282,13 @@ fn put_f32(b: &mut [u8], at: usize, v: f32) {
 }
 
 /// How a wire draw's viewport (render size) maps to the output: the scale in x and y, `None` when it is not
-/// the main view's (it starts at the corner and has the output's shape).
+/// the main view's (it starts at the corner and has the output's shape, give or take the 16 pixels the title rounds
+/// its render size to: 720x464 for 1440x900 is 3 % off).
 fn scale(v: &[f32; 6], output: [u32; 2]) -> Option<(f32, f32)> {
     let (w, h) = (v[2].abs(), v[3].abs());
     let (ow, oh) = (output[0] as f32, output[1] as f32);
     let corner = v[0] == 0.0 && (v[1] == 0.0 || v[3] < 0.0);
-    (corner && w >= 1.0 && h >= 1.0 && (w * oh - h * ow).abs() <= 0.02 * w * oh).then(|| (ow / w, oh / h))
+    (corner && w >= 1.0 && h >= 1.0 && (w * oh - h * ow).abs() <= 0.05 * w * oh).then(|| (ow / w, oh / h))
 }
 
 /// Draws the wires of the render pass that just ended into the coverage targets, on the same stream; what it drew
@@ -439,6 +440,8 @@ mod tests {
         assert_eq!(scale(&vp(0.0, 0.0, 960.0, 540.0), [1920, 1080]), Some((2.0, 2.0)));
         assert_eq!(scale(&vp(0.0, 540.0, 960.0, -540.0), [1920, 1080]), Some((2.0, 2.0)));
         assert!(scale(&vp(0.0, 0.0, 1344.0, 840.0), [2304, 1440]).is_some());
+        assert!(scale(&vp(0.0, 0.0, 720.0, 464.0), [1440, 900]).is_some(), "rounded to 16 pixels");
+        assert!(scale(&vp(0.0, 0.0, 640.0, 368.0), [1280, 720]).is_some(), "rounded to 16 pixels");
         assert_eq!(scale(&vp(0.0, 0.0, 512.0, 512.0), [1920, 1080]), None, "a square view");
         assert_eq!(scale(&vp(960.0, 0.0, 960.0, 540.0), [1920, 1080]), None, "not at the corner");
     }

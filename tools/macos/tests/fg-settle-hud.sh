@@ -222,7 +222,7 @@ int main(int argc, char **argv)
         struct init_args ia = {.abi = ABI, .completion = (u64)(uintptr_t)words, .errors = (u64)(uintptr_t)(words + 1), .gpu_ns = (u64)(uintptr_t)(words + 2), .flags = 1};
         init(&ia);
         assert(ia.ok);
-        if (gpu_family != 1010) { puts("not Apple family 10: only built"); return 0; }
+        if (gpu_family != 1007 && gpu_family != 1010) { puts("not Apple family 7 or 10: only built"); return 0; }
         mfx_fg_init();
         assert(mfx_fg_enabled && fg_project_enabled && fg_settle_pso && mtl4_fx_is_ready);
         CAMetalLayer *layer = [CAMetalLayer layer];

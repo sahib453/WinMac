@@ -3,6 +3,11 @@
 //! Covered by `NOTICE` for earlier GPL-3.0-or-later sources.
 //! Each frame reset computes reciprocals of the three range lengths; the
 //! unused Ultra preset ships with three zero denominators.
+//!
+//! The same table says at which levels reflections are traced at half the render size: every one but Ultra, by three
+//! switches: opaque surfaces, see-through ones, water. `WINMAC_FULL_REFLECTIONS=1` clears the first two, so that a level below Ultra traces
+//! at the full size without Ultra's other costs. From an earlier GPL-3.0-or-later project (see NOTICE). The five
+//! programs that have to know are the shader cache's (`winmac_gpu::full_reflections`).
 
 pub(super) const TABLE: usize = 0x06b4_d760;
 const ROW: usize = 0x100;
@@ -38,12 +43,59 @@ pub(super) fn repair(table: &mut [u8]) -> bool {
     true
 }
 
+/// Where a level's three switches for half size lie in its row.
+const HALF_SIZE: usize = 0x20;
+const HALF: [u8; 12] = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
+const FULL: [u8; 12] = [0; 12];
+/// What the levels below Ultra get: opaque and see-through surfaces at the full size, the water at its own. At the full
+/// size no water reflections are drawn at all, with its resolve changed or not: open water is flat and dark (seen on
+/// Apple family 10, M5 Pro, with each switch tried alone).
+const FULL_BUT_WATER: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0];
+
+/// Has every level trace its reflections at the full render size, but for the water's. Nothing unless all four rows are the shipped ones.
+fn full_size(table: &mut [u8]) -> bool {
+    let at = |row: usize| row * ROW + HALF_SIZE..row * ROW + HALF_SIZE + HALF.len();
+    let ranges = |row: usize| {
+        RANGES.iter().all(|r| SHIPPED[row].iter().enumerate().all(|(w, v)| table[row * ROW + r + 4 * w..][..4] == v.to_le_bytes()))
+    };
+    // (Ultra's ranges may be repaired already.)
+    if table.len() != SIZE || !(0..3).all(|row| table[at(row)] == HALF && ranges(row)) || table[at(3)] != FULL {
+        return false;
+    }
+    (0..3).for_each(|row| table[at(row)].copy_from_slice(&FULL_BUT_WATER));
+    true
+}
+
+/// Ultra has all three switches at the full size, so it had no water reflections either: its water gets the size of the
+/// other levels. Nothing unless they are as shipped.
+fn ultra_water(table: &mut [u8]) -> bool {
+    let at = 3 * ROW + HALF_SIZE;
+    let known = table.len() == SIZE && table[at..at + FULL.len()] == FULL;
+    if known {
+        table[at..at + FULL.len()].copy_from_slice(&FULL_BUT_WATER);
+    }
+    known
+}
+
 /// Repairs the three zero-length Ultra GI ranges in the mapped image at `base`
-/// before any title thread runs.
+/// before any title thread runs, and gives every level reflections at the full
+/// size where `WINMAC_FULL_REFLECTIONS=1` asks.
 #[cfg(windows)]
 pub(super) fn install(base: usize, size_of_image: usize) {
     if TABLE + SIZE > size_of_image {
         return;
+    }
+    if winmac_gpu::full_reflections::on() {
+        // SAFETY: verified within the mapped image; read into a copy.
+        let orig = unsafe { std::slice::from_raw_parts((base + TABLE) as *const u8, SIZE).to_vec() };
+        let mut copy = orig.clone();
+        if !full_size(&mut copy) {
+            println!("reflections    left at the title's own size: its quality table is not the one known (WINMAC_FULL_REFLECTIONS)");
+        } else if winmac_loader::patch_code(base as u64, TABLE as u32, &orig, &copy) {
+            println!("reflections    traced at the full render size, the water's at the title's own (WINMAC_FULL_REFLECTIONS=1)");
+        } else {
+            println!("reflections    left at the title's own size: the table could not be written (WINMAC_FULL_REFLECTIONS)");
+        }
     }
     let ptr = (base + TABLE) as *const u8;
     // SAFETY: verified within the mapped image; read into a scratch copy first.
@@ -51,6 +103,9 @@ pub(super) fn install(base: usize, size_of_image: usize) {
     let mut copy = orig.clone();
     if !repair(&mut copy) {
         return;
+    }
+    if ultra_water(&mut copy) {
+        tracing::info!("gi_ultra: Ultra's water reflections at the size of the other levels");
     }
     if winmac_loader::patch_code(base as u64, TABLE as u32, &orig, &copy) {
         tracing::info!("gi_ultra: repaired three zero-length Ultra GI ranges at title+{TABLE:#x}");
@@ -97,6 +152,49 @@ mod tests {
         let repaired = table;
         assert!(!repair(&mut table));
         assert_eq!(table, repaired);
+    }
+
+    #[test]
+    fn full_size_clears_the_switches_of_the_three_lower_levels_alone() {
+        let mut table = fixture();
+        assert!(!full_size(&mut table), "not the shipped switches");
+        for row in 0..4 {
+            table[row * ROW + HALF_SIZE..][..12].copy_from_slice(if row < 3 { &HALF } else { &FULL });
+        }
+        let shipped = table;
+        assert!(full_size(&mut table));
+        for (at, (a, b)) in shipped.iter().zip(&table).enumerate() {
+            // (the third of a level's switches is the water's)
+            let switch = at / ROW < 3 && (HALF_SIZE..HALF_SIZE + 8).contains(&(at % ROW));
+            assert_eq!(*b, if switch { 0 } else { *a }, "{at:#x}");
+        }
+        // Once, and in either order with the repair.
+        assert!(!full_size(&mut table));
+        assert!(repair(&mut table));
+        let mut other = shipped;
+        assert!(repair(&mut other) && full_size(&mut other));
+        assert_eq!(other, table);
+        // Any other switch or range: nothing.
+        for at in [HALF_SIZE, ROW + HALF_SIZE + 4, 3 * ROW + HALF_SIZE, 2 * ROW + 0x90] {
+            let mut odd = shipped;
+            odd[at] ^= 1;
+            let before = odd;
+            assert!(!full_size(&mut odd) && odd == before, "{at:#x}");
+        }
+        assert!(!full_size(&mut table[..SIZE - 1]));
+    }
+
+    #[test]
+    fn ultras_water_gets_the_size_of_the_other_levels() {
+        let mut table = fixture();
+        assert!(!ultra_water(&mut table) && table == fixture(), "not the shipped switches");
+        table[3 * ROW + HALF_SIZE..][..12].copy_from_slice(&FULL);
+        let shipped = table;
+        assert!(ultra_water(&mut table));
+        let changed: Vec<_> = (0..SIZE).filter(|&at| table[at] != shipped[at]).collect();
+        assert_eq!((changed, table[3 * ROW + HALF_SIZE + 8]), (vec![3 * ROW + HALF_SIZE + 8], 1));
+        assert!(!ultra_water(&mut table), "once");
+        assert!(!ultra_water(&mut table[..SIZE - 1]));
     }
 
     #[test]

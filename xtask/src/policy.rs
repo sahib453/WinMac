@@ -21,6 +21,7 @@ const ALLOWED_EXTENSIONS: &[&str] = &[
     "patch",
 ];
 const ALLOWED_NAMES: &[&str] = &[
+    "CODEOWNERS",
     ".gitignore",
     ".gitattributes",
     ".editorconfig",

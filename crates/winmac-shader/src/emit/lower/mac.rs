@@ -145,6 +145,9 @@ pub(crate) struct Mac {
     /// barriers where every thread that has not ended meets
     /// ([`super::lds_rounds`], `emit::Options::lds_rounds`).
     pub lds_rounds: bool,
+    /// The barriers of a group of one console wave stand at fewer places
+    /// ([`super::lds_waits`], `emit::Options::lds_waits`).
+    pub lds_waits: bool,
     /// With [`Mac::walk`]: a first-lane read under a narrowed EXEC is handed
     /// over across the halves (the console's EXEC as a ballot, then its
     /// first lane's value), also in a block the group runs together
@@ -172,6 +175,9 @@ pub(crate) struct Mac {
     pub uav_level0: bool,
     /// `emit::Options::min_gather_samples`.
     pub min_gather: bool,
+    /// Level-0 samples of the 2D array dimension read a cube array ([`super::cube_array`],
+    /// `emit::Options::cube_arrays`).
+    pub cube_arrays: bool,
     /// Typed accesses add the view's gap to their element index
     /// (`emit::Options::typed_gap`).
     pub typed_gap: bool,
@@ -210,6 +216,9 @@ pub(crate) struct Mac {
     /// Shorter exact f16 roundings ([`super::f16_lean`],
     /// `emit::Options::f16_lean`).
     pub f16_lean: bool,
+    /// Built-in fractional constants of 16-bit sources as 16-bit numbers in
+    /// every instruction ([`Lower::typed_operand`], `emit::Options::f16_const`).
+    pub f16_const: bool,
     /// Quad permutations that are a swap, a broadcast or the identity as
     /// one quad operation or none ([`super::quad_swap`],
     /// `emit::Options::quad_swap`). Exact.
@@ -284,6 +293,9 @@ pub(crate) struct Mac {
     /// Apple's converter folds `waveActiveBallot` to all lanes
     /// ([`Lower::exec_half_ballot`], `emit::Options::halves_exec_ballot`).
     pub exec_half_ballot: bool,
+    /// Outside halves, a first-lane read under a narrowed EXEC reads EXEC's first lane, not the first lane
+    /// that runs the block ([`super::first_active`], `emit::Options::first_active`).
+    pub first_active: bool,
     /// The flush of a value that is no denormal is left out: a minimum,
     /// maximum or median, a value after the output modifier, a flushed
     /// value clamped, a converted integer, a constant ([`super::fast_math`],
@@ -300,6 +312,10 @@ pub(crate) struct Mac {
     /// Emit LLVM 3.7 fast-math flags (`UnsafeAlgebra | NoSignedZeros | AllowReciprocal`)
     /// on floating-point DXIL binary ops (`emit::Options::dxil_fast_math`, `WINMAC_DXIL_FAST_MATH=1`).
     pub dxil_fast_math: bool,
+    /// Opt-in bit-exact Apple GPU (family 7–10) DAZ/FTZ float lowering,
+    /// exponent-interval tracking, and `f32` guarded writes
+    /// (`emit::Options::agx_fast_valu`, `WINMAC_AGX_FAST_VALU=1`).
+    pub agx_fast_valu: bool,
     pub reflection_limit: Option<u32>,
     /// With [`Parts::view_marks`](super::Parts): image reads of texture
     /// views taken from the heap set no read marks
@@ -662,6 +678,17 @@ impl Lower<'_> {
 }
 
 impl Lower<'_> {
+    /// Source `op` of an instruction whose sources are 16-bit or 32-bit ones (`half`: this is a 16-bit one). A
+    /// built-in fractional constant has its source's type, so in a 16-bit source 1.0 is 0x3C00 ([`Mac::f16_const`]);
+    /// without the switch it is the 32-bit number here, whose low half is 0.
+    pub(super) fn typed_operand(&mut self, inst: &Inst, op: &Operand, half: bool) -> Result<V, Why> {
+        if half && self.x.mac.f16_const {
+            self.f16_operand(inst, op)
+        } else {
+            self.operand(inst, op)
+        }
+    }
+
     /// The minimum of the 2x2 texels a bilinear sample at `point` weighs, in
     /// channel `channel` (`Mac::min_gather`): one
     /// gather and three minimums. `args` holds the gather's view and sampler.

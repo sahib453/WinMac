@@ -4,6 +4,8 @@ import SwiftUI
 /// Every launch switch with its explanation, for testing and fine tuning. Each one is changed right in the list.
 struct SwitchesPage: View {
     @ObservedObject var s: Session
+    /// Opens Settings or Controls at an option that lives there.
+    let show: (String) -> Void
     @State private var search = ""
     @State private var group = "All"
     @State private var onlyMine = false
@@ -11,6 +13,7 @@ struct SwitchesPage: View {
     @State private var selection: String?
     @AppStorage("switchInspector") private var inspector = true
 
+    private static let managed = PadOptions.keys.union(allOptions.map(\.id))
     /// Set from the game's path and the runtime choice, never by hand.
     private static let automatic: Set<String> = ["WINMAC_GAME_DIR", "WINMAC_TITLE_PROFILE", "WINMAC_GPU", "WINMAC_GAME_EXE"]
 
@@ -31,14 +34,42 @@ struct SwitchesPage: View {
                    values: "any value", default: "unset", status: .experiment)
     }
 
+    /// The switch in the panel. It stays while its value changes, also when the change takes it out of the list.
+    private func chosen(_ items: [SwitchInfo]) -> SwitchInfo? {
+        guard let selection else { return items.first }
+        return Catalogue.app[selection] ?? Self.unknown(selection)
+    }
+
+    /// After another search or filter the panel follows the list.
+    private func follow() {
+        let items = list
+        if !items.contains(where: { $0.key == selection }) { selection = items.first?.key }
+    }
+
     var body: some View {
         let items = list
+        SidePanel(title: "Explanation", shown: $inspector) { page(items) } side: { detail(chosen(items)) }
+        .searchable(text: $search, prompt: "Name, or what it does")
+        .toolbar {
+            ToolbarItem {
+                Button { inspector.toggle() } label: { Label("Explanation", systemImage: "sidebar.right") }
+                    .help(inspector ? "Hide the explanation" : "Show the explanation")
+            }
+        }
+        .onAppear(perform: follow)
+        .onChange(of: search) { follow() }
+        .onChange(of: group) { follow() }
+        .onChange(of: onlyMine) { follow() }
+        .onChange(of: scripts) { follow() }
+    }
+
+    private func page(_ items: [SwitchInfo]) -> some View {
         let f10 = Dictionary(uniqueKeysWithValues: s.f10Wins().map { ($0.id, $0) })
         let custom = search.trimmingCharacters(in: .whitespaces).uppercased()
         let addable = Settings.validCustomKey(custom) && Catalogue.app[custom] == nil && s.settings.extra[custom] == nil
             && !Settings.optionKeys.contains(custom)
         // Beside an open explanation a small window leaves no room for the extra columns.
-        GeometryReader { space in
+        return GeometryReader { space in
             let wide = space.size.width > 640
             VStack(spacing: 0) {
                 HStack(spacing: 14) {
@@ -65,24 +96,13 @@ struct SwitchesPage: View {
                 } else {
                     List(selection: $selection) {
                         if addable {
-                            Button("Add \(custom)") { s.settings.extra[custom] = ""; selection = custom; search = "" }
+                            Button("Add \(custom)") { s.settings.extra[custom] = ""; selection = custom; group = "All"; search = "" }
                         }
                         ForEach(items) { info in
                             SwitchRow(s: s, info: info, f10: f10[info.key], wide: wide).tag(info.key)
                         }
                     }.listStyle(.inset(alternatesRowBackgrounds: true))
                 }
-            }
-        }
-        .searchable(text: $search, prompt: "Name, or what it does")
-        .inspector(isPresented: $inspector) {
-            detail(items.first { $0.key == selection } ?? items.first)
-                .inspectorColumnWidth(min: 260, ideal: 300, max: 400)
-        }
-        .toolbar {
-            ToolbarItem {
-                Button { inspector.toggle() } label: { Label("Explanation", systemImage: "sidebar.right") }
-                    .help(inspector ? "Hide the explanation" : "Show the explanation")
             }
         }
     }
@@ -102,7 +122,15 @@ struct SwitchesPage: View {
                         Text("You chose \(win.chosen) in the game with F10. It is used instead of \(win.asked).").foregroundStyle(warning).wraps()
                         Button("Clear the F10 choice") { s.clearF10([win]) }.disabled(s.running)
                     }
-                    value(info)
+                    if Self.managed.contains(info.key) {
+                        if let reason = s.settings.inactiveReason(info.key), !PadOptions.keys.contains(info.key) {
+                            Text(reason).foregroundStyle(warning).wraps()
+                        }
+                        Button("Open in " + (SettingsTab.holding(info.key) == nil ? "Controls" : "Settings")) { show(info.key) }
+                    } else {
+                        // A field of its own for each switch: a shared one would carry typed text over to the next.
+                        VStack(alignment: .leading, spacing: 8) { value(info) }.id(info.key)
+                    }
                     Divider()
                     if info.choices == nil { Fact("Values", info.values) }
                     SwitchFacts(info: info)
@@ -112,22 +140,31 @@ struct SwitchesPage: View {
     }
 
     @ViewBuilder private func value(_ info: SwitchInfo) -> some View {
-        if let reason = s.settings.blocked(info.key) { Text(reason).foregroundStyle(warning).wraps() }
-        // One of the launcher's own options has a menu for every value it may have, a typed colour aside.
-        if Settings.optionKeys.contains(info.key) {
-            SwitchControl(s: s, info: info)
+        let key = info.key
+        if let decider = s.settings.decider(key) {
+            Text("\(decider.name) decides this one, so a value set here is left out.").foregroundStyle(warning).wraps()
+            Button("Open \(decider.name)") { show(decider.id) }
+            if s.settings.extra[key] != nil { Button("Remove my value") { s.settings.extra[key] = nil } }
         } else {
-            own(info)
+            if let reason = s.settings.blocked(info.key) { Text(reason).foregroundStyle(warning).wraps() }
+            // One of the launcher's own options has a menu for every value it may have, a typed colour aside.
+            if Settings.optionKeys.contains(info.key) {
+                SwitchControl(s: s, info: info)
+            } else {
+                own(info)
+            }
         }
     }
 
     private func own(_ info: SwitchInfo) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let key = info.key
+        return VStack(alignment: .leading, spacing: 8) {
             Toggle("Use my own value", isOn: Binding(
-                get: { s.settings.extra[info.key] != nil },
-                set: { s.settings.extra[info.key] = $0 ? info.choices?.first { $0 != info.defaultValue(family: MacHardware.familyNumber) } ?? "" : nil }))
-            if let current = s.settings.extra[info.key] {
-                TextField("Value", text: Binding(get: { current }, set: { s.settings.extra[info.key] = $0 }))
+                get: { s.settings.extra[key] != nil }, set: { s.settings.extra[key] = $0 ? s.settings.extra[key] ?? "" : nil }))
+            if let current = s.settings.extra[key] {
+                // A field that is just going away may still send its text: that must not bring the value back.
+                TextField("Value", text: Binding(
+                    get: { s.settings.extra[key] ?? "" }, set: { if s.settings.extra[key] != nil { s.settings.extra[key] = $0 } }))
                     .textFieldStyle(.roundedBorder).accessibilityLabel("Value of \(info.name)")
                 if current.isEmpty {
                     Text("An empty value is sent as it is. Some switches use that to turn something off.")
@@ -135,6 +172,22 @@ struct SwitchesPage: View {
                 }
             }
         }
+    }
+}
+
+/// The menu of a switch with fixed choices, the same in the list and in the panel.
+private struct ChoicePicker: View {
+    @ObservedObject var s: Session
+    let info: SwitchInfo
+    var changed: () -> Void = {}
+
+    var body: some View {
+        Picker(info.name, selection: Binding(
+            get: { s.settings.extra[info.key] }, set: { s.settings.extra[info.key] = $0; changed() })) {
+            Text(info.label(info.defaultValue(family: MacHardware.familyNumber)) + " (default)").tag(nil as String?)
+            ForEach(info.choices ?? [], id: \.self) { Text(info.label($0)).tag(Optional($0)) }
+            if let own = s.settings.extra[info.key], info.choices?.contains(own) != true { Text(info.label(own)).tag(Optional(own)) }
+        }.labelsHidden()
     }
 }
 
@@ -199,5 +252,14 @@ private struct SwitchControl: View {
                       prompt: Text(standard))
                 .textFieldStyle(.roundedBorder).help(info.values)
         }
+    }
+
+    private func link(_ text: String, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Text(text).lineLimit(1)
+                Image(systemName: "chevron.right").font(.caption)
+            }
+        }.buttonStyle(.borderless).help(help)
     }
 }

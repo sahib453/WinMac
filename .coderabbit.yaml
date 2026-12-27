@@ -1,0 +1,123 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# How CodeRabbit reviews pull requests and helps on issues. It also reads AGENTS.md by itself.
+# It cannot edit or delete other people's posts: .github/workflows/moderate.yml does that.
+language: en-US
+# At most 250 characters.
+tone_instructions: >-
+  Short, plain English. Real defects only, no praise. Say "the game", never its name or content; name no other
+  project. If this repository does not answer a question, say so and ask for Mac, macOS, WinMac version and log.
+
+reviews:
+  profile: chill
+  high_level_summary: true
+  # The summary goes in CodeRabbit's own comment; the author's description stays as written.
+  high_level_summary_in_walkthrough: true
+  poem: false
+  in_progress_fortune: false
+  sequence_diagrams: false
+  # One maintainer reviews everything (CODEOWNERS).
+  suggested_reviewers: false
+  auto_review:
+    enabled: true
+    drafts: false
+    auto_incremental_review: true
+  path_filters:
+    - "!**/*.lock"
+    - "!docs/images/**"
+    - "!crates/winmac-formats/src/bcpack-tables.bin"
+  path_instructions:
+    - path: "**"
+      instructions: |
+        Report only what you can show from the code: name the input or state, and what goes wrong.
+        Do not ask for a whole-file reformat: the tree is not rustfmt-clean on purpose.
+        Flag every breach of the strict rules in AGENTS.md ("If you change the code"): a hash of a game executable,
+        a retail version number of the game, a name of or link to another project, a patch of the title's code that finds its
+        build by a hash or version, and anything taken from the game or from Apple's toolkit. When you flag one, give
+        the file and line and do not repeat the text itself.
+        A frame rate or memory claim needs the chip, the settings, and runs with and without the change in turns.
+        A fix that helps or was tested only on some chips must name the Apple GPU family and be on by default for
+        those families only.
+    - path: "**/*.rs"
+      instructions: |
+        This code runs beside a game's own code, often on its threads. Look hardest at unsafe blocks: pointers and lengths
+        that come from the title, lifetimes of mapped memory, struct layouts shared with C, atomics and their
+        ordering, and locks held across a call into the title, Wine or Metal.
+        In per-draw and per-frame paths, flag new allocations, locks, logging, environment reads and system calls.
+        New behaviour belongs behind a WINMAC_* switch that is off in the code by default.
+    - path: "crates/winmac-shader/**"
+      instructions: |
+        This translates console shaders. Check bit widths, signedness, wave and quad operations, NaN and denormal rules, and
+        out-of-range access. A change to the output must also change the shader cache key, or old cache entries stay
+        in use. Ask for a test when behaviour changes.
+    - path: "crates/winmac-gpu/**"
+      instructions: |
+        Check resource lifetimes against GPU completion, barriers and hazards between passes, command list and
+        descriptor reuse, and what happens on a failed submit or when memory is short (16 GB Macs).
+    - path: "crates/winmac-metal-proto/**"
+      instructions: |
+        These structs cross into the Metal bridge. A changed field, order or size must match the C side in
+        tools/macos/metal-bridge.sh and tools/metal/bridge in the same pull request.
+    - path: "tools/metal/**"
+      instructions: |
+        Objective-C, C and Metal code of the bridge. Check retain and release, autorelease pools on long-running threads,
+        use of Metal objects before the GPU is done, availability checks (macOS 15 is the oldest supported, frame
+        generation needs macOS 26), and features that some Apple GPU families lack.
+    - path: "tools/macos/**/*.sh"
+      instructions: |
+        These run on users' Macs with the system's bash 3.2, BSD tools and paths with spaces. Flag bash 4 features, GNU-only
+        flags, unquoted paths, and any delete that could reach outside its own folder. A download needs HTTPS and a
+        checksum. A variable the user sets must win over the script's default.
+    - path: "tools/macos/patches*/**"
+      instructions: |
+        Patches of Wine and other upstream code. Review only the added and removed lines, not upstream style.
+    - path: "tools/macos/launcher/**"
+      instructions: |
+        The SwiftUI app. Check main-thread use, processes left running, errors the user never sees, and text that a
+        player would not understand. Every new switch needs an entry in data/switches.json, in plain words.
+    - path: "tools/community/**"
+      instructions: |
+        A public Cloudflare Worker. Treat all input as hostile: check validation, SQL parameters, HTML escaping, size
+        limits and rate limits, and that no personal data is stored or returned.
+    - path: ".github/**"
+      instructions: |
+        Check for untrusted text used in shell commands, permissions wider than needed, secrets that a fork could
+        reach, and code from a pull request run with a write token.
+    - path: "**/*.md"
+      instructions: |
+        Check that commands, switches and defaults match the code. Skip style and grammar unless the meaning is unclear.
+  tools:
+    # Prose and Markdown style checks only add noise here.
+    languagetool:
+      enabled: false
+    markdownlint:
+      enabled: false
+
+chat:
+  art: false
+  auto_reply: true
+  # Everyone who opens an issue may ask it something with @coderabbitai.
+  allow_non_org_members: true
+
+knowledge_base:
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - AGENTS.md
+      - CONTRIBUTING.md
+      - DEVELOPING.md
+      - docs/asset-policy.md
+      - docs/architecture.md
+  learnings:
+    scope: local
+  issues:
+    scope: local
+  pull_requests:
+    scope: local
+
+issue_enrichment:
+  # One comment on each new issue: similar issues, possible duplicates, related pull requests.
+  auto_enrich:
+    enabled: true
+  planning:
+    auto_planning:
+      enabled: false

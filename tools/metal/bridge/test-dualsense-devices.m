@@ -190,7 +190,7 @@ static void test_silent_output(void)
     // Reconnecting before the old helper exits must not claim its -12 dB.
     volume_guards = [NSMutableSet setWithObject:@"one"];
     input_connection = 2;
-    endpoints = 0; // Bluetooth has input but no wired speaker or audio haptics.
+    endpoints = 0; // Bluetooth has no sound device. test-dualsense-bt covers its reports.
     update(2, .01);
     assert(!usb_io && !usb_owns_grips && guards == 2);
     input_connection = 3;

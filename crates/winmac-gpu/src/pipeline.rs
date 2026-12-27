@@ -541,6 +541,7 @@ fn translate(
     container: &[u8],
     options: Option<winmac_shader::emit::Options>,
 ) -> (Result<Translated, String>, bool) {
+    let _wait = crate::stall::scope(crate::stall::Wait::Translate);
     let mut options = options.or_else(|| ray_clean_options(stage, container)).unwrap_or_else(crate::shader_cache::runtime_options);
     // Here and not in `shader_cache.rs`: that file's text is part of every translation's key.
     if options.halves_local && crate::mac_switches::halves_local_for(container) {
@@ -756,7 +757,10 @@ pub(crate) fn translate_linked(
             .as_ref()
             .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
     }
-    let options = crate::shader_cache::runtime_options();
+    // Per program, as in `host_shader_with`.
+    let options = crate::legacy_mul::options_for(crate::shader_cache::runtime_options(), || {
+        [Some(ms.full_hash), ps.map(|p| p.full_hash)]
+    });
     let (translated, from_cache) = crate::shader_cache::host_linked(
         &ms.full_hash,
         ps.map(|p| &p.full_hash),
@@ -853,6 +857,9 @@ struct Pipeline {
     /// bits, 0 for nothing (always while the stand-in is off).
     #[cfg(windows)]
     ambient: u8,
+    /// Which of the programs that work out the sun's shadow for every other pixel it is ([`crate::sun_shadows`]); 0: none.
+    #[cfg(windows)]
+    half_sun: u8,
     /// Which ray passes `WINMAC_RAY_SKIP` leaves out it is, by bits
     /// ([`ray_pass_left_out`]): 0 for none (always while it is off, unless
     /// `WINMAC_AB` flips it: then what either side leaves out; and for the
@@ -1306,6 +1313,11 @@ fn hand_out(
     #[cfg(windows)]
     let wind_step = crate::wind_steps::keep().is_some()
         && shaders.iter().any(|s| s.hash.starts_with(crate::wind_steps::PROGRAM));
+    #[cfg(windows)]
+    let (half_sun, sun) = match &shaders[..] {
+        [s] if s.stage == "compute" => (crate::sun_shadows::half(&s.hash), Some(s.hash.clone())),
+        _ => (0, None),
+    };
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
@@ -1318,6 +1330,8 @@ fn hand_out(
         #[cfg(windows)]
         ambient,
         #[cfg(windows)]
+        half_sun,
+        #[cfg(windows)]
         ray_pass,
         #[cfg(windows)]
         alpha_light,
@@ -1326,7 +1340,29 @@ fn hand_out(
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
-    object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
+    let result = object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out);
+    #[cfg(windows)]
+    if let (Some(hash), true) = (sun, result >= 0 && !out.is_null()) {
+        // SAFETY: just handed out there.
+        let made = unsafe { *out };
+        crate::sun_shadows::note(&hash, made as usize, || {
+            object::add_ref(made);
+        });
+    }
+    result
+}
+
+/// `this`, or the title's pipeline that works out the sun's shadow for every pixel in its place, once that one can run
+/// ([`crate::sun_shadows`]).
+#[cfg(windows)]
+pub(crate) fn whole_sun(this: This) -> This {
+    if this.is_null() {
+        return this;
+    }
+    match crate::sun_shadows::instead(pipeline(this).half_sun) {
+        Some(p) if metal_pipeline(p as This).is_some() => p as This,
+        _ => this,
+    }
 }
 
 /// Device method.
@@ -1499,6 +1535,9 @@ fn read_stream(
     // pipelines get no depth write.
     #[cfg(any(windows, target_os = "macos"))]
     no_depth_write::apply(&shaders, &mut graphics);
+    // The depth bias of draws into 16-bit depth with stencil (`WINMAC_DEPTH16_BIAS`, off by default).
+    #[cfg(any(windows, target_os = "macos"))]
+    depth16_bias::apply(&mut graphics);
     (shaders, graphics)
 }
 
@@ -1521,6 +1560,8 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(windows)]
 mod builder;
+#[cfg(any(windows, target_os = "macos"))]
+mod depth16_bias;
 #[cfg(target_os = "macos")]
 pub(crate) mod d3d12_types;
 #[cfg(any(windows, target_os = "macos"))]
@@ -1555,6 +1596,8 @@ pub(crate) fn take_pending_skips() -> u64 {
 }
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod no_depth_write;
+#[cfg(windows)]
+mod once;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod screen;
