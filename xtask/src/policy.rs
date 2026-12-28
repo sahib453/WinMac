@@ -21,7 +21,6 @@ const ALLOWED_EXTENSIONS: &[&str] = &[
     "patch",
 ];
 const ALLOWED_NAMES: &[&str] = &[
-    "CODEOWNERS",
     ".gitignore",
     ".gitattributes",
     ".editorconfig",
@@ -190,6 +189,7 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let community_source = path.starts_with("tools/community/")
         && matches!(ext.as_deref(), Some("js" | "html" | "sql" | "jsonc"));
     let allowed = path == "tools/macos/prewarm-window.swift"
+        || path == ".github/CODEOWNERS"
         || readme_art
         || community_source
         || launcher_source
@@ -314,6 +314,13 @@ mod tests {
         assert!(check(".gitignore", b"/target/\n").is_empty());
         assert!(check(".githooks/pre-commit", b"#!/bin/sh\n").is_empty());
         assert!(check("tools/macos/patches/x.patch", b"--- a/x.c\n+++ b/x.c\n").is_empty());
+    }
+
+    #[test]
+    fn codeowners_metadata_keeps_content_checks() {
+        assert!(check(".github/CODEOWNERS", b"* @maintainer\n").is_empty());
+        assert!(!check("assets/CODEOWNERS", b"* @maintainer\n").is_empty());
+        assert!(!check(".github/CODEOWNERS", b"MZ\x90\0").is_empty());
     }
 
     /// `.patch` files get the same size, magic, binary and hex checks as

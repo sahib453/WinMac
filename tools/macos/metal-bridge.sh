@@ -182,7 +182,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 43
+#define ABI 44
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -866,6 +866,7 @@ static os_unfair_lock mouse_lock = OS_UNFAIR_LOCK_INIT;
 static double mouse_dx, mouse_dy, mouse_scroll_y;
 static uint32_t mouse_held, mouse_pressed;
 static int mouse_captured, mouse_cursor_hidden, mouse_monitor_installed;
+static _Atomic int mod_ui_capture;
 static __weak NSWindow *mouse_window;
 // The click held now: its last pressure (0..1), stage, and whether a pressure event came since its mouse down.
 // `press_capable`: the click's mouse down came from a pressure device (its associatedEventsMask has
@@ -1010,6 +1011,7 @@ static void install_mouse_monitor_main(void)
     if (pressure) mask |= NSEventMaskPressure;
     fprintf(stderr, "winmac_metal: mouse look monitor on (window %s, pressure %d)\n", win ? "found" : "not yet", pressure);
     [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *event) {
+        if (atomic_load(&mod_ui_capture)) return event;
         NSWindow *gw = mouse_window;
         if (!gw && metal_view) {
             NSView *v = (__bridge NSView *)metal_view;
@@ -1162,6 +1164,7 @@ static void install_left_title(NSWindow *window)
 }
 
 #include "hdr.h"
+#include "mod-ui.m"
 #include "layer-hud.h"
 
 
@@ -2776,6 +2779,7 @@ static NTSTATUS present(void *p)
                                     [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
                                 }
                                 draw_panels(ienc, iviewport);
+                                draw_mod_ui(ienc, drawable_interp.texture.width, drawable_interp.texture.height);
                                 [ienc updateFence:fence afterStages:MTLRenderStageFragment];
                                 [ienc endEncoding];
 
@@ -2927,6 +2931,7 @@ static NTSTATUS present(void *p)
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
         }
         draw_panels(encoder, viewport);
+        draw_mod_ui(encoder, target.width, target.height);
         [encoder updateFence:fence afterStages:MTLRenderStageFragment];
         [encoder endEncoding];
         if (replay_request(a->frame)) {
@@ -9210,6 +9215,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     hdr_display,
     memory_writable,
     release_batch,
+    mod_ui,
 };
 OBJC
 /usr/bin/clang -include "$out/winmac-family.h" -arch "$clang_arch" "$@" -O2 -g -fobjc-arc -fvisibility=hidden \
