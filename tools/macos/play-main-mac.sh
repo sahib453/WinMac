@@ -54,7 +54,8 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
         esac
       fi
       lighting="hardware"
-      if [ "${RAYS:-}" = hybrid ]; then lighting="hybrid"; fi ;;
+      if [ "${RAYS:-}" = hybrid ]; then lighting="hybrid"; fi
+      if [ "${RAYS:-}" = lite ]; then lighting="RT Lite (RAYS=lite)"; fi ;;
   esac
   echo "play-main-mac.sh: selected lighting: $lighting" >&2
 fi

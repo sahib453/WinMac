@@ -168,6 +168,7 @@ The native Metal launchers take the lighting from `RAYS`, set in front of the co
 | **Stand-in lighting** (the default): the title's translated shaders with an even fill light in place of its rays; flat, above all at night | `tools/macos/repro-native.sh "/path/to/<title executable>.exe"` |
 | **The title's own ray-traced lighting from its own programs** (`RAYS=compute`): lamps, headlamps and windows light their surroundings, with shadows and reflections. The title's structure builder and ray programs run as translated compute. No extra files are required | `RAYS=compute tools/macos/repro-native.sh "/path/to/<title executable>.exe"` |
 | **Metal hardware ray tracing** (`RAYS=1`) translates the title's own ray programs to Metal ray queries over Metal acceleration structures. No shader files are needed. The first launch compiles shaders and may show missing effects. | `RAYS=1 tools/macos/repro-native.sh "/path/to/<title executable>.exe"` |
+| **RT Lite** (experimental, Apple family 9, M4 Air) keeps hardware lighting and shadows but makes the Series S mixed reflection rays miss. No extra files required. Speed and image quality not yet measured. | `RAYS=lite tools/macos/repro-native.sh "/path/to/<title executable>.exe"` |
 | **Experimental hybrid tracing** (`RAYS=hybrid`) runs one screen-probe pass in compute and keeps the remaining hardware replacements. It pays for both structure builders. | `RAYS=hybrid tools/macos/repro-native.sh "/path/to/<title executable>.exe"` |
 | The stand-in lighting even with replacements in place | `RAYS=0 tools/macos/repro-native.sh "/path/to/<title executable>.exe"` |
 
@@ -231,6 +232,10 @@ Each entry says which Macs it applies to, by chip and Apple GPU family: M1 is fa
 **Applies to** native Metal with a non-16:9 output (#491). Reported on M5 (Apple family 10). Tested on M1 Max (Apple family 7) only.
 
 Set `WINMAC_VIDEO_ASPECT=1` to centre the startup videos in their original 16:9 shape. The bars are above and below on a 16:10 screen and on the sides on an ultrawide screen. The setting is off by default. Set it to `0` to restore the original stretch.
+
+### Sky instead of reflected objects with RT Lite
+
+**Applies to:** experimental option for Apple family 9 (M4 Air, Series S), not yet measured in game. If glass or wet roads look too bright or lose reflected objects, choose **Settings → Lighting → Hardware rays** to restore full reflection tracing at its normal GPU cost.
 
 ### HUD flicker with HDR10 and frame generation
 

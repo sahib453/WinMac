@@ -2,7 +2,7 @@
 # translation (WINMAC_RAY_QUERIES, crates/winmac-gpu/src/mac_switches.rs): no shader files are needed. A folder
 # of replacement shaders of your own is taken with WINMAC_SHADERS_DIR=<folder> (shaders/replace/README.md).
 # Not run by itself: play-main-mac.sh reads it first, on the native Metal backend (WINMAC_GPU=metal, as
-# repro-native.sh and play-logged.sh start it), with RAYS=1 or RAYS=hybrid, or when a folder is given, unless RAYS=0.
+# repro-native.sh and play-logged.sh start it), with RAYS=1, RAYS=lite or RAYS=hybrid, or when a folder is given, unless RAYS=0.
 # It uses play-main-mac.sh's d() and arguments. Any switch set before the launcher wins.
 # The mixed, far-field screen-probe pass needs the title's BVH and its
 # address views. Metal builds the other representation alongside it.
@@ -19,7 +19,11 @@ if [ "${RAYS:-}" = hybrid ]; then
 else
   d WINMAC_METAL_RT only
 fi
-# WINMAC_RAY_EMPTY_PROGRAMS stays unset. On 22 Dec 2026 it held the world radiance cache's second tier
+# Apple family 9 (M4 Air, Series S): only the mixed WithFar reflection trace. Keep its miss writes.
+if [ "${RAYS:-}" = lite ]; then
+  d WINMAC_RAY_EMPTY_PROGRAMS 6d7fe7745ab9c6d8
+fi
+# Keep the world radiance cache out of WINMAC_RAY_EMPTY_PROGRAMS. On 22 Dec 2026 it held the second tier
 # (b58eb3ca6ee46427) for about 0.9 fps, but rays that miss see the sky: indoors by day people glowed white and rooms
 # went dark (parking garage, 15:00, Apple family 10, M5 Pro).
 d WINMAC_METAL_RT_FREE 1

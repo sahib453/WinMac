@@ -33,6 +33,7 @@ check_lighting 'stand-in (default). Use RAYS=1 for hardware rays.'
 check_lighting 'stand-in (RAYS=0)' RAYS=0
 check_lighting 'compute (RAYS=compute)' RAYS=compute
 check_lighting hardware RAYS=1
+check_lighting 'RT Lite (RAYS=lite)' RAYS=lite
 check_lighting hybrid RAYS=hybrid WINMAC_SHADERS_DIR="$fixture/shaders/replace"
 check_lighting hardware WINMAC_SHADERS_DIR="$fixture/shaders/replace"
 check_lighting hardware WINMAC_SHADER_REPLACE_DIR="$fixture"
@@ -92,6 +93,14 @@ check 1/some "$given"
 check unset/some RAYS=hybrid "$given"
 check unset/ RAYS=compute
 check unset/some RAYS=compute "$given"
+cat >"$dir/winmac.sh" <<'STUB'
+#!/bin/sh
+printf '%s/%s/%s/%s/%s/%s/%s\n' "$WINMAC_METAL_RT" "$WINMAC_RAY_QUERIES" "$WINMAC_RAY_SKIP" "$WINMAC_AMBIENT" "$WINMAC_ALPHA_LIGHT" "$WINMAC_BVH_BUILDER" "$WINMAC_RAY_EMPTY_PROGRAMS"
+STUB
+check 'only/1/0////6d7fe7745ab9c6d8' RAYS=lite
+check 'only/1/0////6d7fe7745ab9c6d8' RAYS=lite "$given" RAYS_PLUS=1
+check 'only/1/0////' RAYS=1
+check 'only/1/0////manual' RAYS=lite WINMAC_RAY_EMPTY_PROGRAMS=manual
 for needs in RAYS=hybrid 'RAYS=1 WINMAC_RAY_QUERIES=0'; do
     if env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin $needs bash "$dir/repro-native.sh" test.exe >/dev/null 2>"$fixture/error"; then
         exit 1
@@ -125,7 +134,7 @@ cat >"$dir/winmac.sh" <<'STUB'
 echo "$WINMAC_UPSCALER_MODE"
 STUB
 check balanced
-for rays in 0 compute 1 hybrid; do
+for rays in 0 compute 1 lite hybrid; do
     check balanced RAYS="$rays" "$given"
     check balanced RAYS="$rays" "$given" WINMAC_UPSCALER_MODE=
     check quality RAYS="$rays" "$given" WINMAC_UPSCALER_MODE=quality
@@ -135,7 +144,7 @@ cat >"$dir/winmac.sh" <<'STUB'
 #!/bin/sh
 echo "$WINMAC_METALFX_FG/$WINMAC_METALFX_FG_CLEAN/$WINMAC_METALFX_FG_PRESERVE/$WINMAC_METALFX_FG_GUARD"
 STUB
-for rays in 0 compute 1 hybrid; do
+for rays in 0 compute 1 lite hybrid; do
     check 1/1/1/1 RAYS="$rays" "$given"
     check 1/1/1/0 RAYS="$rays" "$given" WINMAC_METALFX_FG_GUARD=0
     check 1/1/0/1 RAYS="$rays" "$given" WINMAC_METALFX_FG_PRESERVE=0

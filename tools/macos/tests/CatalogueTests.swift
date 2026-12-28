@@ -26,7 +26,7 @@ struct CatalogueTests {
         let automatic: Set = ["WINMAC_GAME_DIR", "WINMAC_TITLE_PROFILE", "WINMAC_GPU", "WINMAC_GAME_EXE", "WINMAC_WINE_ARM64",
                               "WINMAC_ARM64_TRANSLATOR", "WINMAC_FSR4", "WINMAC_FSR4_MODE", "BRIDGE_DIR"]
         var reasons = Set<String>()
-        for rays in [nil, "0", "1", "compute", "hybrid"] as [String?] {
+        for rays in [nil, "0", "1", "lite", "compute", "hybrid"] as [String?] {
             for pad in [nil, "1"] as [String?] {
                 var base = Settings()
                 base.values["RAYS"] = rays

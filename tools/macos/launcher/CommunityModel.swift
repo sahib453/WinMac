@@ -168,7 +168,7 @@ struct CommunityConfig: Codable, Identifiable, Equatable {
 /// The same rule as `configTitle` in tools/community/src/validate.js. test/titles.json there holds both to it.
 enum ConfigTitle {
     private static let sizes = ["1280x720": "720p", "1664x936": "936p", "1920x1080": "1080p", "2560x1440": "1440p", "3840x2160": "4K"]
-    private static let rays = ["1": "hardware rays", "compute": "compute rays", "hybrid": "hybrid rays"]
+    private static let rays = ["1": "hardware rays", "lite": "RT Lite", "compute": "compute rays", "hybrid": "hybrid rays"]
 
     static func of(_ switches: [String: String]) -> String {
         func value(_ key: String, _ fallback: String) -> String { switches[key].flatMap { $0.isEmpty ? nil : $0 } ?? fallback }

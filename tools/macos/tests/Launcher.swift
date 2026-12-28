@@ -541,6 +541,25 @@ struct LauncherTests {
         hardwareCopy.environment = Settings.baseEnvironment.merging(settings.extra) { _, override in override }
         let copiedHardware = try run(hardwareCopy)
         precondition(copiedHardware == hardware)
+        precondition(quick.first { $0.id == "RAYS" }!.choices.contains { $0.0 == "lite" && $0.1 == "RT Lite" })
+        var lite = bare
+        lite.values["RAYS"] = "lite"
+        lite.extra["WINMAC_RAY_EMPTY_PROGRAMS"] = "stale"
+        lite.extra["WINMAC_RAY_QUERIES"] = "0"
+        lite.extra["WINMAC_METAL_RT_TRACE_EMPTY"] = "1"
+        let restoredLite = try JSONDecoder().decode(Settings.self, from: JSONEncoder().encode(lite))
+        precondition(restoredLite.environment["RAYS"] == "lite" && restoredLite.hardwareRays)
+        precondition(restoredLite.environment["WINMAC_RAY_EMPTY_PROGRAMS"] == nil)
+        precondition(restoredLite.environment["WINMAC_METAL_RT_TRACE_EMPTY"] == nil)
+        let launchedLite = try run(restoredLite.process(root: repo))
+        precondition(launchedLite == "lite\n1\nonly\n0\n\n", launchedLite)
+        let liteCopy = Process()
+        liteCopy.currentDirectoryURL = repo
+        liteCopy.executableURL = URL(fileURLWithPath: "/bin/bash")
+        liteCopy.arguments = ["-c", restoredLite.command]
+        liteCopy.environment = Settings.baseEnvironment.merging(lite.extra) { _, override in override }
+        let copiedLite = try run(liteCopy)
+        precondition(copiedLite == launchedLite)
         settings.values["RAYS"] = "0"
         precondition(settings.environment["RAYS_PLUS"] == nil)
         precondition(settings.environment["WINMAC_SHADER_REPLACE"] == "off")

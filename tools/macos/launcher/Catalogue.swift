@@ -174,7 +174,7 @@ extension Settings {
 
     /// Why the game would not get this switch with the settings as they are, or nil when it does.
     func blocked(_ key: String) -> String? {
-        if ignoredOverrides.contains(key) { return "Hardware rays decides this one, so your value is left out." }
+        if ignoredOverrides.contains(key) { return "The lighting mode controls this switch, so your value is left out." }
         if PadOptions.keys.contains(key) {
             // The DualSense dialog says where an option is in the dialog. Here every option is in one list.
             return padDisabledReason(key)?.replacingOccurrences(of: #" (above|under [^.]*)\.$"#, with: ".", options: .regularExpression)
@@ -187,7 +187,7 @@ extension Settings {
         guard Self.optionKeys.contains(key), !active.contains(where: { $0.id == key }) else { return nil }
         if compute.contains(where: { $0.id == key }) { return "Works when Lighting is set to Compute rays." }
         if hybrid.contains(where: { $0.id == key }) {
-            return hardwareRays ? "Hardware rays turns this on by itself." : "Works when Lighting is set to Hybrid."
+            return hardwareRays ? "This lighting mode turns this on by itself." : "Works when Lighting is set to Hybrid."
         }
         if key == wineRuntime.id { return "Needs macOS 27." }
         if key.hasPrefix("WINMAC_METALFX_FG") {

@@ -174,7 +174,7 @@ export function validateConfig(body, terms = []) {
 }
 
 const SIZES = { "1280x720": "720p", "1664x936": "936p", "1920x1080": "1080p", "2560x1440": "1440p", "3840x2160": "4K" };
-const RAYS = { 1: "hardware rays", compute: "compute rays", hybrid: "hybrid rays" };
+const RAYS = { 1: "hardware rays", lite: "RT Lite", compute: "compute rays", hybrid: "hybrid rays" };
 
 /**
  * What a config is, from its switches: "1080p, Balanced, hardware rays". Players name configs after themselves or

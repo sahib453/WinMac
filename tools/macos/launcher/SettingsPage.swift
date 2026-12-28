@@ -61,8 +61,8 @@ struct SettingsPage: View {
     @ViewBuilder private var extras: some View {
         switch tab {
         case .picture:
-            if s.settings.values["RAYS"] == "1", s.settings.ignoredOverrides.contains(where: { s.settings.extra[$0] != nil }) {
-                note("Hardware rays leaves out some of your extra switches for tracing and replacement shaders.")
+            if s.settings.hardwareRays, s.settings.ignoredOverrides.contains(where: { s.settings.extra[$0] != nil }) {
+                note("This lighting mode leaves out some of your extra switches for tracing and replacement shaders.")
             }
         case .effects:
             note("Turning an effect off leaves it out of the shaders that make it. The next start prepares those few shaders again.")
