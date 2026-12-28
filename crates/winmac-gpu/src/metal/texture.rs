@@ -3193,6 +3193,12 @@ pub(crate) fn keep_all_mips(t: &MetalTexture) {
 }
 
 impl MetalTexture {
+    /// How many heap slots show it, and how many show each of its first levels (the fourth: that or a later one).
+    #[cfg(test)]
+    pub(crate) fn slots_showing(&self) -> (usize, [u32; 4]) {
+        (self.live_slots.load(Ordering::Relaxed), self.slot_levels.each_ref().map(|n| n.load(Ordering::Relaxed)))
+    }
+
     /// Whether it lies over its bytes in title memory (`super::direct`): what the GPU writes in it is there.
     pub(crate) fn over_memory(&self) -> bool {
         self.direct.is_some()
