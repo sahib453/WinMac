@@ -20,6 +20,77 @@ enum SavesFolder {
         return defaultFolder(environment: environment)
     }
 
+    /// The `data_dir` value in winmac.toml (or WINMAC_CONFIG), if set.
+    static func configDataDir(environment: [String: String], root: URL) -> String? {
+        let config = environment["WINMAC_CONFIG"]
+            .flatMap { $0.isEmpty ? nil : resolveHostPath($0, environment: environment, root: root) }
+            ?? root.appendingPathComponent("winmac.toml")
+        guard let text = try? String(contentsOf: config, encoding: .utf8) else { return nil }
+        for rawLine in text.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("data_dir") else { continue }
+            let afterKey = line.dropFirst(8).trimmingCharacters(in: .whitespaces)
+            guard afterKey.hasPrefix("=") else { continue }
+            let rhs = afterKey.dropFirst().trimmingCharacters(in: .whitespaces)
+            if rhs.hasPrefix("'") {
+                let body = rhs.dropFirst()
+                if let end = body.firstIndex(of: "'") { return String(body[..<end]) }
+            } else if rhs.hasPrefix("\"") {
+                var out = ""
+                var escaped = false
+                for ch in rhs.dropFirst() {
+                    if escaped {
+                        out.append(ch == "n" ? "\n" : ch == "t" ? "\t" : ch)
+                        escaped = false
+                    } else if ch == "\\" {
+                        escaped = true
+                    } else if ch == "\"" {
+                        return out
+                    } else {
+                        out.append(ch)
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    static func resolveHostPath(_ raw: String, environment: [String: String], root: URL) -> URL? {
+        func convert(_ value: String) -> URL? {
+            if value.hasPrefix("/") { return URL(fileURLWithPath: value) }
+            let normalized = value.replacingOccurrences(of: "\\", with: "/")
+            if normalized.lowercased().hasPrefix("z:/") {
+                return URL(fileURLWithPath: String(normalized.dropFirst(2)))
+            }
+            if normalized.lowercased().hasPrefix("c:/") {
+                let prefix = environment["WINEPREFIX"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
+                    ?? root.appendingPathComponent("target/wineprefix-play")
+                return prefix.appendingPathComponent("drive_c/" + normalized.dropFirst(3))
+            }
+            return nil
+        }
+        if let exact = convert(raw), FileManager.default.fileExists(atPath: exact.path) { return exact }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return convert(trimmed)
+    }
+
+    /// The effective saves directory winmac.sh / winmac.exe will use for this environment, read live.
+    static func effective(environment: [String: String], root: URL) -> URL? {
+        if let explicit = environment["WINMAC_DATA_DIR"], !explicit.isEmpty {
+            return resolveHostPath(explicit, environment: environment, root: root)
+        }
+        if let configured = configDataDir(environment: environment, root: root), !configured.isEmpty {
+            return resolveHostPath(configured, environment: environment, root: root)
+        }
+        if environment["WINMAC_SAVES_FOLDER"] == "0" {
+            let prefix = environment["WINEPREFIX"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
+                ?? root.appendingPathComponent("target/wineprefix-play")
+            return prefix.appendingPathComponent("drive_c/users/crossover/AppData/Local/winmac/data")
+        }
+        return current(environment: environment)
+    }
+
     /// Whether winmac.sh uses the folder: WINMAC_SAVES_FOLDER=0, WINMAC_DATA_DIR or data_dir in winmac.toml opt out.
     static func used(by environment: [String: String], root: URL) -> Bool {
         if environment["WINMAC_SAVES_FOLDER"] == "0" || !(environment["WINMAC_DATA_DIR"] ?? "").isEmpty { return false }

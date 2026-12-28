@@ -91,7 +91,12 @@ final class Session: ObservableObject {
     private var launchEnvironment: [String: String] { settings.process(root: root).environment ?? [:] }
     /// False when WINMAC_SAVES_FOLDER=0, WINMAC_DATA_DIR or data_dir in winmac.toml keep saves elsewhere.
     var savesShared: Bool { SavesFolder.used(by: launchEnvironment, root: root) }
-    var activeSavesFolder: URL? { savesShared ? savesFolder : nil }
+    var activeSavesFolder: URL? { SavesFolder.effective(environment: launchEnvironment, root: root) }
+    private var activeCachePath: String? {
+        if !settings.cacheDir.isEmpty { return settings.cacheDir }
+        guard let legacy = settings.extra["WINMAC_CACHE_DIR"], !legacy.isEmpty else { return nil }
+        return SavesFolder.resolveHostPath(legacy, environment: launchEnvironment, root: root)?.path
+    }
     var cacheFolderURL: URL? {
         guard !settings.cacheDir.isEmpty else { return nil }
         var isDir: ObjCBool = false
@@ -112,7 +117,7 @@ final class Session: ObservableObject {
         panel.prompt = "Use This Folder"
         panel.message = "Your saves, in-game settings and controls are copied here. The current folder is left as it is."
         guard panel.runModal() == .OK, let url = panel.url?.resolvingSymlinksInPath() else { return }
-        if !settings.cacheDir.isEmpty, Settings.pathsOverlap(settings.cacheDir, url.path) {
+        if let cachePath = activeCachePath, Settings.pathsOverlap(cachePath, url.path) {
             error = "Your saves stay where they were.\n\nChoose a saves folder separate from your shader cache folder."
             return
         }
@@ -122,7 +127,7 @@ final class Session: ObservableObject {
     func resetSavesFolder() {
         guard !running else { return }
         let target = SavesFolder.defaultFolder(environment: launchEnvironment).path
-        if !settings.cacheDir.isEmpty, Settings.pathsOverlap(settings.cacheDir, target) {
+        if let cachePath = activeCachePath, Settings.pathsOverlap(cachePath, target) {
             error = "Your saves stay where they were.\n\nChoose a saves folder separate from your shader cache folder."
             return
         }
@@ -143,6 +148,7 @@ final class Session: ObservableObject {
         guard panel.runModal() == .OK, let url = panel.url?.resolvingSymlinksInPath() else { return }
         if let issue = Settings.directoryProblem(url.path, root: root, savesFolder: activeSavesFolder) { error = issue; return }
         settings.cacheDir = url.path
+        settings.extra["WINMAC_CACHE_DIR"] = nil
     }
 
     private func moveSaves(_ arguments: [String]) {

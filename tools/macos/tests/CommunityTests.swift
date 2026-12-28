@@ -124,6 +124,21 @@ struct CommunityTests {
         reloaded.remove(reloaded.items[1].id)
         precondition(SavedConfigs(defaults: defaults).items.count == 2)
 
+        // Restoring a saved config migrates legacy WINMAC_CACHE_DIR instead of hiding it behind automatic switches.
+        var legacyCacheSettings = mine
+        legacyCacheSettings.extra["WINMAC_CACHE_DIR"] = "Z:\\Volumes\\Fast\\Cache"
+        let legacyConfig = SavedConfig(name: "Legacy Cache", from: legacyCacheSettings)
+        let migrated = legacyConfig.apply(to: mine)
+        precondition(migrated.cacheDir == "/Volumes/Fast/Cache" && migrated.extra["WINMAC_CACHE_DIR"] == nil)
+        var withCache = mine
+        withCache.cacheDir = "/Volumes/Current/Cache"
+        let keptCurrent = legacyConfig.apply(to: withCache)
+        precondition(keptCurrent.cacheDir == "/Volumes/Current/Cache" && keptCurrent.extra["WINMAC_CACHE_DIR"] == nil)
+        var unconvertibleSettings = mine
+        unconvertibleSettings.extra["WINMAC_CACHE_DIR"] = "C:\\cache"
+        let keptLegacy = SavedConfig(name: "Prefix Cache", from: unconvertibleSettings).apply(to: mine)
+        precondition(keptLegacy.cacheDir.isEmpty && keptLegacy.extra["WINMAC_CACHE_DIR"] == "C:\\cache")
+
         // The server's JSON decodes, with optional fields missing.
         let json = #"{"id":"c_abcdefghij","name":"x","hardware":{"chip":null,"ramGB":16},"switches":{"RAYS":"0"},"createdAt":"2026-12-19T10:00:00.000Z"}"#
         let decoded = try! JSONDecoder().decode(CommunityConfig.self, from: Data(json.utf8))

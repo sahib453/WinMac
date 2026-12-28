@@ -339,6 +339,7 @@ struct SavedConfig: Codable, Identifiable, Equatable {
         // Folders, paths and other switches no shared config carries stay this Mac's.
         out.extra = current.extra.filter { !ConfigMapping.shareable($0.key) }.merging(extra) { _, saved in saved }
         out.values[ConfigMapping.runtimeKey] = current.values[ConfigMapping.runtimeKey]
+        out.migrateCacheDirectory()
         return out
     }
 

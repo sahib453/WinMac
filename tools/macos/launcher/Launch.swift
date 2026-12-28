@@ -409,13 +409,23 @@ struct Settings: Codable {
     }
 
     static func macPath(_ value: String) -> String? {
-        var raw = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        if raw.count >= 3, raw.first == "Z" || raw.first == "z",
-           raw[raw.index(after: raw.startIndex)] == ":" {
-            raw = String(raw.dropFirst(2)).replacingOccurrences(of: "\\", with: "/")
+        func convert(_ raw: String) -> String? {
+            var path = raw
+            if path.count >= 3, path.first == "Z" || path.first == "z",
+               path[path.index(after: path.startIndex)] == ":" {
+                path = String(path.dropFirst(2)).replacingOccurrences(of: "\\", with: "/")
+            }
+            guard path.hasPrefix("/") else { return nil }
+            return URL(fileURLWithPath: path).standardizedFileURL.path
         }
-        guard raw.hasPrefix("/") else { return nil }
-        return URL(fileURLWithPath: raw).standardizedFileURL.path
+        if let exact = convert(value) {
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: exact, isDirectory: &isDir), isDir.boolValue {
+                return exact
+            }
+        }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed == value ? convert(value) : convert(trimmed)
     }
 
     // The switch could previously be saved as a custom Advanced override.
@@ -428,8 +438,12 @@ struct Settings: Codable {
 
     // Shader cache paths could previously be saved as an All switches override.
     mutating func migrateCacheDirectory() {
-        if let old = extra.removeValue(forKey: "WINMAC_CACHE_DIR"), cacheDir.isEmpty, let path = Self.macPath(old) {
+        guard let old = extra["WINMAC_CACHE_DIR"] else { return }
+        if !cacheDir.isEmpty || old.isEmpty {
+            extra.removeValue(forKey: "WINMAC_CACHE_DIR")
+        } else if let path = Self.macPath(old) {
             cacheDir = path
+            extra.removeValue(forKey: "WINMAC_CACHE_DIR")
         }
     }
 
@@ -680,12 +694,51 @@ struct Settings: Codable {
             + arguments.map(quote)).joined(separator: " ")
     }
 
+    private static func existingAncestor(_ url: URL) -> URL {
+        let fm = FileManager.default
+        var cur = url.standardizedFileURL
+        while !fm.fileExists(atPath: cur.path) {
+            let parent = cur.deletingLastPathComponent()
+            if parent.path == cur.path { break }
+            cur = parent
+        }
+        return cur.resolvingSymlinksInPath()
+    }
+
+    private static func canonicalURL(_ path: String) -> URL {
+        let fm = FileManager.default
+        let raw = URL(fileURLWithPath: path).standardizedFileURL
+        if fm.fileExists(atPath: raw.path) {
+            return raw.resolvingSymlinksInPath().standardizedFileURL
+        }
+        var tail: [String] = []
+        var cur = raw
+        while !fm.fileExists(atPath: cur.path) {
+            let parent = cur.deletingLastPathComponent()
+            if parent.path == cur.path { break }
+            tail.append(cur.lastPathComponent)
+            cur = parent
+        }
+        var resolved = cur.resolvingSymlinksInPath().standardizedFileURL
+        for part in tail.reversed() { resolved.appendPathComponent(part) }
+        return resolved
+    }
+
+    private static func isCaseSensitiveVolume(at url: URL) -> Bool {
+        let target = existingAncestor(url)
+        return (try? target.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]))?
+            .volumeSupportsCaseSensitiveNames ?? false
+    }
+
     static func isInsideRepo(_ path: String, root: URL) -> Bool {
         let fm = FileManager.default
-        let base = root.resolvingSymlinksInPath().path.lowercased()
-        let resolvedURL = URL(fileURLWithPath: path).resolvingSymlinksInPath()
-        let resolved = resolvedURL.path.lowercased()
-        if resolved == base || resolved.hasPrefix(base + "/") { return true }
+        let rootURL = canonicalURL(root.path)
+        let resolvedURL = canonicalURL(path)
+        let caseSensitive = isCaseSensitiveVolume(at: rootURL) && isCaseSensitiveVolume(at: resolvedURL)
+        let base = caseSensitive ? rootURL.path : rootURL.path.lowercased()
+        let resolved = caseSensitive ? resolvedURL.path : resolvedURL.path.lowercased()
+        let basePrefix = base == "/" ? "/" : base + "/"
+        if resolved == base || resolved.hasPrefix(basePrefix) { return true }
         var cursor = resolvedURL
         while true {
             if fm.fileExists(atPath: cursor.appendingPathComponent(".winmac-root").path) { return true }
@@ -696,9 +749,12 @@ struct Settings: Codable {
         return false
     }
 
-    static func pathsOverlap(_ first: String, _ second: String) -> Bool {
-        let a = URL(fileURLWithPath: first).resolvingSymlinksInPath().path.lowercased()
-        let b = URL(fileURLWithPath: second).resolvingSymlinksInPath().path.lowercased()
+    static func pathsOverlap(_ first: String, _ second: String, caseSensitive: Bool? = nil) -> Bool {
+        let aURL = canonicalURL(first)
+        let bURL = canonicalURL(second)
+        let sensitive = caseSensitive ?? (isCaseSensitiveVolume(at: aURL) && isCaseSensitiveVolume(at: bURL))
+        let a = sensitive ? aURL.path : aURL.path.lowercased()
+        let b = sensitive ? bURL.path : bURL.path.lowercased()
         let aPrefix = a == "/" ? "/" : a + "/"
         let bPrefix = b == "/" ? "/" : b + "/"
         return a == b || a.hasPrefix(bPrefix) || b.hasPrefix(aPrefix)
@@ -706,6 +762,9 @@ struct Settings: Codable {
 
     static func directoryProblem(_ path: String, root: URL, savesFolder: URL? = nil) -> String? {
         guard !path.isEmpty else { return nil }
+        if path.contains("\\") {
+            return "Choose a folder path without backslashes (\\)."
+        }
         let fm = FileManager.default
         if isInsideRepo(path, root: root) {
             return "Keep game files, profiles, saves and caches outside the WinMac folder."

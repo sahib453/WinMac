@@ -250,22 +250,35 @@ struct Launcher: View {
             }
             Heading("Shader cache")
             Panel {
+                let legacyCache = s.settings.cacheDir.isEmpty ? s.settings.extra["WINMAC_CACHE_DIR"] : nil
+                let display = !s.settings.cacheDir.isEmpty ? s.settings.cacheDir : (legacyCache ?? "Default (Wine prefix)")
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Shader cache folder").bold()
-                        Text(s.settings.cacheDir.isEmpty ? "Default (Wine prefix)" : s.settings.cacheDir)
+                        Text(display)
                             .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                            .help(s.settings.cacheDir.isEmpty ? "Default (Wine prefix)" : s.settings.cacheDir)
+                            .help(display)
                     }
                     Spacer()
                     if let cacheURL = s.cacheFolderURL {
                         Button("Show in Finder") { NSWorkspace.shared.open(cacheURL) }
                     }
-                    if !s.settings.cacheDir.isEmpty { Button("Use default") { s.settings.cacheDir = "" }.disabled(s.running) }
+                    if !s.settings.cacheDir.isEmpty || legacyCache != nil {
+                        Button("Use default") {
+                            s.settings.cacheDir = ""
+                            s.settings.extra["WINMAC_CACHE_DIR"] = nil
+                        }.disabled(s.running)
+                    }
                     Button("Change…") { s.chooseCacheFolder() }.disabled(s.running)
                 }
                 if let issue = Settings.directoryProblem(s.settings.cacheDir, root: root, savesFolder: s.activeSavesFolder) {
                     Label(issue, systemImage: "exclamationmark.triangle").foregroundStyle(warning)
+                } else if let legacyCache {
+                    Label(
+                        "Saved WINMAC_CACHE_DIR override (\(legacyCache)) could not be mapped to a Mac folder. "
+                        + "Choose a Mac folder here, or click Use default to clear it.",
+                        systemImage: "exclamationmark.triangle"
+                    ).foregroundStyle(warning)
                 }
                 Text(
                     "Optional. Keep the cache outside the WinMac folder and separate from your saves folder. "

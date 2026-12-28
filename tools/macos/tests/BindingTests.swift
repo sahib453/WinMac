@@ -56,6 +56,22 @@ struct BindingTests {
         precondition(reset.customized.isEmpty && reset.values["pad_b"] == "NONE" && reset.values["jump"] == "B")
         precondition(reset.original == "sensitivity = 2\n; jump = X\n; look_behind = n\npad_b = none\n; aim_key = mouse2\n")
         precondition(!SavesFolder.used(by: ["WINMAC_DATA_DIR": "Z:\\saves"], root: root))
+        // Effective saves folder follows live pointers, explicit WINMAC_DATA_DIR, winmac.toml data_dir and prefix fallback.
+        let envBase = ["WINEPREFIX": prefix.path, "WINMAC_SUPPORT_DIR": prefix.path, "WINMAC_CONFIG": "/nonexistent"]
+        precondition(SavesFolder.effective(environment: envBase, root: root)?.path == prefix.appendingPathComponent("Saves").path)
+        try "/Volumes/Games/Live Saves\n".write(to: pointer, atomically: true, encoding: .utf8)
+        precondition(SavesFolder.effective(environment: envBase, root: root)?.path == "/Volumes/Games/Live Saves")
+        try FileManager.default.removeItem(at: pointer)
+        precondition(SavesFolder.effective(environment: ["WINMAC_DATA_DIR": "Z:\\Volumes\\Games\\Explicit"], root: root)?.path == "/Volumes/Games/Explicit")
+        precondition(SavesFolder.effective(environment: ["WINEPREFIX": prefix.path, "WINMAC_DATA_DIR": "C:\\saves"], root: root)?.path
+                     == prefix.appendingPathComponent("drive_c/saves").path)
+        let cfg = prefix.appendingPathComponent("winmac.toml")
+        try "data_dir = '/Volumes/Games/From Toml'\n".write(to: cfg, atomically: true, encoding: .utf8)
+        precondition(SavesFolder.effective(environment: ["WINMAC_CONFIG": cfg.path], root: root)?.path == "/Volumes/Games/From Toml")
+        try "data_dir = \"Z:\\\\Volumes\\\\Games\\\\Quoted\"\n".write(to: cfg, atomically: true, encoding: .utf8)
+        precondition(SavesFolder.effective(environment: ["WINMAC_CONFIG": cfg.path], root: root)?.path == "/Volumes/Games/Quoted")
+        precondition(SavesFolder.effective(environment: ["WINEPREFIX": prefix.path, "WINMAC_SAVES_FOLDER": "0", "WINMAC_CONFIG": "/nonexistent"], root: root)?.path
+                     == prefix.appendingPathComponent("drive_c/users/crossover/AppData/Local/winmac/data").path)
         print("Binding editor tests passed")
     }
 }
