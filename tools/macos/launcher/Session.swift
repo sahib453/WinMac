@@ -92,6 +92,9 @@ final class Session: ObservableObject {
     /// False when WINMAC_SAVES_FOLDER=0, WINMAC_DATA_DIR or data_dir in winmac.toml keep saves elsewhere.
     var savesShared: Bool { SavesFolder.used(by: launchEnvironment, root: root) }
     var activeSavesFolder: URL? { SavesFolder.effective(environment: launchEnvironment, root: root) }
+    var benchmarkSavesFolder: URL? {
+        SavesFolder.effective(environment: launchEnvironment, root: root, includePrefixFallback: false)
+    }
     private var activeCachePath: String? {
         if !settings.cacheDir.isEmpty { return settings.cacheDir }
         guard let legacy = settings.extra["WINMAC_CACHE_DIR"], !legacy.isEmpty else { return nil }
@@ -193,7 +196,7 @@ final class Session: ObservableObject {
     /// Plays a scene with the settings of the app (tools/macos/benchmark.py), which closes the game itself.
     func startBenchmark(scene: URL, name: String) {
         guard !running else { return }
-        if let issue = settings.problem(root: root, savesFolder: activeSavesFolder) { error = issue; return }
+        if let issue = settings.problem(root: root, savesFolder: benchmarkSavesFolder) { error = issue; return }
         if needsSetup { error = "Missing components. See Setup for what is left to do."; return }
         // Apple's Python comes with the command line tools; without them this path only offers to install them.
         let tools = Process()

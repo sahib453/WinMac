@@ -20,37 +20,199 @@ enum SavesFolder {
         return defaultFolder(environment: environment)
     }
 
+    /// Matches tools/macos/winmac.sh's WINEPREFIX selection (Rosetta vs native ARM64 Wine).
+    static func defaultPrefix(environment: [String: String], root: URL) -> URL {
+        if let explicit = environment["WINEPREFIX"], !explicit.isEmpty {
+            return URL(fileURLWithPath: explicit)
+        }
+        guard environment["WINMAC_WINE_ARM64"] == "1" else {
+            return root.appendingPathComponent("target/wineprefix-play")
+        }
+        let fm = FileManager.default
+        let arm64Cache = URL(fileURLWithPath: NSHomeDirectory())
+            .appendingPathComponent("Library/Caches/winmac-macos-arm64/target")
+        let winePath: String? = {
+            if let wine = environment["WINE"], !wine.isEmpty { return wine }
+            let candidates = [
+                root.appendingPathComponent("target/wine-arm64/bin/wine").path,
+                arm64Cache.appendingPathComponent("wine-arm64/bin/wine").path
+            ]
+            return candidates.first { fm.isExecutableFile(atPath: $0) }
+        }()
+        let translator = environment["WINMAC_ARM64_TRANSLATOR"].flatMap { $0.isEmpty ? nil : $0 } ?? "auto"
+        let hasCrossArch = winePath.map {
+            let dll = URL(fileURLWithPath: $0).deletingLastPathComponent()
+                .appendingPathComponent("../lib/wine/aarch64-windows/libcrossarchitecture.dll")
+                .standardizedFileURL.path
+            return fm.fileExists(atPath: dll)
+        } ?? false
+        func existingDir(_ url: URL) -> URL? {
+            var isDir: ObjCBool = false
+            return fm.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue ? url : nil
+        }
+        if translator != "fex" && (translator == "crossarch" || hasCrossArch) {
+            if let dir = existingDir(root.appendingPathComponent("target/wineprefix-arm64-play-crossarch")) { return dir }
+            if let dir = existingDir(arm64Cache.appendingPathComponent("wineprefix-arm64-play-crossarch")) { return dir }
+        }
+        if let dir = existingDir(root.appendingPathComponent("target/wineprefix-arm64-play")) { return dir }
+        if let dir = existingDir(arm64Cache.appendingPathComponent("wineprefix-arm64-play")) { return dir }
+        if translator == "crossarch" {
+            return root.appendingPathComponent("target/wineprefix-arm64-play-crossarch")
+        }
+        return root.appendingPathComponent("target/wineprefix-arm64-play")
+    }
+
+    static func configFileURL(environment: [String: String], root: URL) -> URL {
+        guard let raw = environment["WINMAC_CONFIG"] else { return root.appendingPathComponent("winmac.toml") }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return root.appendingPathComponent("winmac.toml") }
+        if let resolved = resolveHostPath(raw, environment: environment, root: root) { return resolved }
+        let base = URL(fileURLWithPath: root.path, isDirectory: true)
+        let exact = URL(fileURLWithPath: raw.replacingOccurrences(of: "\\", with: "/"), relativeTo: base).standardizedFileURL
+        if FileManager.default.fileExists(atPath: exact.path) { return exact }
+        return URL(fileURLWithPath: trimmed.replacingOccurrences(of: "\\", with: "/"), relativeTo: base).standardizedFileURL
+    }
+
+    private static func decodeTOMLString(from source: Substring) -> String? {
+        func skipLeadingNewline(_ s: Substring) -> Substring {
+            if s.hasPrefix("\r\n") { return s.dropFirst(2) }
+            if s.hasPrefix("\n") { return s.dropFirst() }
+            return s
+        }
+        func decodeHex(_ chars: Substring, from idx: String.Index, count: Int) -> (Character, String.Index)? {
+            var end = idx
+            for _ in 0..<count {
+                guard end < chars.endIndex else { return nil }
+                end = chars.index(after: end)
+            }
+            guard let code = UInt32(chars[idx..<end], radix: 16), let scalar = UnicodeScalar(code) else { return nil }
+            return (Character(scalar), end)
+        }
+        func decodeBasic(_ body: Substring, multiline: Bool) -> String? {
+            var out = ""
+            var i = body.startIndex
+            while i < body.endIndex {
+                let ch = body[i]
+                if ch == "\"" {
+                    if multiline {
+                        var quotes = 0
+                        var q = i
+                        while q < body.endIndex && body[q] == "\"" { quotes += 1; q = body.index(after: q) }
+                        if quotes >= 3 && quotes <= 5 {
+                            for _ in 0..<(quotes - 3) { out.append("\"") }
+                            return out
+                        }
+                        if quotes > 5 { return nil }
+                        out.append(contentsOf: body[i..<q])
+                        i = q
+                        continue
+                    }
+                    return out
+                }
+                if !multiline && (ch == "\n" || ch == "\r") { return nil }
+                if ch == "\\" {
+                    let next = body.index(after: i)
+                    guard next < body.endIndex else { return nil }
+                    let esc = body[next]
+                    if multiline && (esc == " " || esc == "\t" || esc == "\n" || esc == "\r") {
+                        var k = next
+                        while k < body.endIndex && (body[k] == " " || body[k] == "\t") { k = body.index(after: k) }
+                        guard k < body.endIndex && (body[k] == "\n" || body[k] == "\r") else { return nil }
+                        while k < body.endIndex && (body[k] == " " || body[k] == "\t" || body[k] == "\n" || body[k] == "\r") {
+                            k = body.index(after: k)
+                        }
+                        i = k
+                        continue
+                    }
+                    let afterEsc = body.index(after: next)
+                    switch esc {
+                    case "b": out.append("\u{0008}"); i = afterEsc
+                    case "t": out.append("\t"); i = afterEsc
+                    case "n": out.append("\n"); i = afterEsc
+                    case "f": out.append("\u{000C}"); i = afterEsc
+                    case "r": out.append("\r"); i = afterEsc
+                    case "\"": out.append("\""); i = afterEsc
+                    case "\\": out.append("\\"); i = afterEsc
+                    case "u":
+                        guard let (char, end) = decodeHex(body, from: afterEsc, count: 4) else { return nil }
+                        out.append(char); i = end
+                    case "U":
+                        guard let (char, end) = decodeHex(body, from: afterEsc, count: 8) else { return nil }
+                        out.append(char); i = end
+                    default: return nil
+                    }
+                    continue
+                }
+                out.append(ch)
+                i = body.index(after: i)
+            }
+            return nil
+        }
+
+        if source.hasPrefix("'''") {
+            let body = skipLeadingNewline(source.dropFirst(3))
+            var out = ""
+            var i = body.startIndex
+            while i < body.endIndex {
+                if body[i] == "'" {
+                    var quotes = 0
+                    var q = i
+                    while q < body.endIndex && body[q] == "'" { quotes += 1; q = body.index(after: q) }
+                    if quotes >= 3 && quotes <= 5 {
+                        for _ in 0..<(quotes - 3) { out.append("'") }
+                        return out
+                    }
+                    if quotes > 5 { return nil }
+                    out.append(contentsOf: body[i..<q])
+                    i = q
+                    continue
+                }
+                out.append(body[i])
+                i = body.index(after: i)
+            }
+            return nil
+        }
+        if source.hasPrefix("'") {
+            let body = source.dropFirst()
+            var i = body.startIndex
+            while i < body.endIndex {
+                if body[i] == "'" { return String(body[..<i]) }
+                if body[i] == "\n" || body[i] == "\r" { return nil }
+                i = body.index(after: i)
+            }
+            return nil
+        }
+        if source.hasPrefix("\"\"\"") {
+            return decodeBasic(skipLeadingNewline(source.dropFirst(3)), multiline: true)
+        }
+        if source.hasPrefix("\"") {
+            return decodeBasic(source.dropFirst(), multiline: false)
+        }
+        return nil
+    }
+
     /// The `data_dir` value in winmac.toml (or WINMAC_CONFIG), if set.
     static func configDataDir(environment: [String: String], root: URL) -> String? {
-        let config = environment["WINMAC_CONFIG"]
-            .flatMap { $0.isEmpty ? nil : resolveHostPath($0, environment: environment, root: root) }
-            ?? root.appendingPathComponent("winmac.toml")
+        let config = configFileURL(environment: environment, root: root)
         guard let text = try? String(contentsOf: config, encoding: .utf8) else { return nil }
-        for rawLine in text.components(separatedBy: .newlines) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            guard line.hasPrefix("data_dir") else { continue }
-            let afterKey = line.dropFirst(8).trimmingCharacters(in: .whitespaces)
-            guard afterKey.hasPrefix("=") else { continue }
-            let rhs = afterKey.dropFirst().trimmingCharacters(in: .whitespaces)
-            if rhs.hasPrefix("'") {
-                let body = rhs.dropFirst()
-                if let end = body.firstIndex(of: "'") { return String(body[..<end]) }
-            } else if rhs.hasPrefix("\"") {
-                var out = ""
-                var escaped = false
-                for ch in rhs.dropFirst() {
-                    if escaped {
-                        out.append(ch == "n" ? "\n" : ch == "t" ? "\t" : ch)
-                        escaped = false
-                    } else if ch == "\\" {
-                        escaped = true
-                    } else if ch == "\"" {
-                        return out
-                    } else {
-                        out.append(ch)
-                    }
+        var i = text.startIndex
+        while i < text.endIndex {
+            let lineStart = i
+            let lineEnd = text[lineStart...].firstIndex(of: "\n") ?? text.endIndex
+            var cursor = lineStart
+            while cursor < lineEnd && (text[cursor] == " " || text[cursor] == "\t") { cursor = text.index(after: cursor) }
+            if text[cursor..<lineEnd].hasPrefix("data_dir") {
+                var afterKey = text.index(cursor, offsetBy: 8)
+                while afterKey < lineEnd && (text[afterKey] == " " || text[afterKey] == "\t") {
+                    afterKey = text.index(after: afterKey)
+                }
+                if afterKey < lineEnd && text[afterKey] == "=" {
+                    var rhs = text.index(after: afterKey)
+                    while rhs < lineEnd && (text[rhs] == " " || text[rhs] == "\t") { rhs = text.index(after: rhs) }
+                    if let decoded = decodeTOMLString(from: text[rhs...]) { return decoded }
                 }
             }
+            i = lineEnd < text.endIndex ? text.index(after: lineEnd) : text.endIndex
         }
         return nil
     }
@@ -63,8 +225,7 @@ enum SavesFolder {
                 return URL(fileURLWithPath: String(normalized.dropFirst(2)))
             }
             if normalized.lowercased().hasPrefix("c:/") {
-                let prefix = environment["WINEPREFIX"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
-                    ?? root.appendingPathComponent("target/wineprefix-play")
+                let prefix = defaultPrefix(environment: environment, root: root)
                 return prefix.appendingPathComponent("drive_c/" + normalized.dropFirst(3))
             }
             return nil
@@ -76,16 +237,16 @@ enum SavesFolder {
     }
 
     /// The effective saves directory winmac.sh / winmac.exe will use for this environment, read live.
-    static func effective(environment: [String: String], root: URL) -> URL? {
+    /// Pass `includePrefixFallback: false` for benchmark runs, which snapshot from the shared-saves pointer rather than Play's prefix.
+    static func effective(environment: [String: String], root: URL, includePrefixFallback: Bool = true) -> URL? {
         if let explicit = environment["WINMAC_DATA_DIR"], !explicit.isEmpty {
             return resolveHostPath(explicit, environment: environment, root: root)
         }
         if let configured = configDataDir(environment: environment, root: root), !configured.isEmpty {
             return resolveHostPath(configured, environment: environment, root: root)
         }
-        if environment["WINMAC_SAVES_FOLDER"] == "0" {
-            let prefix = environment["WINEPREFIX"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
-                ?? root.appendingPathComponent("target/wineprefix-play")
+        if includePrefixFallback && environment["WINMAC_SAVES_FOLDER"] == "0" {
+            let prefix = defaultPrefix(environment: environment, root: root)
             return prefix.appendingPathComponent("drive_c/users/crossover/AppData/Local/winmac/data")
         }
         return current(environment: environment)
@@ -94,7 +255,7 @@ enum SavesFolder {
     /// Whether winmac.sh uses the folder: WINMAC_SAVES_FOLDER=0, WINMAC_DATA_DIR or data_dir in winmac.toml opt out.
     static func used(by environment: [String: String], root: URL) -> Bool {
         if environment["WINMAC_SAVES_FOLDER"] == "0" || !(environment["WINMAC_DATA_DIR"] ?? "").isEmpty { return false }
-        let config = environment["WINMAC_CONFIG"].map { URL(fileURLWithPath: $0) } ?? root.appendingPathComponent("winmac.toml")
+        let config = configFileURL(environment: environment, root: root)
         let text = (try? String(contentsOf: config, encoding: .utf8)) ?? ""
         return !text.components(separatedBy: .newlines).contains {
             let line = $0.trimmingCharacters(in: .whitespaces)

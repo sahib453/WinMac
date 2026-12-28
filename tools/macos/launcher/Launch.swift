@@ -1106,6 +1106,7 @@ struct LaunchProfile {
         settings.folder = current.folder
         settings.profile = current.profile
         settings.cacheDir = current.cacheDir
+        settings.extra["WINMAC_CACHE_DIR"] = current.cacheDir.isEmpty ? current.extra["WINMAC_CACHE_DIR"] : nil
         return settings
     }
 }
