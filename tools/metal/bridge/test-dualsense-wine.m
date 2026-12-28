@@ -15,6 +15,17 @@ uint32_t wm_dualsense_call(void *args)
 {
     static uint64_t packet;
     Sample *a = args;
+    // A synthetic pad from an unknown vendor. Never start USB discovery here.
+    if (a->op == 13) {
+        bool accepted = a->buttons == 1;
+        *a = (Sample){0};
+        if (accepted) {
+            uint8_t report[18] = {0x20, 0, 1, 14, 0x10, 0, 0xff, 3};
+            a->connection = 17;
+            if (!gip_decode(report, sizeof(report), a)) return 1;
+        }
+        return 0;
+    }
     if (a->op == 8 || a->op == 11 || a->op == 12) return pad_entry(args); // the actual extended audio ABI
     if (a->op == 2) {
         exchange((Sample){0}, clock_s, false);

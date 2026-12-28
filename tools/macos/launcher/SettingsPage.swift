@@ -130,6 +130,7 @@ struct OptionRow: View {
     private func words(_ reason: String?) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(option.name).fontWeight(.medium)
+            if option.id == "WINMAC_WIRED_GIP" { WiredPadStatus() }
             if let reason {
                 Text(reason).font(.callout).foregroundStyle(warning).wraps()
             } else if select == nil {
@@ -161,7 +162,7 @@ struct OptionPicker: View {
         return Picker(option.name, selection: Binding(
             get: { s.settings.values[option.id] }, set: { s.settings.choose(option.id, $0); changed() })) {
             Text(isUpscaler ? s.settings.upscalerDefault(fsrInstalled: fsr)
-                 : PadOptions.byKey[option.id] != nil ? s.settings.padDefault(option) : defaultLabel).tag(nil as String?)
+                 : (PadOptions.byKey[option.id] != nil || option.id == "WINMAC_WIRED_GIP") ? s.settings.padDefault(option) : defaultLabel).tag(nil as String?)
             ForEach(isUpscaler ? s.settings.upscalerChoices : option.id == "WINMAC_CONSOLE" ? s.settings.consoleChoices : option.choices, id: \.0) { value, label in
                 Text(option.id == wineRuntime.id
                      ? s.settings.runtimeLabel(value, label, arm64Installed: s.arm64Installed, crossArch: s.arm64CrossArch)
