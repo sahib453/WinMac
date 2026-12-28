@@ -31,6 +31,9 @@ struct wm_dualsense {
     // Op 11 has the PadAudio size, mono in left. Packet 0 carries the
     // scanner and packet 1 the game's controller voices. Poll motors[2] reports
     // 0 unsupported, 1 disabled, 2 no USB, 3 waiting, 4 ready.
+    // 13 polls wired GIP independently of GameController. On the first
+    // request, buttons == 1 opts into unknown vendors. The reply clears op
+    // and replaces buttons with input. Zero connection means no valid pad.
     uint64_t op, connection, packet, buttons;
     double sticks[4], triggers[2];
     uint64_t motors[4]; // low, high, left trigger, right trigger, each 0..65535

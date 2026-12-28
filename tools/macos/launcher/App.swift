@@ -1,5 +1,33 @@
 // WinMac by sahib453 and the WinMac contributors, https://github.com/sahib453/WinMac. GPL-3.0-or-later, credit required: see NOTICE.
 import SwiftUI
+import IOKit
+
+// Registry presence only. Opening the interface here would block the game.
+struct WiredPadStatus: View {
+    private static func detected() -> Bool {
+        func present(_ kind: String, _ properties: [String: Int]) -> Bool {
+            let match = ["IOProviderClass": kind, "IOPropertyMatch": properties] as CFDictionary
+            let device = IOServiceGetMatchingService(kIOMainPortDefault, match)
+            guard device != 0 else { return false }
+            IOObjectRelease(device)
+            return true
+        }
+        // A newly connected pad may have no interfaces until the game selects its configuration.
+        return present("IOUSBHostInterface", ["bInterfaceNumber": 0, "bInterfaceClass": 0xff,
+            "bInterfaceSubClass": 0x47, "bInterfaceProtocol": 0xd0, "bNumEndpoints": 2])
+            || present("IOUSBHostDevice", ["bDeviceClass": 0xff, "bDeviceSubClass": 0x47,
+                "bDeviceProtocol": 0xd0, "bNumConfigurations": 1])
+    }
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 2)) { _ in
+            let present = Self.detected()
+            Label(present ? "Xbox GIP device detected" : "No Xbox GIP device detected",
+                  systemImage: present ? "gamecontroller.fill" : "gamecontroller")
+                .font(.callout).foregroundStyle(present ? Color.green : Color.secondary)
+        }
+    }
+}
 
 @main
 struct WinMacApp: App {

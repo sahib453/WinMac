@@ -220,6 +220,41 @@ fn call(mut sample: Sample) -> Option<Sample> {
         .then_some(sample)
 }
 
+/// Only the explicit experimental setting may probe unfamiliar vendors.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WiredMode {
+    Known,
+    Experimental,
+}
+
+#[cfg(any(windows, test))]
+impl WiredMode {
+    fn parse(value: Option<&str>) -> Option<Self> {
+        match value {
+            Some("1") => Some(Self::Known),
+            Some("experimental") => Some(Self::Experimental),
+            _ => None,
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn selected() -> Option<Self> {
+        static MODE: std::sync::OnceLock<Option<WiredMode>> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| Self::parse(std::env::var("WINMAC_WIRED_GIP").ok().as_deref()))
+    }
+
+    fn request(self) -> Sample {
+        Sample { op: 13, buttons: u64::from(self == Self::Experimental), ..Sample::default() }
+    }
+
+    // Older bridges reject this operation. Keep Sony feedback separate.
+    #[cfg(windows)]
+    pub fn poll(self) -> Option<Sample> {
+        call(self.request()).filter(|s| s.op == 0 && s.connection != 0)
+    }
+}
+
 /// Never initialize the GPU from an input thread.
 #[cfg(windows)]
 pub fn poll() -> Option<Sample> {
@@ -508,6 +543,54 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn wired_gip_requires_explicit_opt_in() {
+        for value in [None, Some("0"), Some("yes"), Some("2"), Some("")] {
+            assert_eq!(WiredMode::parse(value), None);
+        }
+        for (value, flag) in [("1", 0), ("experimental", 1)] {
+            let request = WiredMode::parse(Some(value)).unwrap().request();
+            assert_eq!((request.op, request.buttons), (13, flag));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a wired GIP gamepad and the production Metal bridge"]
+    fn live_wired_gip_over_wine() {
+        use std::time::{Duration, Instant};
+        let metal = crate::metal::metal().expect("Metal bridge");
+        let mode = WiredMode::selected().expect("enable wired GIP for the hardware test");
+        let mut probe = mode.request();
+        assert!(metal.dualsense(&mut probe) && probe.op == 0, "rebuild the Metal bridge");
+        eprintln!("Press A, move both sticks and squeeze both triggers within 60 seconds.");
+        let end = Instant::now() + Duration::from_secs(60);
+        let mut seen = [false; 5];
+        let mut connection = 0;
+        while Instant::now() < end {
+            if let Some(s) = mode.poll() {
+                if connection != s.connection {
+                    connection = s.connection;
+                    seen = [false; 5];
+                }
+                let before = seen;
+                seen[0] |= s.buttons & 4 != 0;
+                seen[1] |= s.sticks[..2].iter().any(|v| v.abs() > 0.2);
+                seen[2] |= s.sticks[2..].iter().any(|v| v.abs() > 0.2);
+                seen[3] |= s.triggers[0] > 0.2;
+                seen[4] |= s.triggers[1] > 0.2;
+                if before != seen {
+                    eprintln!("A, left stick, right stick, LT, RT: {seen:?}");
+                }
+                if seen.iter().all(|&v| v) {
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("missing inputs (A, left stick, right stick, LT, RT): {seen:?}");
+    }
+
     // Run alone, using a dedicated Metal bridge that never opens a device.
     #[cfg(windows)]
     #[test]
@@ -531,6 +614,11 @@ mod tests {
         let gesture = || step(1, 0, 0);
         let drain = || step(2, 0, 0);
         tick(7, 0);
+        // Only the scripted bridge may receive these synthetic USB probes.
+        assert!(WiredMode::Known.poll().is_none());
+        let wired = WiredMode::Experimental.poll().unwrap();
+        assert_eq!((wired.connection, wired.packet, wired.buttons), (17, 1, 4));
+        assert_eq!(wired.triggers, [1.0, 0.0]);
         Observer::Audio.installed();
         for (control, value) in [
             (Control::Grip, 10),
