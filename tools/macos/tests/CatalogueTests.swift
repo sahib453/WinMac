@@ -23,7 +23,7 @@ struct CatalogueTests {
     static func everySwitchWorks(_ c: Catalogue) {
         // These become other switches on the way (Settings.environment), or are set by the launcher itself.
         let turnedInto = [upscaler.id: "WINMAC_FSR4", wineRuntime.id: "WINMAC_WINE_ARM64"]
-        let automatic: Set = ["WINMAC_GAME_DIR", "WINMAC_TITLE_PROFILE", "WINMAC_GPU", "WINMAC_GAME_EXE", "WINMAC_WINE_ARM64",
+        let automatic: Set = ["WINMAC_GAME_DIR", "WINMAC_TITLE_PROFILE", "WINMAC_CACHE_DIR", "WINMAC_GPU", "WINMAC_GAME_EXE", "WINMAC_WINE_ARM64",
                               "WINMAC_ARM64_TRANSLATOR", "WINMAC_FSR4", "WINMAC_FSR4_MODE", "BRIDGE_DIR"]
         var reasons = Set<String>()
         for rays in [nil, "0", "1", "compute", "hybrid"] as [String?] {
@@ -217,7 +217,7 @@ struct CatalogueTests {
     /// Every value that All switches offers arrives as it was chosen, or the page names the option that decides it.
     static func switchesReachTheGame(_ c: Catalogue) {
         let elsewhere = PadOptions.keys.union(allOptions.map(\.id))
-            .union(["WINMAC_GAME_DIR", "WINMAC_TITLE_PROFILE", "WINMAC_GPU", "WINMAC_GAME_EXE"])
+            .union(["WINMAC_GAME_DIR", "WINMAC_TITLE_PROFILE", "WINMAC_CACHE_DIR", "WINMAC_GPU", "WINMAC_GAME_EXE"])
         let arm64 = Settings.arm64Supported
         defer { Settings.arm64Supported = arm64 }
         Settings.arm64Supported = true

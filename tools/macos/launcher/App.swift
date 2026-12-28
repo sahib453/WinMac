@@ -248,6 +248,31 @@ struct Launcher: View {
                      : "WINMAC_DATA_DIR, WINMAC_SAVES_FOLDER=0 or data_dir in winmac.toml keeps saves elsewhere, so this folder is not used.")
                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
+            Heading("Shader cache")
+            Panel {
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Shader cache folder").bold()
+                        Text(s.settings.cacheDir.isEmpty ? "Default (Wine prefix)" : s.settings.cacheDir)
+                            .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                            .help(s.settings.cacheDir.isEmpty ? "Default (Wine prefix)" : s.settings.cacheDir)
+                    }
+                    Spacer()
+                    if let cacheURL = s.cacheFolderURL {
+                        Button("Show in Finder") { NSWorkspace.shared.open(cacheURL) }
+                    }
+                    if !s.settings.cacheDir.isEmpty { Button("Use default") { s.settings.cacheDir = "" }.disabled(s.running) }
+                    Button("Change…") { s.chooseCacheFolder() }.disabled(s.running)
+                }
+                if let issue = Settings.directoryProblem(s.settings.cacheDir, root: root, savesFolder: s.activeSavesFolder) {
+                    Label(issue, systemImage: "exclamationmark.triangle").foregroundStyle(warning)
+                }
+                Text(
+                    "Optional. Keep the cache outside the WinMac folder and separate from your saves folder. "
+                    + "Stores translated shaders, pipelines and Metal caches; both Rosetta 2 and Native ARM64 Wine can share one folder."
+                )
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 

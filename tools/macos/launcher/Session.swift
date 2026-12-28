@@ -91,6 +91,13 @@ final class Session: ObservableObject {
     private var launchEnvironment: [String: String] { settings.process(root: root).environment ?? [:] }
     /// False when WINMAC_SAVES_FOLDER=0, WINMAC_DATA_DIR or data_dir in winmac.toml keep saves elsewhere.
     var savesShared: Bool { SavesFolder.used(by: launchEnvironment, root: root) }
+    var activeSavesFolder: URL? { savesShared ? savesFolder : nil }
+    var cacheFolderURL: URL? {
+        guard !settings.cacheDir.isEmpty else { return nil }
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: settings.cacheDir, isDirectory: &isDir), isDir.boolValue else { return nil }
+        return URL(fileURLWithPath: settings.cacheDir)
+    }
     var savesDefault: Bool {
         savesFolder.resolvingSymlinksInPath() == SavesFolder.defaultFolder(environment: launchEnvironment).resolvingSymlinksInPath()
     }
@@ -105,12 +112,37 @@ final class Session: ObservableObject {
         panel.prompt = "Use This Folder"
         panel.message = "Your saves, in-game settings and controls are copied here. The current folder is left as it is."
         guard panel.runModal() == .OK, let url = panel.url?.resolvingSymlinksInPath() else { return }
+        if !settings.cacheDir.isEmpty, Settings.pathsOverlap(settings.cacheDir, url.path) {
+            error = "Your saves stay where they were.\n\nChoose a saves folder separate from your shader cache folder."
+            return
+        }
         moveSaves(["set", url.path])
     }
 
     func resetSavesFolder() {
         guard !running else { return }
+        let target = SavesFolder.defaultFolder(environment: launchEnvironment).path
+        if !settings.cacheDir.isEmpty, Settings.pathsOverlap(settings.cacheDir, target) {
+            error = "Your saves stay where they were.\n\nChoose a saves folder separate from your shader cache folder."
+            return
+        }
         moveSaves(["reset"])
+    }
+
+    func chooseCacheFolder() {
+        guard !running else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.prompt = "Use This Folder"
+        panel.message = "Translated shaders, pipelines and Metal caches will be stored here."
+        if !settings.cacheDir.isEmpty, fm.fileExists(atPath: settings.cacheDir) {
+            panel.directoryURL = URL(fileURLWithPath: settings.cacheDir)
+        }
+        guard panel.runModal() == .OK, let url = panel.url?.resolvingSymlinksInPath() else { return }
+        if let issue = Settings.directoryProblem(url.path, root: root, savesFolder: activeSavesFolder) { error = issue; return }
+        settings.cacheDir = url.path
     }
 
     private func moveSaves(_ arguments: [String]) {
@@ -155,7 +187,7 @@ final class Session: ObservableObject {
     /// Plays a scene with the settings of the app (tools/macos/benchmark.py), which closes the game itself.
     func startBenchmark(scene: URL, name: String) {
         guard !running else { return }
-        if let issue = settings.problem(root: root) { error = issue; return }
+        if let issue = settings.problem(root: root, savesFolder: activeSavesFolder) { error = issue; return }
         if needsSetup { error = "Missing components. See Setup for what is left to do."; return }
         // Apple's Python comes with the command line tools; without them this path only offers to install them.
         let tools = Process()
@@ -234,7 +266,7 @@ final class Session: ObservableObject {
 
     func start(prepareRecent: Bool = false, prewarmMode: String? = nil) {
         guard !running else { return }
-        if let issue = settings.problem(root: root) { error = issue; return }
+        if let issue = settings.problem(root: root, savesFolder: activeSavesFolder) { error = issue; return }
         if needsSetup { error = "Missing components. See Setup for what is left to do."; return }
         run(settings.process(root: root, prepareRecent: prepareRecent, prewarmMode: prewarmMode), setup: false)
     }

@@ -845,6 +845,78 @@ struct LauncherTests {
         precondition(Settings.arm64LoaderProblem(root: repo, loader: goodLoader) == nil)
         let badProblem = Settings.arm64LoaderProblem(root: repo, loader: badLoader)
         precondition(badProblem?.contains("macOS SDK 12.0 (< 13.0)") == true, badProblem ?? "nil")
+
+        // Custom shader cache directory: legacy decode, migration, reset preservation, validation and launch environment.
+        settings = Settings(exe: exe.path, folder: temp.path)
+        precondition(settings.environment["WINMAC_CACHE_DIR"] == nil)
+        precondition(settings.environment["WINMAC_METAL_CACHE"] == nil)
+        var legacyCache = try JSONSerialization.jsonObject(with: JSONEncoder().encode(settings)) as! [String: Any]
+        legacyCache.removeValue(forKey: "cacheDir")
+        let decodedLegacyCache = try JSONDecoder().decode(Settings.self, from: JSONSerialization.data(withJSONObject: legacyCache))
+        precondition(decodedLegacyCache.cacheDir.isEmpty)
+        let cacheDir = temp.appendingPathComponent("Player's Shader Cache")
+        try fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        settings.extra = [
+            "WINMAC_CACHE_DIR": Settings.winePath(cacheDir.path) + "\\",
+            "WINMAC_METAL_CACHE": "0"
+        ]
+        settings.migrateCacheDirectory()
+        precondition(settings.cacheDir == cacheDir.path)
+        precondition(settings.extra["WINMAC_CACHE_DIR"] == nil)
+        precondition(settings.extra["WINMAC_METAL_CACHE"] == "0")
+        precondition(settings.environment["WINMAC_CACHE_DIR"] == Settings.winePath(cacheDir.path))
+        precondition(settings.environment["WINMAC_METAL_CACHE"] == "0")
+        var posixLegacy = Settings(exe: exe.path, folder: temp.path, extra: ["WINMAC_CACHE_DIR": " \(cacheDir.path)/ "])
+        posixLegacy.migrateCacheDirectory()
+        precondition(posixLegacy.cacheDir == cacheDir.path)
+        precondition(posixLegacy.extra["WINMAC_CACHE_DIR"] == nil)
+        settings.extra.removeValue(forKey: "WINMAC_METAL_CACHE")
+        precondition(settings.environment["WINMAC_METAL_CACHE"] == nil)
+        precondition(settings.problem(root: repo) == nil)
+        let resetProfile = try LaunchProfile()
+        precondition(resetProfile.reset(settings).cacheDir == cacheDir.path)
+        let savesFolder = temp.appendingPathComponent("Saves")
+        let savesChild = savesFolder.appendingPathComponent("nested")
+        try fm.createDirectory(at: savesChild, withIntermediateDirectories: true)
+        precondition(Settings.pathsOverlap("/", savesFolder.path))
+        precondition(Settings.directoryProblem(savesFolder.path, root: repo, savesFolder: savesFolder) != nil)
+        precondition(Settings.directoryProblem(savesChild.path, root: repo, savesFolder: savesFolder) != nil)
+        precondition(Settings.directoryProblem(temp.path, root: repo, savesFolder: savesFolder) != nil)
+        precondition(Settings.directoryProblem(cacheDir.path, root: repo, savesFolder: savesFolder) == nil)
+        let insideRepo = repo.appendingPathComponent("nested")
+        try fm.createDirectory(at: insideRepo, withIntermediateDirectories: true)
+        precondition(Settings.directoryProblem(insideRepo.path, root: repo) != nil)
+        let otherClone = temp.appendingPathComponent("OtherClone")
+        let otherChild = otherClone.appendingPathComponent("cache")
+        try fm.createDirectory(at: otherChild, withIntermediateDirectories: true)
+        try Data().write(to: otherClone.appendingPathComponent(".winmac-root"))
+        precondition(Settings.directoryProblem(otherChild.path, root: repo) != nil)
+        precondition(Settings.directoryProblem(exe.path, root: repo) != nil)
+        precondition(Settings.directoryProblem(temp.appendingPathComponent("missing").path, root: repo) != nil)
+        let readOnly = temp.appendingPathComponent("ReadOnly")
+        try fm.createDirectory(at: readOnly, withIntermediateDirectories: true)
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: readOnly.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: readOnly.path) }
+        precondition(Settings.directoryProblem(readOnly.path, root: repo) != nil)
+        settings.cacheDir = readOnly.path
+        precondition(settings.problem(root: repo) != nil)
+        settings.cacheDir = insideRepo.path
+        precondition(settings.problem(root: repo) != nil)
+        settings.cacheDir = cacheDir.path
+        precondition(settings.problem(root: repo) == nil)
+        try """
+        #!/bin/bash
+        printf '%s\\n' "$WINMAC_CACHE_DIR" "${WINMAC_METAL_CACHE:-unset}"
+        """.write(to: stub, atomically: false, encoding: .utf8)
+        let customLaunch = try run(settings.process(root: repo))
+        let expectedCustom = "\(Settings.winePath(cacheDir.path))\nunset\n"
+        precondition(customLaunch == expectedCustom, customLaunch)
+        let customCopy = Process()
+        customCopy.currentDirectoryURL = repo
+        customCopy.executableURL = URL(fileURLWithPath: "/bin/bash")
+        customCopy.arguments = ["-c", settings.command]
+        let copiedCustom = try run(customCopy)
+        precondition(copiedCustom == customLaunch, copiedCustom)
         print("Launcher tests passed with \(given.count) replacements of a folder given")
     }
 }

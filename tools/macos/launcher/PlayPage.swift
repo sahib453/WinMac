@@ -63,7 +63,7 @@ struct PlayPage: View {
         if s.running { open(.log) }
         else if s.needsSetup { open(.setup) }
         else if s.settings.exe.isEmpty { s.choose("exe") }
-        else if let issue = s.settings.problem(root: root) { s.error = issue }
+        else if let issue = s.settings.problem(root: root, savesFolder: s.activeSavesFolder) { s.error = issue }
         else if wantsHDR { hdrAdvice = true }
         else if adviceSeen { s.start() }
         else { advice = true }

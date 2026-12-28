@@ -14,8 +14,10 @@ struct SwitchesPage: View {
     @AppStorage("switchInspector") private var inspector = true
 
     private static let managed = PadOptions.keys.union(allOptions.map(\.id))
-    /// Set from the game's path and the runtime choice, never by hand.
-    private static let automatic: Set<String> = ["WINMAC_GAME_DIR", "WINMAC_TITLE_PROFILE", "WINMAC_GPU", "WINMAC_GAME_EXE"]
+    /// Set from the game's path, cache folder and the runtime choice, never by hand.
+    private static let automatic: Set<String> = [
+        "WINMAC_GAME_DIR", "WINMAC_TITLE_PROFILE", "WINMAC_CACHE_DIR", "WINMAC_GPU", "WINMAC_GAME_EXE"
+    ]
 
     private func isSet(_ key: String) -> Bool { s.settings.chosen(key) != nil }
 
