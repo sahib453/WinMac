@@ -46,6 +46,7 @@ struct SetupSteps: View {
     private var gameReady: Bool {
         var check = s.settings
         check.cacheDir = ""
+        check.extra.removeValue(forKey: "WINMAC_CACHE_DIR")
         return !check.exe.isEmpty && check.problem(root: root) == nil
     }
     /// Everything is there but the Wine that the settings name, for example after moving to a new folder.

@@ -326,6 +326,56 @@ export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b${W
 case "${WINMAC_CACHE_DIR:-}" in
     /*) export WINMAC_CACHE_DIR="Z:$(printf '%s' "$WINMAC_CACHE_DIR" | tr '/' '\\')" ;;
 esac
+# Re-check cache/saves separation right after saves-folder.sh prepare (or prefix fallback)
+# so an external saves move or fallback cannot land inside WINMAC_CACHE_DIR.
+if [ -n "${WINMAC_CACHE_DIR:-}" ]; then
+    _winmac_posix_path() {
+        case "$1" in
+            [Zz]:\\*|[Zz]:/*) printf '%s' "${1#??}" | tr '\\' '/' ;;
+            [Cc]:\\*|[Cc]:/*) printf '%s/drive_c/%s' "$WINEPREFIX" "$(printf '%s' "${1#???}" | tr '\\' '/')" ;;
+            /*) printf '%s' "$1" ;;
+        esac
+    }
+    _winmac_canon_path() {
+        _p=$1
+        while [ "$_p" != / ] && [ "${_p%/}" != "$_p" ]; do _p=${_p%/}; done
+        _tail=
+        while [ -n "$_p" ] && [ "$_p" != / ] && [ ! -d "$_p" ]; do
+            _tail="/${_p##*/}$_tail"
+            _next=${_p%/*}
+            [ "$_next" != "$_p" ] || break
+            _p=${_next:-/}
+        done
+        _base=$(cd "$_p" 2>/dev/null && pwd -P || printf '%s' "$_p")
+        _full="${_base%/}$_tail"
+        printf '%s' "${_full:-/}"
+    }
+    _cache_posix=$(_winmac_posix_path "$WINMAC_CACHE_DIR")
+    _saves_posix=
+    if [ -n "${_saves:-}" ]; then
+        _saves_posix="$_saves"
+    elif [ -n "${WINMAC_DATA_DIR:-}" ]; then
+        _saves_posix=$(_winmac_posix_path "$WINMAC_DATA_DIR")
+    elif ! grep -q -E '^[[:space:]]*data_dir[[:space:]]*=' "$_config" 2>/dev/null; then
+        _saves_posix="$WINEPREFIX/drive_c/users/crossover/AppData/Local/winmac/data"
+    fi
+    if [ -n "$_cache_posix" ] && [ -n "$_saves_posix" ]; then
+        _cache_real=$(_winmac_canon_path "$_cache_posix")
+        _saves_real=$(_winmac_canon_path "$_saves_posix")
+        _cache_cmp=${_cache_real%/}
+        _saves_cmp=${_saves_real%/}
+        case "$_cache_cmp/" in
+            "$_saves_cmp/"*)
+                echo "WINMAC_CACHE_DIR ($_cache_real) overlaps the saves folder ($_saves_real). Choose a separate cache folder." >&2
+                exit 1 ;;
+        esac
+        case "$_saves_cmp/" in
+            "$_cache_cmp/"*)
+                echo "WINMAC_CACHE_DIR ($_cache_real) overlaps the saves folder ($_saves_real). Choose a separate cache folder." >&2
+                exit 1 ;;
+        esac
+    fi
+fi
 # Wine prefers raw HID for Sony pads, hiding them from XInput. Use SDL in our
 # dedicated play prefix only. Respect an existing explicit choice (including 0).
 if [ "$WINEPREFIX" = "$ROOT/target/wineprefix-play" ] &&

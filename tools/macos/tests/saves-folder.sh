@@ -102,4 +102,25 @@ start run >/dev/null 2>"$work/message" && fail "a start went on without the chos
 [ "$(start config 2>/dev/null)" = prefix ] || fail "a command other than run stopped"
 eval "$(sed -n 's/^If the folder is gone.*: rm /rm /p' "$work/message")"
 case "$(start run 2>/dev/null)" in *Saves) ;; *) fail "the printed command did not go back to the default folder" ;; esac
+
+# 9. A start stops when WINMAC_CACHE_DIR overlaps the saves folder winmac.sh resolved (including prefix fallback).
+{
+    echo 'set -e'
+    sed -n '/^_config=/,/^# Wine prefers raw HID/p' "$repo/tools/macos/winmac.sh" | sed '$d'
+    echo 'echo ok'
+} > "$work/cache-check.sh"
+cache_start() {
+    env -u WINMAC_DATA_DIR -u WINMAC_SAVES_FOLDER -u WINMAC_CONFIG \
+        ROOT="$root" WINMAC_SUPPORT_DIR="$support" WINEPREFIX="$work/ext-prefix" \
+        WINMAC_CACHE_DIR="$1" sh "$work/cache-check.sh" run
+}
+mkdir -p "$work/separate-cache" "$work/ext-prefix/drive_c/users/crossover/AppData/Local/winmac/data"
+[ "$(cache_start "$work/separate-cache" 2>/dev/null)" = ok ] || fail "separate cache was refused"
+cache_start "$support/Saves" >/dev/null 2>&1 && fail "cache matching shared saves succeeded"
+cache_start "$support/Saves/nested" >/dev/null 2>&1 && fail "cache inside shared saves succeeded"
+cache_start "$support" >/dev/null 2>&1 && fail "cache containing shared saves succeeded"
+env -u WINMAC_DATA_DIR -u WINMAC_CONFIG \
+    ROOT="$root" WINMAC_SUPPORT_DIR="$support" WINEPREFIX="$work/ext-prefix" \
+    WINMAC_SAVES_FOLDER=0 WINMAC_CACHE_DIR="$work/ext-prefix/drive_c/users/crossover/AppData/Local/winmac/data" \
+    sh "$work/cache-check.sh" run >/dev/null 2>&1 && fail "cache matching prefix fallback succeeded"
 echo "saves folder: ok"

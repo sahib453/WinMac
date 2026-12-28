@@ -76,21 +76,36 @@ struct BindingTests {
         precondition(SavesFolder.effective(environment: ["WINMAC_CONFIG": cfg.path], root: root)?.path == "/Volumes/Café/🎮/Saves")
         try "data_dir = \"\"\"\n/Volumes/Multi\\\n  Line/Caf\\u00e9\"\"\"\n".write(to: cfg, atomically: true, encoding: .utf8)
         precondition(SavesFolder.effective(environment: ["WINMAC_CONFIG": cfg.path], root: root)?.path == "/Volumes/MultiLine/Café")
+        // CRLF TOML files with section headers, Unicode escapes and multiline strings decode identically.
+        try "[paths]\r\ndata_dir = \"/Volumes/Caf\\u00e9/CRLF\"\r\n".write(to: cfg, atomically: true, encoding: .utf8)
+        precondition(SavesFolder.effective(environment: ["WINMAC_CONFIG": cfg.path], root: root)?.path == "/Volumes/Café/CRLF")
+        try "[paths]\r\ndata_dir = '''\r\n/Volumes/CRLF/Literal'''\r\n".write(to: cfg, atomically: true, encoding: .utf8)
+        precondition(SavesFolder.effective(environment: ["WINMAC_CONFIG": cfg.path], root: root)?.path == "/Volumes/CRLF/Literal")
+        try "[paths]\r\ndata_dir = \"\"\"\r\n/Volumes/CRLF/Multi\\\r\n  Line\"\"\"\r\n".write(to: cfg, atomically: true, encoding: .utf8)
+        precondition(SavesFolder.effective(environment: ["WINMAC_CONFIG": cfg.path], root: root)?.path == "/Volumes/CRLF/MultiLine")
         // Relative WINMAC_CONFIG resolves against root rather than falling back to root/winmac.toml.
         let fakeRoot = prefix.appendingPathComponent("repo")
         try FileManager.default.createDirectory(at: fakeRoot, withIntermediateDirectories: true)
         try "data_dir = '/Volumes/Games/Relative'\n".write(to: prefix.appendingPathComponent("player.toml"), atomically: true, encoding: .utf8)
         precondition(SavesFolder.effective(environment: ["WINMAC_CONFIG": "../player.toml"], root: fakeRoot)?.path == "/Volumes/Games/Relative")
         precondition(!SavesFolder.used(by: ["WINMAC_CONFIG": "../player.toml"], root: fakeRoot))
-        // Default prefix follows WINMAC_WINE_ARM64=1 (and crossarch/fex selection) when WINEPREFIX is unset.
+        // Wine Z: WINMAC_CONFIG resolves for Play, while benchmark mode matches benchmark.py's literal Path fallback.
+        let wineCfg = "Z:" + cfg.path.replacingOccurrences(of: "/", with: "\\")
+        try "[paths]\ndata_dir = '/Volumes/Games/WineCfg'\n".write(to: cfg, atomically: true, encoding: .utf8)
+        precondition(SavesFolder.effective(environment: ["WINMAC_CONFIG": wineCfg, "WINMAC_SUPPORT_DIR": prefix.path], root: fakeRoot)?.path
+                     == "/Volumes/Games/WineCfg")
+        precondition(SavesFolder.effective(environment: ["WINMAC_CONFIG": wineCfg, "WINMAC_SUPPORT_DIR": prefix.path], root: fakeRoot, includePrefixFallback: false)?.path
+                     == prefix.appendingPathComponent("Saves").path)
+        // Default prefix follows WINMAC_WINE_ARM64=1 (and crossarch/fex selection) or an explicit arm64 WINE binary.
         let fakeArm64Wine = fakeRoot.appendingPathComponent("target/wine-arm64/bin/wine")
         try FileManager.default.createDirectory(at: fakeArm64Wine.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data("#!/bin/sh\n".utf8).write(to: fakeArm64Wine)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeArm64Wine.path)
+        try FileManager.default.createSymbolicLink(atPath: fakeArm64Wine.path, withDestinationPath: "/usr/bin/true")
         let arm64Cross = fakeRoot.appendingPathComponent("target/wineprefix-arm64-play-crossarch")
         let arm64Default = fakeRoot.appendingPathComponent("target/wineprefix-arm64-play")
         try FileManager.default.createDirectory(at: arm64Default, withIntermediateDirectories: true)
         precondition(SavesFolder.effective(environment: ["WINMAC_WINE_ARM64": "1", "WINMAC_SAVES_FOLDER": "0", "WINMAC_CONFIG": "/nonexistent"], root: fakeRoot)?.path
+                     == arm64Default.appendingPathComponent("drive_c/users/crossover/AppData/Local/winmac/data").path)
+        precondition(SavesFolder.effective(environment: ["WINE": fakeArm64Wine.path, "WINMAC_SAVES_FOLDER": "0", "WINMAC_CONFIG": "/nonexistent"], root: fakeRoot)?.path
                      == arm64Default.appendingPathComponent("drive_c/users/crossover/AppData/Local/winmac/data").path)
         precondition(SavesFolder.effective(environment: ["WINMAC_WINE_ARM64": "1", "WINMAC_DATA_DIR": "C:\\saves"], root: fakeRoot)?.path
                      == arm64Default.appendingPathComponent("drive_c/saves").path)
@@ -103,6 +118,8 @@ struct BindingTests {
         try FileManager.default.createDirectory(at: crossDll.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data().write(to: crossDll)
         precondition(SavesFolder.effective(environment: ["WINMAC_WINE_ARM64": "1", "WINMAC_SAVES_FOLDER": "0", "WINMAC_CONFIG": "/nonexistent"], root: fakeRoot)?.path
+                     == arm64Cross.appendingPathComponent("drive_c/users/crossover/AppData/Local/winmac/data").path)
+        precondition(SavesFolder.effective(environment: ["WINE": fakeArm64Wine.path, "WINMAC_SAVES_FOLDER": "0", "WINMAC_CONFIG": "/nonexistent"], root: fakeRoot)?.path
                      == arm64Cross.appendingPathComponent("drive_c/users/crossover/AppData/Local/winmac/data").path)
         // Benchmarks snapshot from the shared-saves pointer even when WINMAC_SAVES_FOLDER=0.
         precondition(SavesFolder.effective(environment: ["WINEPREFIX": prefix.path, "WINMAC_SUPPORT_DIR": prefix.path, "WINMAC_SAVES_FOLDER": "0", "WINMAC_CONFIG": "/nonexistent"], root: fakeRoot, includePrefixFallback: false)?.path

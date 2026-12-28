@@ -782,6 +782,11 @@ struct Settings: Codable {
         return nil
     }
 
+    static func legacyCacheProblem(_ value: String) -> String {
+        "Saved WINMAC_CACHE_DIR override (\(value)) could not be mapped to a Mac folder. "
+        + "Choose a Mac folder in Setup → Shader cache, or click Use default to clear it."
+    }
+
     func problem(root: URL, savesFolder: URL? = nil) -> String? {
         if let padProblem { return padProblem }
         let fm = FileManager.default
@@ -795,6 +800,9 @@ struct Settings: Codable {
             }
         }
         if let issue = Self.directoryProblem(cacheDir, root: root, savesFolder: savesFolder) { return issue }
+        if cacheDir.isEmpty, let legacy = extra["WINMAC_CACHE_DIR"], !legacy.isEmpty {
+            return Self.legacyCacheProblem(legacy)
+        }
         if environment["BRIDGE_DIR"] == "metal-speaker-trial" {
             for file in ["x86_64-unix/winmac_metal.so", "x86_64-windows/winmac_metal.dll"] {
                 if !fm.isReadableFile(atPath: root.appendingPathComponent("target/metal-speaker-trial/" + file).path) {

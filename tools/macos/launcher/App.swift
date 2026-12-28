@@ -273,12 +273,9 @@ struct Launcher: View {
                 }
                 if let issue = Settings.directoryProblem(s.settings.cacheDir, root: root, savesFolder: s.activeSavesFolder) {
                     Label(issue, systemImage: "exclamationmark.triangle").foregroundStyle(warning)
-                } else if let legacyCache {
-                    Label(
-                        "Saved WINMAC_CACHE_DIR override (\(legacyCache)) could not be mapped to a Mac folder. "
-                        + "Choose a Mac folder here, or click Use default to clear it.",
-                        systemImage: "exclamationmark.triangle"
-                    ).foregroundStyle(warning)
+                } else if let legacyCache, !legacyCache.isEmpty {
+                    Label(Settings.legacyCacheProblem(legacyCache), systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(warning)
                 }
                 Text(
                     "Optional. Keep the cache outside the WinMac folder and separate from your saves folder. "

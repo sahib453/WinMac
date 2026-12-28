@@ -20,25 +20,50 @@ enum SavesFolder {
         return defaultFolder(environment: environment)
     }
 
+    private static func isArm64Binary(at path: String) -> Bool {
+        let p = Process()
+        let out = Pipe()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/file")
+        p.arguments = ["-bL", path]
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return false }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else { return false }
+        let firstLine = String(decoding: data, as: UTF8.self).split(separator: "\n", maxSplits: 1).first ?? ""
+        return firstLine.contains("arm64")
+    }
+
     /// Matches tools/macos/winmac.sh's WINEPREFIX selection (Rosetta vs native ARM64 Wine).
     static func defaultPrefix(environment: [String: String], root: URL) -> URL {
         if let explicit = environment["WINEPREFIX"], !explicit.isEmpty {
             return URL(fileURLWithPath: explicit)
         }
-        guard environment["WINMAC_WINE_ARM64"] == "1" else {
-            return root.appendingPathComponent("target/wineprefix-play")
-        }
         let fm = FileManager.default
         let arm64Cache = URL(fileURLWithPath: NSHomeDirectory())
             .appendingPathComponent("Library/Caches/winmac-macos-arm64/target")
-        let winePath: String? = {
-            if let wine = environment["WINE"], !wine.isEmpty { return wine }
-            let candidates = [
-                root.appendingPathComponent("target/wine-arm64/bin/wine").path,
-                arm64Cache.appendingPathComponent("wine-arm64/bin/wine").path
-            ]
-            return candidates.first { fm.isExecutableFile(atPath: $0) }
-        }()
+        let explicitWine = environment["WINE"].flatMap { value -> String? in
+            guard !value.isEmpty else { return nil }
+            if value.hasPrefix("/") { return value }
+            let base = URL(fileURLWithPath: root.path, isDirectory: true)
+            return URL(fileURLWithPath: value, relativeTo: base).standardizedFileURL.path
+        }
+        let isArm64: Bool
+        if environment["WINMAC_WINE_ARM64"] == "1" {
+            isArm64 = true
+        } else if let explicitWine {
+            isArm64 = isArm64Binary(at: explicitWine)
+        } else {
+            isArm64 = false
+        }
+        guard isArm64 else {
+            return root.appendingPathComponent("target/wineprefix-play")
+        }
+        let winePath: String? = explicitWine ?? [
+            root.appendingPathComponent("target/wine-arm64/bin/wine").path,
+            arm64Cache.appendingPathComponent("wine-arm64/bin/wine").path
+        ].first { fm.isExecutableFile(atPath: $0) }
         let translator = environment["WINMAC_ARM64_TRANSLATOR"].flatMap { $0.isEmpty ? nil : $0 } ?? "auto"
         let hasCrossArch = winePath.map {
             let dll = URL(fileURLWithPath: $0).deletingLastPathComponent()
@@ -62,22 +87,22 @@ enum SavesFolder {
         return root.appendingPathComponent("target/wineprefix-arm64-play")
     }
 
-    static func configFileURL(environment: [String: String], root: URL) -> URL {
+    static func configFileURL(environment: [String: String], root: URL, allowWindowsPath: Bool = true) -> URL {
         guard let raw = environment["WINMAC_CONFIG"] else { return root.appendingPathComponent("winmac.toml") }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return root.appendingPathComponent("winmac.toml") }
-        if let resolved = resolveHostPath(raw, environment: environment, root: root) { return resolved }
+        if allowWindowsPath, let resolved = resolveHostPath(raw, environment: environment, root: root) { return resolved }
         let base = URL(fileURLWithPath: root.path, isDirectory: true)
-        let exact = URL(fileURLWithPath: raw.replacingOccurrences(of: "\\", with: "/"), relativeTo: base).standardizedFileURL
+        let exact = URL(fileURLWithPath: allowWindowsPath ? raw.replacingOccurrences(of: "\\", with: "/") : raw,
+                        relativeTo: base).standardizedFileURL
         if FileManager.default.fileExists(atPath: exact.path) { return exact }
-        return URL(fileURLWithPath: trimmed.replacingOccurrences(of: "\\", with: "/"), relativeTo: base).standardizedFileURL
+        return URL(fileURLWithPath: allowWindowsPath ? trimmed.replacingOccurrences(of: "\\", with: "/") : trimmed,
+                   relativeTo: base).standardizedFileURL
     }
 
     private static func decodeTOMLString(from source: Substring) -> String? {
         func skipLeadingNewline(_ s: Substring) -> Substring {
-            if s.hasPrefix("\r\n") { return s.dropFirst(2) }
-            if s.hasPrefix("\n") { return s.dropFirst() }
-            return s
+            s.hasPrefix("\n") ? s.dropFirst() : s
         }
         func decodeHex(_ chars: Substring, from idx: String.Index, count: Int) -> (Character, String.Index)? {
             var end = idx
@@ -192,9 +217,11 @@ enum SavesFolder {
     }
 
     /// The `data_dir` value in winmac.toml (or WINMAC_CONFIG), if set.
-    static func configDataDir(environment: [String: String], root: URL) -> String? {
-        let config = configFileURL(environment: environment, root: root)
-        guard let text = try? String(contentsOf: config, encoding: .utf8) else { return nil }
+    static func configDataDir(environment: [String: String], root: URL, allowWindowsPath: Bool = true) -> String? {
+        let config = configFileURL(environment: environment, root: root, allowWindowsPath: allowWindowsPath)
+        guard let rawText = try? String(contentsOf: config, encoding: .utf8) else { return nil }
+        var text = rawText.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        if text.hasPrefix("\u{FEFF}") { text.removeFirst() }
         var i = text.startIndex
         while i < text.endIndex {
             let lineStart = i
@@ -242,7 +269,8 @@ enum SavesFolder {
         if let explicit = environment["WINMAC_DATA_DIR"], !explicit.isEmpty {
             return resolveHostPath(explicit, environment: environment, root: root)
         }
-        if let configured = configDataDir(environment: environment, root: root), !configured.isEmpty {
+        if let configured = configDataDir(environment: environment, root: root, allowWindowsPath: includePrefixFallback),
+           !configured.isEmpty {
             return resolveHostPath(configured, environment: environment, root: root)
         }
         if includePrefixFallback && environment["WINMAC_SAVES_FOLDER"] == "0" {
