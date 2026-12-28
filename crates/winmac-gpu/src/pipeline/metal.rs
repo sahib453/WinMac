@@ -635,7 +635,7 @@ impl MetalPipeline {
         let l = layout(&[(&translated.host, vis)], vis == Visibility::All, true);
         let container = with_root_signature(&translated.host.dxil, &l.root.for_stage(vis).serialize())
             .map_err(|e| format!("root signature: {e}"))?;
-        m.warm_shader_ir(&container)
+        m.warm_shader_ir(&container, vis == Visibility::All && keeps_bounds(&stage_shader.hash))
     }
 
     fn build(
@@ -643,6 +643,7 @@ impl MetalPipeline {
         g: Option<&GraphicsState>,
         prebuild: bool,
     ) -> Option<MetalPipeline> {
+        let _wait = crate::stall::scope(crate::stall::Wait::PipelineBuild);
         let m = crate::metal::metal()?;
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
@@ -717,10 +718,17 @@ impl MetalPipeline {
             };
             let compute_samplers = vec![stage_samplers(Visibility::All)];
             dump_compute(&shaders[0].hash, &c, host[0].0);
-            return match m.compute_pipeline(&c) {
+            let made = m.compute_pipeline_with(&c, keeps_bounds(&shaders[0].hash)).or_else(|error| {
+                if !keeps_bounds(&shaders[0].hash) || !error.starts_with("pipeline kind") {
+                    return Err(error);
+                }
+                tracing::warn!(?shaders, "WINMAC_METAL_BOUNDS_FOR: the Metal bridge is older (build it again); this program goes on without bounds checks");
+                m.compute_pipeline(&c)
+            });
+            return match made {
                 Ok(p) => {
-                    // With the bridge's GPU times: which program a pipeline it names is.
-                    if names_handles() {
+                    // Compute fault notes also name handles, even without GPU timing.
+                    if names_handles() || encoder_handles() {
                         tracing::info!(handle = format_args!("{:#x}", p.handle), ?shaders, threads = ?p.threads, "metal: compute pipeline made");
                     }
                     let barrier_after = barrier_after_pipes().contains(&shaders[0].hash.to_ascii_lowercase());
@@ -977,6 +985,34 @@ fn barrier_after_pipes() -> &'static std::collections::HashSet<String> {
     })
 }
 
+/// Compute programs that read past the end of a view and count on the zeros D3D12 and the console give there. Both
+/// spread the light of the irradiance cache and read a probe's record at the index that stands for no probe, behind
+/// the last one: `CS_IrradianceCache_SpatialFilter_Separable`, `CS_IrradianceCache_ShadeCopy`.
+const READ_PAST_THE_END: [&str; 2] = ["24da8a76ee9d2bda", "655606bde02cfb00"];
+
+/// `WINMAC_METAL_BOUNDS_FOR`: the compute programs converted with bounds checks where `WINMAC_METAL_BOUNDS` leaves
+/// them out. `1` is [`READ_PAST_THE_END`], else a comma-separated list of hashes; unset, empty or `0` is none.
+fn parse_bounds_for(raw: &str) -> std::collections::HashSet<String> {
+    match raw.trim() {
+        "0" => Default::default(),
+        "1" => READ_PAST_THE_END.map(str::to_owned).into(),
+        list => parse_barrier_after_pipes(list),
+    }
+}
+
+/// Whether the compute program `hash` keeps its bounds checks ([`parse_bounds_for`]).
+fn keeps_bounds(hash: &str) -> bool {
+    static PROGRAMS: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
+    let programs = PROGRAMS.get_or_init(|| {
+        let set = parse_bounds_for(&std::env::var("WINMAC_METAL_BOUNDS_FOR").unwrap_or_default());
+        if !set.is_empty() {
+            tracing::info!(count = set.len(), "WINMAC_METAL_BOUNDS_FOR: bounds checks kept in these compute programs");
+        }
+        set
+    });
+    !programs.is_empty() && programs.contains(&hash.to_ascii_lowercase())
+}
+
 /// Whether pipelines are logged with the handle the bridge names them by: with
 /// `WINMAC_METAL_GPU_TIMES` (its per-pipeline times) or `WINMAC_METAL_FRAME_LEVELS=2`
 /// (its per-frame pipeline counts).
@@ -985,6 +1021,14 @@ fn names_handles() -> bool {
     *ON.get_or_init(|| {
         std::env::var_os("WINMAC_METAL_GPU_TIMES").is_some()
             || std::env::var("WINMAC_METAL_FRAME_LEVELS").as_deref() == Ok("2")
+    })
+}
+
+// Match error_encoders() in the bridge, including an explicit opt-out.
+fn encoder_handles() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("WINMAC_METAL_ERROR_ENCODERS").is_some_and(|v| !v.is_empty() && v != "0")
     })
 }
 
@@ -1139,6 +1183,17 @@ mod tests {
             change(&mut other);
             assert!(!volume_draw(&r, &other, true, 0));
         }
+    }
+
+    #[test]
+    fn bounds_for_takes_the_known_programs_or_a_list() {
+        for none in ["", " ", "0", ","] {
+            assert!(parse_bounds_for(none).is_empty(), "{none:?}");
+        }
+        let known = parse_bounds_for(" 1 ");
+        assert!(known.len() == 2 && READ_PAST_THE_END.iter().all(|h| known.contains(*h)));
+        let list = parse_bounds_for("24DA8A76EE9D2BDA, 0123456789abcdef");
+        assert!(list.len() == 2 && list.contains("24da8a76ee9d2bda") && !list.contains("655606bde02cfb00"));
     }
 
     #[test]

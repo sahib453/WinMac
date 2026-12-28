@@ -82,8 +82,8 @@ Plugins without the export keep their original blanket-capture behavior.
 Selective capture filters gameplay input, not host shortcuts: F7 and F11 retain
 their existing behavior, and F10/View+Menu settings are handled first.
 
-On the v0.1.19 base this extension raises the internal PE/Unix Metal bridge ABI from 42 to 43.
-The UI entry is 32, after upstream's HDR display entry 30 and writable-memory entry 31.
+On the v0.1.20 base this extension raises the internal PE/Unix Metal bridge ABI from 43 to 44.
+The UI entry is 33, after upstream's HDR display entry 30, writable-memory entry 31 and batch-release entry 32.
 The plugin-facing UI and capture APIs are unchanged; existing plugins need no rebuild.
 Install both halves and the host together. The mod extension itself does not change shader translation,
 cache keys or game pipeline archives; an upstream WinMac update can still require new cache entries.
@@ -101,7 +101,7 @@ presentation call sites and compare their output with Metal 3, including an opti
 exported plugin frame. This rendering fix applies to all Apple families; measured
 on Apple family 10 (M5 Pro) only, not a full gameplay validation on other chips.
 Set `WINMAC_TEST_BRIDGE` to a built x86_64 `winmac_metal.so` to also check initialization
-and the distinct HDR, writable-memory and UI calls through its real dispatch table.
+and the distinct HDR, writable-memory, batch-release and UI calls through its real dispatch table.
 
 ```sh
 cargo test --locked -p winmac-hle --lib mod_ui

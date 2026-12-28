@@ -96,6 +96,8 @@ pub(crate) enum Kind {
     RainResolve = 48,
     /// `WINMAC_CONES_SMOOTH`: smooths the contact darkening right after its pass ([`Stream::smooth_cones`]).
     SmoothCones = 49,
+    /// `WINMAC_CHARACTER_GRAPH`: the main characters' network in two programs ([`Stream::character_graph`]).
+    CharacterGraph = 51,
 }
 
 /// The pass of [`Stream::rt_decode`].
@@ -878,6 +880,17 @@ impl Stream {
         );
     }
 
+    /// `WINMAC_CHARACTER_GRAPH`: our two programs for 1 to 32 jobs (tools/metal/bridge/character-graph.h). Six words a job:
+    /// the GPU addresses of the plan, the weights, the input, the memory between the programs and the result, and the
+    /// count of results. `titles`: the words that are title addresses, and what is there. Outside a render pass.
+    pub(crate) fn character_graph(&mut self, jobs: &[u64], titles: &[(usize, crate::character_graph::Range)]) {
+        debug_assert!(jobs.len() % 6 == 0 && (1..=crate::character_graph::JOBS).contains(&(jobs.len() / 6)));
+        self.push(Kind::CharacterGraph, jobs);
+        for (word, range) in titles {
+            self.fix_gpu(*word, range.address, range.bytes);
+        }
+    }
+
     /// `other`'s commands after this stream's, with its argument bytes and title-address fixups.
     pub(crate) fn append(&mut self, other: &Stream) {
         if other.commands == 0 {
@@ -1172,38 +1185,39 @@ impl Stream {
             unsafe { bytes.as_ptr().cast::<u8>().add(unit * 16 + byte).cast::<u32>().read_unaligned() }
         };
         let mut last_root: Option<(u64, (Handle, u64, u64, u64, Option<u32>))> = None;
-        let now: Vec<(Handle, u64, u64, u64, Option<u32>)> = self
-            .fixups
-            .iter()
-            .map(|f| {
+        let mut out: Option<(Vec<u64>, Vec<u128>)> = None;
+        for f in &self.fixups {
+            let (handle, offset, wrap_offset, gpu, id) =
                 if matches!(f.fix, Fix::PairIndex { .. } | Fix::WrapOffset { .. }) {
                     if let Some((va, res)) = last_root
                         && va == f.va
                     {
-                        return res;
+                        res
+                    } else {
+                        let res = resolve(f.va, f.len, true);
+                        last_root = Some((f.va, res));
+                        res
                     }
-                    let res = resolve(f.va, f.len, true);
-                    last_root = Some((f.va, res));
-                    res
                 } else {
                     resolve(f.va, f.len, false)
+                };
+            let (cur_words, cur_bytes): (&[u64], &[u128]) = match out.as_ref() {
+                Some((w, b)) => (w, b),
+                None => (&self.words, &self.bytes),
+            };
+            let differs = match f.fix {
+                Fix::Place { handle: h, offset: o } => cur_words[h] != handle || cur_words[o] != offset,
+                Fix::Gpu { word } => cur_words[word] != gpu,
+                Fix::Bytes { unit, byte } => read_u64(cur_bytes, unit, byte) != gpu,
+                Fix::PairIndex { unit, byte, first, uav } => {
+                    read_u32(cur_bytes, unit, byte) != super::pages::pair_index_of(first, id) + u32::from(uav)
                 }
-            })
-            .collect();
-        let moved = self.fixups.iter().zip(&now).any(|(f, &(handle, offset, wrap_offset, gpu, id))| match f.fix {
-            Fix::Place { handle: h, offset: o } => self.words[h] != handle || self.words[o] != offset,
-            Fix::Gpu { word } => self.words[word] != gpu,
-            Fix::Bytes { unit, byte } => read_u64(&self.bytes, unit, byte) != gpu,
-            Fix::PairIndex { unit, byte, first, uav } => {
-                read_u32(&self.bytes, unit, byte) != super::pages::pair_index_of(first, id) + u32::from(uav)
+                Fix::WrapOffset { unit, byte } => read_u32(cur_bytes, unit, byte) != wrap_offset as u32,
+            };
+            if !differs {
+                continue;
             }
-            Fix::WrapOffset { unit, byte } => read_u32(&self.bytes, unit, byte) != wrap_offset as u32,
-        });
-        if !moved {
-            return None;
-        }
-        let (mut words, mut bytes) = (self.words.clone(), self.bytes.clone());
-        for (f, &(handle, offset, wrap_offset, gpu, id)) in self.fixups.iter().zip(&now) {
+            let (words, bytes) = out.get_or_insert_with(|| (self.words.clone(), self.bytes.clone()));
             match f.fix {
                 Fix::Place { handle: h, offset: o } => (words[h], words[o]) = (handle, offset),
                 Fix::Gpu { word } => words[word] = gpu,
@@ -1222,6 +1236,7 @@ impl Stream {
                 },
             }
         }
+        let (mut words, bytes) = out?;
         let base = bytes.as_ptr() as u64;
         for &(word, at) in &self.patches {
             words[word] = base + at as u64 * 16;
@@ -1269,6 +1284,20 @@ mod tests {
             }
             assert_eq!(stream.bytes, expected);
         }
+    }
+
+    #[test]
+    fn a_characters_job_is_six_words_with_its_title_addresses_resolved_again() {
+        let range = |address| crate::character_graph::Range { address, bytes: 64 };
+        let mut s = Stream::default();
+        s.barrier();
+        let from = s.words().len();
+        s.character_graph(&(1..=12).collect::<Vec<u64>>(), &[(1, range(0x1000)), (2, range(0x2000)), (10, range(0x3000))]);
+        assert_eq!(s.words()[from], 51 | 13 << 16);
+        assert_eq!(s.words()[from + 1..], (1..=12).collect::<Vec<u64>>());
+        let now = |va: u64, len: u64, _root: bool| (0, 0, 0, va * 16 + len, None);
+        let (words, _) = s.resolved(now).expect("moved");
+        assert_eq!(words[from + 1..], [1, 0x1_0040, 0x2_0040, 4, 5, 6, 7, 8, 9, 10, 0x3_0040, 12]);
     }
 
     #[test]
@@ -1374,6 +1403,51 @@ mod tests {
         assert_eq!(w[49], 32 | 10 << 16);
         assert_eq!(&w[50..59], &[1, 7, 48, 60, 256, 100, 8, 0, 77]);
         assert_eq!(s.fixups[1].fix, Fix::Place { handle: 51, offset: 52 }, "the pass's source");
+    }
+
+    #[test]
+    fn resolved_returns_none_when_unmoved_and_patches_only_moved_fixups() {
+        let mut s = Stream::default();
+        s.copy((10, 20), (30, 40), 16);
+        s.fix_place(0, 1, 0x1000, 16);
+        s.words.push(0xAAAA);
+        s.fixups.push(Fixup { fix: Fix::Gpu { word: s.words.len() - 1 }, va: 0x2000, len: 16 });
+        let unit = s.keep(&[0u8; 16]);
+        unsafe {
+            s.bytes.as_mut_ptr().cast::<u8>().add(unit * 16).cast::<u64>().write_unaligned(0xBBBB);
+            s.bytes.as_mut_ptr().cast::<u8>().add(unit * 16 + 8).cast::<u32>().write_unaligned(12);
+        }
+        s.fixups.push(Fixup { fix: Fix::Bytes { unit, byte: 0 }, va: 0x3000, len: 16 });
+        s.fixups.push(Fixup { fix: Fix::WrapOffset { unit, byte: 8 }, va: 0x4000, len: 16 });
+
+        let calls = std::cell::Cell::new(0usize);
+        let unmoved = s.resolved(|va, _, _| {
+            calls.set(calls.get() + 1);
+            match va {
+                0x1000 => (10, 20, 0, 0, None),
+                0x2000 => (0, 0, 0, 0xAAAA, None),
+                0x3000 => (0, 0, 0, 0xBBBB, None),
+                0x4000 => (0, 0, 12, 0, None),
+                _ => unreachable!(),
+            }
+        });
+        assert!(unmoved.is_none());
+        assert_eq!(calls.get(), 4);
+
+        let (words, bytes) = s
+            .resolved(|va, _, _| match va {
+                0x1000 => (10, 20, 0, 0, None),
+                0x2000 => (0, 0, 0, 0xCCCC, None),
+                0x3000 => (0, 0, 0, 0xDDDD, None),
+                0x4000 => (0, 0, 28, 0, None),
+                _ => unreachable!(),
+            })
+            .expect("late fixups moved");
+        assert_eq!((words[1], words[2]), (10, 20));
+        assert_eq!(words[words.len() - 1], 0xCCCC);
+        let got_gpu = unsafe { bytes.as_ptr().cast::<u8>().add(unit * 16).cast::<u64>().read_unaligned() };
+        let got_off = unsafe { bytes.as_ptr().cast::<u8>().add(unit * 16 + 8).cast::<u32>().read_unaligned() };
+        assert_eq!((got_gpu, got_off), (0xDDDD, 28));
     }
 }
 

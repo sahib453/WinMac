@@ -55,6 +55,7 @@ for log in "$@"; do
       up[n] = ("upload_ms" in kv) ? kv["upload_ms"] + 0 : 0
       pr[n] = ("present_ms" in kv) ? kv["present_ms"] + 0 : 0
       uw[n] = ("unmap_wait_ms" in kv) ? kv["unmap_wait_ms"] + 0 : 0
+      uw_total += uw[n]
       uw_waits += ("unmap_waits" in kv) ? kv["unmap_waits"] + 0 : 0
       wm[n] = ("worst_ms" in kv) ? kv["worst_ms"] + 0 : 0
       if (wm[n] > wm_max) wm_max = wm[n]
@@ -154,7 +155,8 @@ for log in "$@"; do
       printf "%s: n=%d min=%.1f p5=%.1f p10=%.1f med=%.1f mean=%.1f >=20:%.0f%% >=25:%.0f%% >=30:%.0f%%\n", name, n, s[1], s[int(n * .05) + 1], s[int(n * .1) + 1], med, sum_fps / n, 100 * a / n, 100 * b / n, 100 * c / n
       if (buckets || detail) {
         tb_str = (tb_n > 0) ? sprintf(" texback=%.2f", tb_sum / tb_n) : ""
-        printf "  buckets (ms/frame): frame med/mean=%.1f/%.1f gpu med/mean=%.1f/%.1f cpu_gap med/mean=%.1f/%.1f upload=%.2f present=%.2f unmap_wait=%.2f (%d waits) worst med/max=%.0f/%.0f hitches=%d gpu_errors=%d%s\n", median(fm, n), mean(fm, n), median(g, n), mean(g, n), median(cgap, n), mean(cgap, n), mean(up, n), mean(pr, n), mean(uw, n), uw_waits, median(wm, n), wm_max, hitches_tot, gpu_err_max, tb_str
+        printf "  buckets (ms/frame): frame med/mean=%.1f/%.1f gpu med/mean=%.1f/%.1f cpu_gap med/mean=%.1f/%.1f upload=%.2f present=%.2f worst med/max=%.0f/%.0f hitches=%d gpu_errors=%d%s\n", median(fm, n), mean(fm, n), median(g, n), mean(g, n), median(cgap, n), mean(cgap, n), mean(up, n), mean(pr, n), median(wm, n), wm_max, hitches_tot, gpu_err_max, tb_str
+        printf "  unmap_wait=%.2f ms total (%d waits)\n", uw_total, uw_waits
         if (cn > 0) {
           printf "  rust cpu (ms/frame, WINMAC_METAL_STATS): exec=%.1f sync=%.2f sub=%.2f shadow=%.2f bitmap=%.2f up_full=%.2f up_un=%.2f resolve=%.2f comp=%.2f reap=%.2f sub_wait=%.2f present_wait=%.2f\n", c_exec / cn, c_sync / cn, c_sub / cn, c_shadow / cn, c_bm / cn, c_upf / cn, c_upu / cn, c_res / cn, c_comp / cn, c_reap / cn, c_subw / cn, c_prw / cn
           printf "  frame times (WINMAC_METAL_STATS): p50 med=%.1f p95 med=%.1f p99 med=%.1f max=%.1f over_100ms=%d\n", median(p50_a, cn), median(p95_a, cn), median(p99_a, cn), ft_max, over100_tot

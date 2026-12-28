@@ -16,6 +16,7 @@ static int family;
 static int winmac_family(id gpu) { return family; }
 static id<MTLDevice> device;
 static MTLTextureUsage seen;
+static void tex_plain_apply(MTLTextureDescriptor *d) { (void)d; } // tests/plain-textures.sh
 static _Atomic long long placed_heaps, placed_heap_bytes;
 static void make_resident(id obj) { abort(); }
 static u64 hand_out(id obj) { abort(); }
@@ -33,8 +34,10 @@ static u64 hand_out(id obj) { abort(); }
 OBJC
     bridge="$root/tools/macos/metal-bridge.sh"
     sed -n '/^static int format_supports_shader_atomic(/,/^}/p
-            /^static MTLTextureUsage sanitize_texture_usage(/,/^}/p
-            /^struct placed_args {/,/^}/p' "$bridge"
+            /^static MTLTextureUsage sanitize_texture_usage(/,/^}/p' "$bridge"
+    sed -n '/^struct placed_args {/p' "$root/tools/metal/bridge/direct-textures.h"
+    echo 'static void direct_textures(struct placed_args *a) { abort(); }'
+    sed -n '/^static NTSTATUS placed(/,/^}/p' "$bridge"
     cat <<'OBJC'
 int main(void)
 {

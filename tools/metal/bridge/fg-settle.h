@@ -3,7 +3,7 @@
 // pictures, encoded before the projection it helps. Included by mtl4-fx.h; its caller holds submit_lock.
 enum { FG_FLOW_LEVELS = 6, FG_FLOW_WIDE = 8, FG_FLOW_FINE = 4 };
 enum { FG_BESIDE = 3 }; // steps of the projection that run beside the flow's
-static id<MTLComputePipelineState> fg_flow_luma, fg_flow_search[3], fg_flow_median, fg_flow_widen, fg_flow_half, fg_flow_histo, fg_flow_differ, fg_flow_verdict, fg_flow_light, fg_flow_dim;
+static id<MTLComputePipelineState> fg_flow_luma, fg_flow_search[3], fg_flow_median, fg_flow_widen, fg_flow_half, fg_flow_histo, fg_flow_histo_plain, fg_flow_differ, fg_flow_verdict, fg_flow_light, fg_flow_dim;
 static id<MTLTexture> fg_flow_pic[2], fg_flow_level[2][FG_FLOW_LEVELS], fg_flow_vec[2][FG_FLOW_LEVELS];
 static id<MTLBuffer> fg_flow_field, fg_flow_scene, fg_flow_bins, fg_flow_around;
 static NSUInteger fg_flow_w, fg_flow_h, fg_flow_ow, fg_flow_oh, fg_flow_cells;
@@ -80,6 +80,7 @@ static BOOL fg_flow_init(NSUInteger outW, NSUInteger outH, NSUInteger cells)
         fg_flow_widen = fg_flow_kernel(lib, @"widen", 8, false, false);
         fg_flow_half = fg_flow_kernel(lib, @"half_time", 8, false, false);
         fg_flow_histo = fg_flow_kernel(lib, @"histo", 8, false, false);
+        fg_flow_histo_plain = fg_flow_kernel(lib, @"histo_plain", 8, false, false);
         fg_flow_differ = fg_flow_kernel(lib, @"differ", 8, false, false);
         fg_flow_verdict = fg_flow_kernel(lib, @"verdict", 8, false, false);
         fg_flow_light = fg_flow_kernel(lib, @"light", 8, false, false);
@@ -115,8 +116,8 @@ static BOOL fg_flow_init(NSUInteger outW, NSUInteger outH, NSUInteger cells)
         NSUInteger blocks = fg_flow_vec[0][0].width * fg_flow_vec[0][0].height;
         fg_flow_field = [device newBufferWithLength:blocks * 8 options:MTLResourceStorageModePrivate];
         fg_flow_scene = [device newBufferWithLength:256 + ((outW + 7) / 8) * ((outH + 7) / 8) * 16 options:MTLResourceStorageModePrivate];
-        fg_flow_bins = [device newBufferWithLength:18 * 256 * 4 options:MTLResourceStorageModePrivate];
-        fg_flow_around = [device newBufferWithLength:cells * 8 options:MTLResourceStorageModePrivate];
+        fg_flow_bins = [device newBufferWithLength:(18 * 256 + 4) * 4 options:MTLResourceStorageModePrivate];
+        fg_flow_around = [device newBufferWithLength:cells * 16 options:MTLResourceStorageModePrivate];
         ok = fg_flow_field && fg_flow_scene && fg_flow_bins && fg_flow_around;
         if (fg_flow_around) make_resident(fg_flow_around);
         if (fg_flow_field) make_resident(fg_flow_field);
@@ -141,7 +142,7 @@ static BOOL fg_flow_init(NSUInteger outW, NSUInteger outH, NSUInteger cells)
 // for a hard cut have nothing to do with the flow, so each runs in one of the flow's steps instead of after them: the same
 // work with four waits fewer. A step sets all it needs and may leave the argument table as it likes.
 static void fg_flow_encode(id<MTL4ComputeCommandEncoder> ce, id<MTL4ArgumentTable> at, id<MTLTexture> current, id<MTLTexture> previous,
-                           id<MTLTexture> motion, u64 scale, void (^const beside[FG_BESIDE])(void)) API_AVAILABLE(macos(26.0))
+                           id<MTLTexture> motion, u64 scale, BOOL layered, void (^const beside[FG_BESIDE])(void)) API_AVAILABLE(macos(26.0))
 {
 #define FLOW_SIZE(t) MTLSizeMake((t).width, (t).height, 1)
 #define FLOW_THEN(a, b) [ce barrierAfterEncoderStages:(a) beforeEncoderStages:(b) visibilityOptions:MTL4VisibilityOptionDevice]
@@ -188,10 +189,15 @@ static void fg_flow_encode(id<MTL4ComputeCommandEncoder> ce, id<MTL4ArgumentTabl
         }
         if (!which) {
             beside[1]();
-            [ce setComputePipelineState:fg_flow_histo];
+            [ce setComputePipelineState:layered ? fg_flow_histo_plain : fg_flow_histo];
             [at setTexture:fg_flow_level[0][1].gpuResourceID atIndex:0];
             [at setTexture:fg_flow_level[1][1].gpuResourceID atIndex:1];
             [at setAddress:fg_flow_bins.gpuAddress atIndex:0];
+            if (!layered) {
+                [at setTexture:motion.gpuResourceID atIndex:2];
+                [at setAddress:scale atIndex:1];
+                [at setAddress:fg_flow_scene.gpuAddress atIndex:2]; // fitted edge darkening from dim
+            }
             [ce dispatchThreads:FLOW_SIZE(fg_flow_level[0][1]) threadsPerThreadgroup:eight];
         }
         FLOW_THEN(MTLStageDispatch, MTLStageDispatch);

@@ -176,7 +176,7 @@ enum ConfigTitle {
         var parts = [sizes[output] ?? output.replacingOccurrences(of: "x", with: " × "),
                      mode == "quality" ? "Quality" : ["balanced", "58%"].contains(mode) ? "Balanced" : mode,
                      rays[value("RAYS", "0")] ?? "no rays"]
-        if switches["WINMAC_CONSOLE"] == "series-x" { parts.append("Series X") }
+        if switches["WINMAC_CONSOLE"] == "series-x" { parts.append(switches["WINMAC_PRO_LOOK"] == "1" ? "PS5 Pro look" : "Series X") }
         return parts.joined(separator: ", ")
     }
 }
@@ -246,6 +246,7 @@ enum ConfigMapping {
     static let machine: Set<String> = [
         "WINMAC_TITLE_PROFILE", "WINMAC_GAME_DIR", "WINMAC_WINE_ARM64", "WINMAC_ARM64_TRANSLATOR",
         "WINMAC_METAL_HITCH_MS", "WINMAC_GPU", "RAYS_PLUS", "BRIDGE_DIR", runtimeKey,
+        "WINMAC_SAVES_FOLDER", "WINMAC_CONFIG",
     ]
 
     /// The Wine runtime choice (Rosetta or native ARM64) depends on what this Mac has installed: kept on apply.
@@ -268,8 +269,8 @@ enum ConfigMapping {
     /// runtime and the player's controls stay as they are.
     static func apply(_ switches: [String: String], to current: Settings) -> Settings {
         var out = current
-        out.values = current.values.filter { personal.contains($0.key) || $0.key == runtimeKey }
-        out.extra = current.extra.filter { personal.contains($0.key) }
+        out.values = current.values.filter { !shareable($0.key) }
+        out.extra = current.extra.filter { !shareable($0.key) }
         var rest = switches.filter { shareable($0.key) }
 
         // The launcher runs FSR 4 through the temporal path: WINMAC_FSR4 and its mode become one Upscaler choice.
@@ -288,6 +289,12 @@ enum ConfigMapping {
 
         if let quality = rest.removeValue(forKey: renderQuality.id), !["balanced", "58%"].contains(quality) {
             out.values[renderQuality.id] = quality
+        }
+
+        // Series X with the PS5 Pro look is one Console profile choice. A Mac too small for it gets Series X.
+        if rest["WINMAC_CONSOLE"] == "series-x", rest["WINMAC_PRO_LOOK"] == "1" {
+            rest.removeValue(forKey: "WINMAC_PRO_LOOK")
+            if Settings.proLook { rest["WINMAC_CONSOLE"] = "ps5-pro" }
         }
 
         let options = Set(allOptions.map(\.id))
@@ -329,7 +336,8 @@ struct SavedConfig: Codable, Identifiable, Equatable {
     func apply(to current: Settings) -> Settings {
         var out = current
         out.values = values
-        out.extra = extra
+        // Folders, paths and other switches no shared config carries stay this Mac's.
+        out.extra = current.extra.filter { !ConfigMapping.shareable($0.key) }.merging(extra) { _, saved in saved }
         out.values[ConfigMapping.runtimeKey] = current.values[ConfigMapping.runtimeKey]
         return out
     }

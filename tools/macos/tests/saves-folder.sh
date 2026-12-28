@@ -92,4 +92,14 @@ mkdir -p "$work/locked"; chmod 500 "$work/locked"
 run set "$work/locked/x" >/dev/null 2>&1 && fail "set into an unwritable folder succeeded"
 [ "$(run path)" = "$folder" ] || fail "a failed set changed the folder"
 chmod 700 "$work/locked"
+
+# 8. A start stops when a chosen folder cannot be used; the command it prints goes back to the default folder.
+{ echo 'set -e'; sed -n '/^_config=/,/^fi$/p' "$repo/tools/macos/winmac.sh"; echo 'echo "${WINMAC_DATA_DIR:-prefix}"'; } > "$work/start.sh"
+start() { env -u WINMAC_DATA_DIR -u WINMAC_SAVES_FOLDER -u WINMAC_SUPPORT_DIR -u WINMAC_CONFIG ROOT="$root" sh "$work/start.sh" "$@"; }
+: > "$work/file"
+printf '%s\n' "$work/file/x" > "$support/saves-folder"
+start run >/dev/null 2>"$work/message" && fail "a start went on without the chosen folder"
+[ "$(start config 2>/dev/null)" = prefix ] || fail "a command other than run stopped"
+eval "$(sed -n 's/^If the folder is gone.*: rm /rm /p' "$work/message")"
+case "$(start run 2>/dev/null)" in *Saves) ;; *) fail "the printed command did not go back to the default folder" ;; esac
 echo "saves folder: ok"

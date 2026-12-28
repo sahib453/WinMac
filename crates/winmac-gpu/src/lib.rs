@@ -24,10 +24,10 @@ mod ambient;
 #[cfg(windows)]
 mod ambient_estimate;
 // Plain std, so its tests run everywhere.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod ambient_estimate_set;
 // Plain std, so its tests run everywhere.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod ambient_set;
 #[cfg(windows)]
 mod alias;
@@ -55,6 +55,9 @@ pub mod bvh;
 mod capture;
 #[cfg(any(windows, test))]
 mod caption;
+// mac: `WINMAC_CHARACTER_GRAPH`, off by default. Plain std, so its tests run everywhere.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod character_graph;
 
 /// The game window's base caption: the version, and the Git revision that `tools/macos/winmac.sh` passes in
 /// `WINMAC_REVISION`. Read at run time, not built in: a built-in revision made every commit rebuild and relink
@@ -139,6 +142,13 @@ mod flicker;
 #[cfg(any(windows, test))]
 mod placed_read;
 pub mod frame;
+// Texture memory unused for a while (`WINMAC_IDLE_TEXTURE_MEMORY`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod idle_memory;
+pub mod pause;
+// mac: `WINMAC_HAIR_ROWS=1`, off by default.
+#[cfg(windows)]
+mod hair_rows;
 mod hold;
 #[cfg(windows)]
 mod host;
@@ -166,6 +176,8 @@ pub(crate) mod metal;
 pub use metal::use_cache as use_metal_cache;
 #[cfg(any(windows, test))]
 mod metal_pass_samples;
+#[cfg(any(windows, test))]
+mod video_aspect;
 // Native non-macOS builds still exercise mip handles and their layouts, without the bridge.
 #[cfg(not(any(windows, target_os = "macos")))]
 mod metal {
@@ -179,6 +191,7 @@ pub mod mips;
 // mac: the settings menu's panel and what it changes while the title runs; plain std, so their tests run everywhere.
 pub mod live;
 pub mod advisor;
+pub mod stall;
 pub mod overlay;
 
 /// mac, diagnostics (`WINMAC_METAL_HITCH_STACKS`): has `dump` called while
@@ -204,7 +217,7 @@ mod physical_runs;
 #[cfg(any(windows, test))]
 mod ranges;
 // Plain std, so its tests run everywhere.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod ray_skip;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
@@ -235,6 +248,12 @@ pub mod pager;
 mod sampler;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod shader_cache;
+#[cfg(any(windows, target_os = "macos"))]
+mod legacy_mul;
+#[cfg(any(windows, target_os = "macos"))]
+mod light_limits;
+#[cfg(any(windows, target_os = "macos"))]
+mod lane_branches;
 
 /// Translation settings shared by a launch and its offline shader pass.
 #[cfg(any(windows, target_os = "macos"))]
@@ -249,6 +268,13 @@ mod shader_replace;
 /// Screen effects left out at the switches' request (the screen-effect rows).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod postfx;
+// `WINMAC_FULL_REFLECTIONS`; plain std, so its test runs everywhere.
+pub mod full_reflections;
+// `WINMAC_FULL_SUN_SHADOWS`; plain std, so its tests run everywhere.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod sun_shadows;
+// `WINMAC_PRO_LOOK`; plain std, so its tests run everywhere.
+pub mod pro_look;
 pub mod photo;
 // mac: native HDR10 output (`WINMAC_HDR=1`); its policy is plain std, so its tests run everywhere.
 pub mod hdr;
@@ -295,6 +321,9 @@ mod sync_census;
 mod switch;
 #[cfg(windows)]
 mod tdr;
+// Which of the title's threads macOS runs first (`WINMAC_THREAD_ORDER`); its rules are plain std, so their tests run
+// everywhere.
+pub mod thread_order;
 mod wait_probe;
 mod whole_changed;
 mod hot_pages;

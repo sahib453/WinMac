@@ -44,7 +44,7 @@
 //! shares its source's structure (`crate::rt`).
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -65,6 +65,16 @@ static LIVE: AtomicU64 = AtomicU64::new(0);
 /// records; a call's transforms).
 static BUFFER_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// Monotonic epoch bumped whenever a bottom-level structure is built or refitted,
+/// so static top-level hashing invalidates whenever any referenced bottom level changes.
+static NEXT_BLAS_EPOCH: AtomicU64 = AtomicU64::new(1);
+static TLAS_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn next_blas_epoch() -> u64 {
+    NEXT_BLAS_EPOCH.fetch_add(1, Ordering::Relaxed)
+}
+
 /// A Metal acceleration structure: released, once no list may still name it, when the last
 /// holder lets go.
 pub(crate) struct Object {
@@ -75,6 +85,8 @@ pub(crate) struct Object {
     pub(crate) size: u64,
     /// The list segment that builds it (or copies into it) has been handed to the GPU's queue.
     submitted: std::sync::atomic::AtomicBool,
+    /// Mutation epoch for static top-level build skipping.
+    mutated_epoch: AtomicU64,
 }
 
 impl Object {
@@ -83,7 +95,23 @@ impl Object {
         BYTES.fetch_add(size, Ordering::Relaxed);
         LIVE.fetch_add(1, Ordering::Relaxed);
         count(C_MADE, 1);
-        Some(Arc::new(Object { handle: made.handle, id: made.resource_id, size, submitted: std::sync::atomic::AtomicBool::new(false) }))
+        Some(Arc::new(Object {
+            handle: made.handle,
+            id: made.resource_id,
+            size,
+            submitted: std::sync::atomic::AtomicBool::new(false),
+            mutated_epoch: AtomicU64::new(next_blas_epoch()),
+        }))
+    }
+
+    #[inline]
+    fn epoch(&self) -> u64 {
+        self.mutated_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn bump_epoch(&self) {
+        self.mutated_epoch.store(next_blas_epoch(), Ordering::Release);
     }
 }
 
@@ -130,35 +158,62 @@ impl Drop for Buffer {
     }
 }
 
-/// `Runs`: free runs of a range of bytes, taken first fit: offset to length, none
-/// touching another.
-struct Runs(BTreeMap<u64, u64>);
+/// `Runs`: free runs of a range of bytes, indexed by both offset (for O(log N)
+/// neighbor coalescing on release) and `(len, offset)` (for O(log N) best-fit
+/// allocation, packing small copies together instead of splitting large runs).
+struct Runs {
+    by_offset: BTreeMap<u64, u64>,
+    by_size: BTreeSet<(u64, u64)>,
+}
 
 impl Runs {
-    /// The first free run of `len` bytes.
+    fn new(size: u64) -> Self {
+        let mut by_offset = BTreeMap::new();
+        let mut by_size = BTreeSet::new();
+        if size > 0 {
+            by_offset.insert(0, size);
+            by_size.insert((size, 0));
+        }
+        Self { by_offset, by_size }
+    }
+
+    /// The smallest free run of at least `len` bytes (lowest offset on ties).
     fn take(&mut self, len: u64) -> Option<u64> {
-        let (&at, &free) = self.0.iter().find(|e| *e.1 >= len)?;
-        self.0.remove(&at);
+        if len == 0 {
+            return None;
+        }
+        let &(free, at) = self.by_size.range((len, 0)..).next()?;
+        self.by_size.remove(&(free, at));
+        self.by_offset.remove(&at);
         if free > len {
-            self.0.insert(at + len, free - len);
+            let rem_at = at + len;
+            let rem_len = free - len;
+            self.by_offset.insert(rem_at, rem_len);
+            self.by_size.insert((rem_len, rem_at));
         }
         Some(at)
     }
 
     /// `len` bytes at `at` free again, joined with the free runs beside them.
     fn give(&mut self, at: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
         let (mut from, mut n) = (at, len);
-        if let Some((&before, &l)) = self.0.range(..at).next_back()
+        if let Some((&before, &l)) = self.by_offset.range(..at).next_back()
             && before + l == at
         {
-            self.0.remove(&before);
+            self.by_offset.remove(&before);
+            self.by_size.remove(&(l, before));
             from = before;
             n += l;
         }
-        if let Some(l) = self.0.remove(&(at + len)) {
+        if let Some(l) = self.by_offset.remove(&(at + len)) {
+            self.by_size.remove(&(l, at + len));
             n += l;
         }
-        self.0.insert(from, n);
+        self.by_offset.insert(from, n);
+        self.by_size.insert((n, from));
     }
 }
 
@@ -283,7 +338,7 @@ fn pool() -> Option<&'static Pool> {
                 buffer: super::pages::Ours::new(size as usize)?,
                 counts: super::pages::Ours::new(1 << 16)?,
                 size,
-                state: Mutex::new(PoolState { free: Runs(BTreeMap::from([(0, size)])), used: 0, most: 0, copies: 0, triangles: 0, refused: 0 }),
+                state: Mutex::new(PoolState { free: Runs::new(size), used: 0, most: 0, copies: 0, triangles: 0, refused: 0 }),
             })
         })();
         match &made {
@@ -330,17 +385,27 @@ fn write_copy(pool: &Pool, stream: &mut Stream, p: &Placed, unmapped: Handle) ->
     let geometries = p.words.len() as u64;
     let header = 4 * (geometries + 2);
     let len = (header + 36 * p.triangles).next_multiple_of(16);
-    let at = {
+    let try_take = || {
         let mut s = pool.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(at) = s.free.take(len) else {
-            s.refused += 1;
-            return None;
-        };
+        let at = s.free.take(len)?;
         s.used += len;
         s.most = s.most.max(s.used);
         s.copies += 1;
         s.triangles += p.triangles;
-        at
+        Some(at)
+    };
+    let at = match try_take() {
+        Some(at) => at,
+        None => {
+            // Release pool.state before settle() to preserve RESTING -> Pool.state lock order.
+            settle();
+            let Some(at) = try_take() else {
+                let mut s = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                s.refused += 1;
+                return None;
+            };
+            at
+        }
     };
     let range = Arc::new(Range { at, len, triangles: p.triangles, stale: std::sync::atomic::AtomicBool::new(false) });
     let mut head = Vec::with_capacity(geometries as usize + 2);
@@ -403,6 +468,8 @@ pub(crate) struct Built {
     places: Option<Arc<Places>>,
     /// A bottom level built to allow compaction: where its compacted size is written.
     compacted: Option<Arc<SizeSlot>>,
+    /// Content hash of the last top-level build when `WINMAC_METAL_RT_SKIP_STATIC_TLAS=1`.
+    tlas_hash: Option<[u8; 32]>,
 }
 
 /// Where the instance array begins in a top level's own buffer of `capacity` instances
@@ -686,9 +753,48 @@ pub(crate) fn released(at: usize, len: usize) {
     FREED[4].fetch_add(ended, Ordering::Relaxed);
 }
 
+/// Consecutive build or rehydrate calls coalesced on one command list under
+/// `WINMAC_METAL_RT_COALESCE_CALLS=1`.
+#[derive(Default)]
+pub(crate) struct PendingRtBatch {
+    jobs: Vec<Job>,
+    asks: Vec<(u64, u64)>,
+    rehydrate: bool,
+    calls: u64,
+}
+
+impl PendingRtBatch {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.jobs.is_empty() && self.asks.is_empty()
+    }
+
+    pub(crate) fn mode_differs(&self, rehydrate: bool) -> bool {
+        !self.is_empty() && self.rehydrate != rehydrate
+    }
+
+    pub(crate) fn push(&mut self, jobs: Vec<Job>, rehydrate: bool, asks: Vec<(u64, u64)>) {
+        if self.is_empty() {
+            self.rehydrate = rehydrate;
+        }
+        self.jobs.extend(jobs);
+        self.asks.extend(asks);
+        self.calls += 1;
+    }
+
+    pub(crate) fn take(&mut self) -> Self {
+        std::mem::take(self)
+    }
+}
+
+/// `[calls_merged, flushes]` recorded under `WINMAC_METAL_RT_COALESCE_CALLS=1`.
+static COALESCED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// The title copied the structure named `source` to `dest`: both name one Metal structure
 /// from here on, until either is built at again.
 pub(crate) fn copied(list: usize, dest: u64, source: u64, compact: bool) {
+    if crate::mac_switches::metal_rt_coalesce_calls() {
+        crate::list::metal::flush_rt(list as crate::object::This);
+    }
     // Stage 3 (`WINMAC_METAL_RT_COPY`): a bottom level's copy is a structure of its own.
     if copy_on()
         && let Some(m) = super::metal()
@@ -741,6 +847,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, compact: bool) {
                         updates: from.updates,
                         places: from.places.clone(),
                         compacted: from.compacted.clone(),
+                        tlas_hash: None,
                     })
                 };
                 if !from.shared {
@@ -817,6 +924,11 @@ fn top_refits() -> u32 {
     if test_switch(16) { 4 } else { crate::mac_switches::metal_rt_top_refit() }
 }
 
+/// New instances reuse old slots, which slows the rays until the next full build. Rebuild when that adds up to `limit`.
+fn needs_rebuild(debt: u32, limit: u32) -> bool {
+    limit > 0 && debt >= limit
+}
+
 /// The places the top level at `dest` is built with for `n` instances under [`top_refits`]: some room, so that a few more or
 /// fewer keep the count, which a refit may not change, and the room it stands with while that fits.
 fn top_room(dest: u64, n: usize) -> usize {
@@ -837,6 +949,9 @@ pub(crate) struct Places {
     now: Vec<[f32; 3]>,
     /// The places nobody has.
     free: Vec<u32>,
+    /// New instances since the last full build, and that count summed over every refit since.
+    added: u32,
+    debt: u32,
 }
 
 type Placed3 = (u64, [f32; 3], u32);
@@ -871,9 +986,12 @@ fn lay_out(then: Option<(&Places, u32)>, instances: &[[u32; 16]], room: usize) -
         Some((then, _)) if then.now.len() != room => 1,
         None => 1,
         // (By size, so that the large ones, built in one frame when the title jumps, are not due in one frame again.)
-        Some((_, refits)) if refits >= top_refits() + (room as u32 >> 9) % 4 => 3,
+        Some((then, refits)) if refits >= top_refits() + (room as u32 >> 9) % 4 || needs_rebuild(then.debt, crate::mac_switches::metal_rt_top_refit_new()) => 3,
         Some((then, refits)) => match keep_places(then, &mut list, room) {
-            Some((now, free)) => return (Places { list, now, free }, Ok(refits + 1)),
+            Some((now, free, new)) => {
+                let added = then.added.saturating_add(new);
+                return (Places { list, now, free, added, debt: then.debt.saturating_add(added) }, Ok(refits + 1));
+            }
             None => 2,
         },
     };
@@ -887,7 +1005,42 @@ fn lay_out(then: Option<(&Places, u32)>, instances: &[[u32; 16]], room: usize) -
     for k in n..room {
         now.push(if n > 0 { now[(k - n) * n / (room - n)] } else { [0.0; 3] });
     }
-    (Places { list, now, free: (n as u32..room as u32).collect() }, Err(why))
+    (Places { list, now, free: (n as u32..room as u32).collect(), added: 0, debt: 0 }, Err(why))
+}
+
+#[cfg(test)]
+mod places_tests {
+    use super::*;
+
+    fn at(level: u32, x: f32) -> [u32; 16] {
+        let mut d = [0u32; 16];
+        (d[0], d[5], d[10], d[3]) = (1f32.to_bits(), 1f32.to_bits(), 1f32.to_bits(), x.to_bits());
+        (d[12], d[14]) = (0xFF << 24, level);
+        d
+    }
+
+    #[test]
+    fn moving_is_free_but_new_instances_count() {
+        let mut list: Vec<_> = (0..40).map(|i| at(0x1000 + i, 20.0 * i as f32)).collect();
+        let (p, how) = lay_out(None, &list, 64);
+        assert_eq!((how, p.added, p.debt), (Err(1), 0, 0));
+        // The switch is off in tests, so call keep_places directly.
+        for d in &mut list {
+            d[3] = (f32::from_bits(d[3]) + 0.4).to_bits();
+        }
+        let seen = |l: &[[u32; 16]]| l.iter().map(|d| (u64::from(d[14]), [f32::from_bits(d[3]), 0.0, 0.0], 0)).collect::<Vec<Placed3>>();
+        let mut moved = seen(&list);
+        assert_eq!(keep_places(&p, &mut moved, 64).map(|k| k.2), Some(0), "only moved");
+        list[7] = at(0x9000, 5.0);
+        let mut one = seen(&list);
+        assert_eq!(keep_places(&p, &mut one, 64).map(|k| k.2), Some(1), "one new instance");
+    }
+
+    #[test]
+    fn rebuilds_at_the_limit() {
+        assert!(!needs_rebuild(u32::MAX, 0), "0 is off");
+        assert!(!needs_rebuild(63, 64) && needs_rebuild(64, 64));
+    }
 }
 
 /// A hash for keys that are addresses and small numbers, made tens of thousands of times a frame.
@@ -947,8 +1100,8 @@ impl<K: std::hash::Hash + Eq> Chains<K> {
     }
 }
 
-/// [`lay_out`] for a refit: fills in the places of `list`; every place's position now, and the free ones. None: too much is new.
-fn keep_places(then: &Places, list: &mut [Placed3], room: usize) -> Option<(Vec<[f32; 3]>, Vec<u32>)> {
+/// [`lay_out`] for a refit: fills in the places of `list`; every place's position now, the free ones, and how many are new. None: too much is new.
+fn keep_places(then: &Places, list: &mut [Placed3], room: usize) -> Option<(Vec<[f32; 3]>, Vec<u32>, u32)> {
     let old = &then.list;
     let had = |k: &usize| old[*k].2 != NONE;
     // Positions are the camera's: all that stands still moves by the same each frame. That is the middle of how far those
@@ -1000,7 +1153,8 @@ fn keep_places(then: &Places, list: &mut [Placed3], room: usize) -> Option<(Vec<
     }
     let mut free = then.free.clone();
     free.extend((0..old.len()).filter(|k| had(k) && !taken[*k]).map(|k| old[k].2));
-    TOP_REFITS[4].fetch_add(new.len() as u64, Ordering::Relaxed);
+    let added = new.len() as u32;
+    TOP_REFITS[4].fetch_add(u64::from(added), Ordering::Relaxed);
     for i in new {
         let near = (0..free.len()).min_by(|&a, &b| apart(&now[free[a] as usize], &list[i].1).total_cmp(&apart(&now[free[b] as usize], &list[i].1)))?;
         list[i].2 = free.swap_remove(near);
@@ -1008,7 +1162,7 @@ fn keep_places(then: &Places, list: &mut [Placed3], room: usize) -> Option<(Vec<
     for e in list.iter().filter(|e| e.2 != NONE) {
         now[e.2 as usize] = e.1;
     }
-    Some((now, free))
+    Some((now, free, added))
 }
 
 /// The title's index of an instance, 16 bits, goes into the top bytes of its ID and its contribution, both 24 bits:
@@ -1097,7 +1251,7 @@ const SIZES_BYTES: u64 = 1 << 20;
 
 fn sizes() -> Option<&'static Sizes> {
     static MADE: OnceLock<Option<Sizes>> = OnceLock::new();
-    MADE.get_or_init(|| Some(Sizes { buffer: super::pages::Ours::new(SIZES_BYTES as usize)?, free: Mutex::new(Runs(BTreeMap::from([(0, SIZES_BYTES)]))) }))
+    MADE.get_or_init(|| Some(Sizes { buffer: super::pages::Ours::new(SIZES_BYTES as usize)?, free: Mutex::new(Runs::new(SIZES_BYTES)) }))
         .as_ref()
 }
 
@@ -1172,6 +1326,7 @@ pub(crate) fn copy_into(m: &Metal, stream: &mut Stream, dest: u64, source: u64, 
         updates: from.updates,
         places: from.places.clone(),
         compacted: None,
+        tlas_hash: None,
     });
     let displaced = {
         let mut m = map();
@@ -1553,8 +1708,23 @@ fn place(
 /// stands in the list. `rehydrate`: the jobs are a rehydrate call's.
 /// `asks` (`WINMAC_METAL_RT=only`): the title's asks for a compacted size, (the structure's name,
 /// The title address of the qword to answer).
+pub(crate) fn flush_batch(m: &Metal, stream: &mut Stream, batch: PendingRtBatch) -> (Vec<Kept>, Vec<u64>) {
+    COALESCED[0].fetch_add(batch.calls, Ordering::Relaxed);
+    COALESCED[1].fetch_add(1, Ordering::Relaxed);
+    let mut kept = record_jobs(m, stream, batch.jobs, batch.rehydrate);
+    let mut written = Vec::new();
+    kept.extend(answer(stream, &batch.asks, &mut written));
+    (kept, written)
+}
+
 pub(crate) fn record(list: usize, jobs: Vec<Job>, rehydrate: bool, asks: Vec<(u64, u64)>) {
     if jobs.is_empty() && asks.is_empty() {
+        return;
+    }
+    if crate::mac_switches::metal_rt_coalesce_calls() {
+        if !crate::list::metal::enqueue_rt(list as crate::object::This, jobs, rehydrate, asks) {
+            count(C_NO_LIST, 1);
+        }
         return;
     }
     let Some(m) = super::metal() else { return };
@@ -1943,6 +2113,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
                 updates: 0,
                 places: None,
                 compacted: None,
+                tlas_hash: None,
             });
             pending.push((job.dest, Some(built)));
             continue;
@@ -1952,9 +2123,31 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
         // enough, as the console builds in place; else a new one, and the old one goes when
         // nothing names it.
         let ordered = job.top && (crate::mac_switches::metal_rt_ordered() || test_switch(32));
+        let room = if top_refits() == 0 { job.instances.len() } else { desc.count as usize };
         let standing = structure(job.dest)
             .filter(|s| s.top == job.top && !s.empty && !s.shared && s.usage == desc.usage && s.object.size >= desc.size)
-            .filter(|s| !ordered || s.side.as_ref().is_some_and(|(_, capacity)| *capacity as u64 >= desc.count));
+            .filter(|s| !ordered || s.side.as_ref().is_some_and(|(_, capacity)| *capacity >= room));
+        let tlas_hash = if job.top && crate::mac_switches::metal_rt_skip_static_tlas() && !crate::mac_switches::metal_rt_view() {
+            let map = map_read();
+            let hash = hash_tlas_inputs(desc.usage, &job.instances, |at| {
+                map.get(&at)
+                    .filter(|b| !b.top && !b.empty)
+                    .map(|b| (b.object.handle, b.object.epoch(), b.positions.as_ref().map_or(NONE, |r| r.at as u32)))
+            });
+            drop(map);
+            if let Some(ref s) = standing
+                && s.tlas_hash == Some(hash)
+                && s.members == room as u64
+                && ((ordered && s.side.is_some()) || (!ordered && s.data.is_some()))
+            {
+                TLAS_SKIPS.fetch_add(1, Ordering::Relaxed);
+                kept.push(Kept::Built(s.clone()));
+                continue;
+            }
+            Some(hash)
+        } else {
+            None
+        };
         let mut side = standing.as_ref().and_then(|s| s.side.clone()).filter(|_| ordered);
         // Stage 3: an update where the structure stands, built to be refitted, of the same geometries.
         let shape: Vec<_> = words.iter().map(layout).collect();
@@ -1994,7 +2187,6 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             },
         };
         let built = if job.top {
-            let room = if top_refits() == 0 { job.instances.len() } else { desc.count as usize };
             let laid = (top_refits() > 0).then(|| lay_out(stood.as_ref().filter(|_| !rehydrate).map(|(p, n)| (&**p, *n)), &job.instances, room));
             let refits = laid.as_ref().and_then(|l| l.1.ok());
             let Some((data, holds, view, ranges)) = instances(m, &job, room, &object, stand, laid.as_ref().map(|l| &l.0)) else {
@@ -2028,7 +2220,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
                 object, top: true, empty: false, shared: false, usage: desc.usage,
                 data: Some(data), holds, members: n, positions: None, ranges, side,
                 shape: Vec::new(), sizes: [desc.size, desc.scratch, desc.refit_scratch],
-                updates: refits.unwrap_or(0), places: laid.map(|l| Arc::new(l.0)), compacted: None,
+                updates: refits.unwrap_or(0), places: laid.map(|l| Arc::new(l.0)), compacted: None, tlas_hash,
             });
             if let Some(view) = view {
                 stream.rt_view(built.object.handle, None, VIEW_SIZE, view);
@@ -2047,6 +2239,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             } else {
                 stream.build_bottom(object.handle, desc.usage, desc.scratch, unmapped, &words);
             }
+            object.bump_epoch();
             for (operand, at, len) in fixes {
                 stream.fix_place(operand, operand + 1, at, len);
             }
@@ -2060,7 +2253,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             let compacted = compacted.or_else(|| standing_slot.clone().filter(|_| refit));
             count(C_BOTTOMS, 1);
             count(C_TRIANGLES, triangles);
-            Arc::new(Built { object, top: false, empty: false, shared: false, usage: desc.usage, data: None, holds: Vec::new(), members: triangles, positions: copy, ranges: Vec::new(), side: None, shape, sizes: [desc.size, desc.scratch, desc.refit_scratch], updates, places: None, compacted })
+            Arc::new(Built { object, top: false, empty: false, shared: false, usage: desc.usage, data: None, holds: Vec::new(), members: triangles, positions: copy, ranges: Vec::new(), side: None, shape, sizes: [desc.size, desc.scratch, desc.refit_scratch], updates, places: None, compacted, tlas_hash: None })
         };
         if rehydrate {
             count(C_REHYDRATES, 1);
@@ -2110,6 +2303,34 @@ struct Record {
     bottom: u64,
 }
 const _: () = assert!(size_of::<Record>() == 72);
+
+/// Hashes all inputs that determine a top-level acceleration structure build:
+/// usage flags, instance count, every instance descriptor word, and each
+/// referenced bottom-level's `(handle, mutation_epoch, positions_offset)`.
+fn hash_tlas_inputs(
+    usage: u64,
+    instances: &[[u32; 16]],
+    mut lookup: impl FnMut(u64) -> Option<(Handle, u64, u32)>,
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(&usage.to_le_bytes());
+    h.update(&(instances.len() as u64).to_le_bytes());
+    for d in instances {
+        for w in d {
+            h.update(&w.to_le_bytes());
+        }
+        let bottom = u64::from(d[14]) | (u64::from(d[15]) << 32);
+        let (handle, epoch, pos_at) = if bottom == 0 {
+            (0u64, 0u64, NONE)
+        } else {
+            lookup(bottom).unwrap_or((0, 0, NONE))
+        };
+        h.update(&handle.to_le_bytes());
+        h.update(&epoch.to_le_bytes());
+        h.update(&pos_at.to_le_bytes());
+    }
+    *h.finalize().as_bytes()
+}
 
 /// The buffer of the top level `job` describes, built into `top`: the header, the count, the
 /// contributions and the records, each instance's bottom level looked up in the table as it
@@ -2593,6 +2814,16 @@ pub(crate) fn tick() {
             f[0], f[1], f[2], f[3], f[4], f[5], map_read().len()
         );
     }
+    if crate::mac_switches::metal_rt_skip_static_tlas() {
+        tracing::info!("metal rt: static top-level skips (WINMAC_METAL_RT_SKIP_STATIC_TLAS): {}", TLAS_SKIPS.load(Ordering::Relaxed));
+    }
+    if crate::mac_switches::metal_rt_coalesce_calls() {
+        tracing::info!(
+            "metal rt: coalesced calls (WINMAC_METAL_RT_COALESCE_CALLS): {} calls merged into {} flushes",
+            COALESCED[0].load(Ordering::Relaxed),
+            COALESCED[1].load(Ordering::Relaxed)
+        );
+    }
     let pre: [u64; 3] = std::array::from_fn(|i| crate::rt::PREBUILT[i].load(Ordering::Relaxed));
     if crate::mac_switches::metal_rt_only() {
         let a: [u64; 3] = std::array::from_fn(|i| ASKS[i].load(Ordering::Relaxed));
@@ -2858,5 +3089,195 @@ mod tests {
             assert_eq!(decoded_bytes(&make(57, 6, 90)), pos_bytes);
             assert_eq!(decoded_bytes(&make(42, 6, 90)), pos_bytes);
         }
+    }
+
+    fn assert_runs_invariant(runs: &Runs, total: u64) {
+        assert_eq!(runs.by_offset.len(), runs.by_size.len());
+        let mut prev_end: Option<u64> = None;
+        for (&at, &len) in &runs.by_offset {
+            assert!(len > 0);
+            assert!(at + len <= total);
+            assert!(runs.by_size.contains(&(len, at)));
+            if let Some(end) = prev_end {
+                assert!(end < at, "runs overlap or failed to coalesce: {end} vs {at}");
+            }
+            prev_end = Some(at + len);
+        }
+    }
+
+    #[test]
+    fn runs_best_fit_picks_smallest_fitting_hole() {
+        let mut runs = Runs::new(1024);
+        let a = runs.take(128).unwrap();
+        let b = runs.take(16).unwrap();
+        let c = runs.take(64).unwrap();
+        let d = runs.take(16).unwrap();
+        let e = runs.take(256).unwrap();
+        let _f = runs.take(16).unwrap();
+        assert_eq!((a, b, c, d, e), (0, 128, 144, 208, 224));
+
+        // Leave three isolated holes: 128 @ 0, 64 @ 144, 256 @ 224 (plus tail).
+        runs.give(a, 128);
+        runs.give(c, 64);
+        runs.give(e, 256);
+        assert_runs_invariant(&runs, 1024);
+
+        // Request 48 bytes -> must select the 64-byte hole @ 144, leaving 128 and 256 intact.
+        assert_eq!(runs.take(48), Some(144));
+        assert_eq!(runs.by_offset.get(&0), Some(&128));
+        assert_eq!(runs.by_offset.get(&224), Some(&256));
+        assert_eq!(runs.by_offset.get(&192), Some(&16));
+        assert_runs_invariant(&runs, 1024);
+    }
+
+    #[test]
+    fn runs_coalesces_left_right_and_both_neighbors() {
+        let mut runs = Runs::new(512);
+        let a = runs.take(128).unwrap();
+        let b = runs.take(128).unwrap();
+        let c = runs.take(128).unwrap();
+        let d = runs.take(128).unwrap();
+        assert_eq!(runs.take(1), None);
+
+        // Free left and right, then middle (both-neighbor coalesce).
+        runs.give(a, 128);
+        runs.give(c, 128);
+        assert_eq!(runs.by_offset.len(), 2);
+        runs.give(b, 128);
+        assert_eq!(runs.by_offset.len(), 1);
+        assert_eq!(runs.by_offset.get(&0), Some(&384));
+        assert_runs_invariant(&runs, 512);
+
+        // Free rightmost (left-neighbor coalesce) -> single full run.
+        runs.give(d, 128);
+        assert_eq!(runs.by_offset.len(), 1);
+        assert_eq!(runs.by_size.len(), 1);
+        assert_eq!(runs.by_offset.get(&0), Some(&512));
+        assert_eq!(runs.by_size.iter().next(), Some(&(512, 0)));
+    }
+
+    #[test]
+    fn runs_churn_preserves_dual_index_invariant() {
+        let total = 16 * 1024;
+        let mut runs = Runs::new(total);
+        let mut live: Vec<(u64, u64)> = Vec::new();
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..1000 {
+            let r = next();
+            if live.is_empty() || (r & 1 == 0 && live.len() < 64) {
+                let len = (((r >> 8) % 64) + 1) * 16;
+                if let Some(at) = runs.take(len) {
+                    live.push((at, len));
+                }
+            } else {
+                let idx = (r >> 8) as usize % live.len();
+                let (at, len) = live.swap_remove(idx);
+                runs.give(at, len);
+            }
+            assert_runs_invariant(&runs, total);
+        }
+        for (at, len) in live {
+            runs.give(at, len);
+        }
+        assert_eq!(runs.by_offset.len(), 1);
+        assert_eq!(runs.by_size.len(), 1);
+        assert_eq!(runs.by_offset.get(&0), Some(&total));
+    }
+
+    fn sample_instance(bottom: u64) -> [u32; 16] {
+        let mut d = [0u32; 16];
+        d[0] = 1.0f32.to_bits();
+        d[5] = 1.0f32.to_bits();
+        d[10] = 1.0f32.to_bits();
+        d[12] = 0xFF00_0001;
+        d[13] = 0x0000_0003;
+        d[14] = bottom as u32;
+        d[15] = (bottom >> 32) as u32;
+        d
+    }
+
+    #[test]
+    fn tlas_hash_is_deterministic_for_identical_inputs() {
+        let insts = [sample_instance(0x1000), sample_instance(0x2000)];
+        let lookup = |va| match va {
+            0x1000 => Some((11, 1, 64)),
+            0x2000 => Some((22, 2, 128)),
+            _ => None,
+        };
+        assert_eq!(hash_tlas_inputs(0, &insts, lookup), hash_tlas_inputs(0, &insts, lookup));
+    }
+
+    #[test]
+    fn tlas_hash_changes_on_instance_transform_mask_or_contribution() {
+        let base = [sample_instance(0x1000)];
+        let lookup = |_| Some((11, 1, 64));
+        let h0 = hash_tlas_inputs(0, &base, lookup);
+
+        let mut moved = base;
+        moved[0][3] = 4.0f32.to_bits();
+        assert_ne!(h0, hash_tlas_inputs(0, &moved, lookup));
+
+        let mut remasked = base;
+        remasked[0][12] = 0x7F00_0001;
+        assert_ne!(h0, hash_tlas_inputs(0, &remasked, lookup));
+
+        let mut contrib = base;
+        contrib[0][13] = 0x0000_0004;
+        assert_ne!(h0, hash_tlas_inputs(0, &contrib, lookup));
+    }
+
+    #[test]
+    fn tlas_hash_changes_on_blas_epoch_or_positions_change() {
+        let insts = [sample_instance(0x1000)];
+        let h0 = hash_tlas_inputs(0, &insts, |_| Some((11, 1, 64)));
+        let h_epoch = hash_tlas_inputs(0, &insts, |_| Some((11, 2, 64)));
+        let h_pos = hash_tlas_inputs(0, &insts, |_| Some((11, 1, 128)));
+        assert_ne!(h0, h_epoch);
+        assert_ne!(h0, h_pos);
+    }
+
+    #[test]
+    fn tlas_hash_changes_on_usage_or_resolved_state_change() {
+        let insts = [sample_instance(0x1000)];
+        let h_unbuilt = hash_tlas_inputs(0, &insts, |_| None);
+        let h_built = hash_tlas_inputs(0, &insts, |_| Some((11, 1, NONE)));
+        let h_usage = hash_tlas_inputs(2, &insts, |_| Some((11, 1, NONE)));
+        assert_ne!(h_unbuilt, h_built);
+        assert_ne!(h_built, h_usage);
+    }
+
+    fn dummy_job(dest: u64) -> Job {
+        Job { dest, top: false, flags: 0, count: 0, geometries: Vec::new(), instances: Vec::new() }
+    }
+
+    #[test]
+    fn pending_rt_batch_merges_detects_mode_switch_and_takes() {
+        let mut batch = PendingRtBatch::default();
+        assert!(batch.is_empty());
+        assert!(!batch.mode_differs(false));
+        assert!(!batch.mode_differs(true));
+
+        batch.push(vec![dummy_job(0x1000)], false, vec![(0x1000, 0x2000)]);
+        assert!(!batch.is_empty());
+        assert!(!batch.mode_differs(false));
+        assert!(batch.mode_differs(true));
+
+        batch.push(vec![dummy_job(0x3000), dummy_job(0x4000)], false, Vec::new());
+        assert_eq!(batch.jobs.len(), 3);
+        assert_eq!(batch.asks.len(), 1);
+        assert_eq!(batch.calls, 2);
+        assert!(!batch.rehydrate);
+
+        let taken = batch.take();
+        assert!(batch.is_empty());
+        assert_eq!(batch.calls, 0);
+        assert_eq!(taken.jobs.len(), 3);
+        assert_eq!(taken.calls, 2);
     }
 }

@@ -80,16 +80,16 @@ int main(void) {
         }
         id<MTLBuffer> cache = nil;
         if (cached) {
-            cache = [dev newBufferWithLength:160*90*sizeof(float) options:MTLResourceStorageModePrivate];
+            cache = [dev newBufferWithLength:160*90*4*sizeof(float) options:MTLResourceStorageModePrivate];
             if (!cache) return 1;
         }
-        id<MTLBuffer> cells = [dev newBufferWithLength:(2*CELLS+2)*16 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> cells = [dev newBufferWithLength:(2*CELLS+2+2*144)*16 options:MTLResourceStorageModeShared];
         id<MTLBuffer> points = [dev newBufferWithLength:POINT_FLOATS*4 options:MTLResourceStorageModeShared];
         id<MTLTexture> depth = texture(dev, MTLPixelFormatR32Float);
         id<MTLTexture> light = texture(dev, MTLPixelFormatR32Uint);
         if (!cells || !points || !depth || !light || !queue) return 1;
         // AmbientSet, with integer image dimensions in words 7 and 8.
-        float s[29] = {1, 1, 0.6f, 0.1f, 0.58f, [16]=0.2f, 1.2f, 0.2f, 2.5f};
+        float s[30] = {1, 1, 0.6f, 0.1f, 0.58f, [16]=0.2f, 1.2f, 0.2f, 2.5f};
         if (occlusion) s[4] = 0.45f; // Default tan_y in ambient_set::shade.
         memcpy(s+7, (uint32_t[]){W, H}, 8);
         static float z[W*H], reference[POINT_FLOATS];
@@ -102,6 +102,7 @@ int main(void) {
                 z[i] = scene == 4 ? 0 : scene == 3 ? 0.1f / (2 + (i%W)/800.0f + ((i%W)/18%2)*0.17f + ((i/W)/30%2)*0.23f)
                      : scene == 0 ? 0.1f : (i%9 ? 0.1f / (1+i%71) : 0);
             [depth replaceRegion:MTLRegionMake2D(0,0,W,H) mipmapLevel:0 withBytes:z bytesPerRow:W*4];
+            memset(data, 0, cells.length);
             for (int i = 0; i < CELLS; i++) {
                 for (int j = 0; j < 3; j++) {
                     float v = ((i*7919+j*193)%509)/127.0f;
@@ -112,6 +113,27 @@ int main(void) {
                 p[3] = p[2]*p[2];
                 p[0] = p[2]*(i%64-32)/32;
                 p[1] = p[2]*(18-i/64)/32;
+            }
+            // Populate the 16x9 coarse fallback cells (matching ambient_place) so
+            // best_err > 0.15f exercises non-zero coarse lighting instead of reading past cells.
+            for (int by = 0; by < 9; by++) for (int bx = 0; bx < 16; bx++) {
+                int bi = by * 16 + bx;
+                float ls[3] = {0}, rx = 0, ry = 0, lz = 0, ws = 0, wm = 0;
+                for (int dy = 0; dy < 4; dy++) for (int dx = 0; dx < 4; dx++) {
+                    int ci = (by * 4 + dy) * 64 + (bx * 4 + dx);
+                    const float *cl = data + ci * 4, *cp = data + (CELLS + 1 + ci) * 4;
+                    float lw = 0.2126f * cl[0] + 0.7152f * cl[1] + 0.0722f * cl[2] + 1e-3f;
+                    for (int j = 0; j < 3; j++) ls[j] += lw * cl[j];
+                    float cz = fmaxf(cp[2], 1e-4f);
+                    rx += lw * (cp[0] / cz); ry += lw * (cp[1] / cz);
+                    lz += lw * logf(cz); ws += lw; wm = fmaxf(wm, lw);
+                }
+                float iw = 1.0f / fmaxf(ws, 1e-6f), bz = expf(lz * iw);
+                float eff = fminf(fmaxf(ws / fmaxf(wm, 1e-6f), 1.0f), 16.0f);
+                float *cl_out = data + (2 * CELLS + 2 + bi) * 4;
+                float *cp_out = data + (2 * CELLS + 2 + 144 + bi) * 4;
+                cl_out[0] = ls[0] * iw; cl_out[1] = ls[1] * iw; cl_out[2] = ls[2] * iw; cl_out[3] = 1.0f;
+                cp_out[0] = (rx * iw) * bz; cp_out[1] = (ry * iw) * bz; cp_out[2] = bz; cp_out[3] = eff * bz * bz;
             }
             double times[2][SAMPLES], shade[2][SAMPLES], maxError = 0;
             for (int j = -1; j < SAMPLES; j++) for (int k = 0; k < 2; k++) @autoreleasepool {

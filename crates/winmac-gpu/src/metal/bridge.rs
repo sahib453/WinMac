@@ -21,7 +21,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 43;
+pub(crate) const ABI: u64 = 44;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -60,7 +60,8 @@ pub(crate) enum Call {
     HostMemory = 29,
     HdrDisplay = 30,
     MemoryWritable = 31,
-    ModUi = 32,
+    ReleaseBatch = 32,
+    ModUi = 33,
 }
 
 /// Entry 26 (`archive_stats`): binary archive and Metal 4 / Metal 3 compiler summary.
@@ -212,7 +213,8 @@ pub(crate) struct MemoryArgs {
 /// `placed`'s: the title's alias pool as a placement heap
 /// (`super::poolheap`). `op` 0: the size and alignment a private texture of
 /// the description takes in a heap; 1: a placement heap of `size` bytes; 2:
-/// a texture of the description in `heap` at `offset`.
+/// a texture of the description in `heap` at `offset`; 3 to 7: `super::direct`'s
+/// (`tools/metal/bridge/direct-textures.h` says what the fields hold).
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
 pub(crate) struct PlacedArgs {
@@ -288,10 +290,16 @@ pub(crate) struct ViewArgs {
     pub(crate) slice: u64,
     pub(crate) slices: u64,
     pub(crate) swizzle: u64,
+    /// In: [`VIEW_ID_ONLY`] or 0. Out: 1 if made.
     pub(crate) ok: u64,
     pub(crate) handle: u64,
     pub(crate) resource_id: u64,
 }
+
+/// `ok` of [`ViewArgs`] and [`BufferViewArgs`] going in: the caller uses the view's resource id alone, never the
+/// object, so the library may answer with a place in a texture view pool (tools/metal/bridge/view-pool.h). The handle
+/// then names that place: good for [`Call::Release`](Call) and nothing else.
+pub(crate) const VIEW_ID_ONLY: u64 = 2;
 
 #[repr(C)]
 pub(crate) struct InitArgs {
@@ -386,6 +394,12 @@ pub(crate) struct ReleaseArgs {
     pub(crate) handle: u64,
 }
 
+#[repr(C)]
+pub(crate) struct ReleaseBatchArgs {
+    pub(crate) handles: u64,
+    pub(crate) count: u64,
+}
+
 /// Set in `InitArgs::flags`: keep binary archives read-only.
 pub(crate) const INIT_ARCHIVE_READONLY: u64 = 1;
 /// Set in `InitArgs::flags`: offline archive-only prebuild mode.
@@ -401,6 +415,9 @@ pub(crate) const WARM_IR_ONLY: u64 = 1 << 33;
 /// (`WINMAC_WIRE_OVERLAY`, tools/metal/bridge/wire-overlay.h); not cached in binary archives.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const WIRE_OVERLAY: u64 = 1 << 34;
+/// Set in `Call::Pipeline`'s `kind`: converted with bounds checks where `WINMAC_METAL_BOUNDS` leaves them out
+/// (tools/metal/bridge/kept-bounds.h). A library built before refuses the kind.
+pub(crate) const KEEP_BOUNDS: u64 = 1 << 36;
 
 #[repr(C)]
 pub(crate) struct PipelineArgs {

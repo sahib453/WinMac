@@ -1,0 +1,76 @@
+ntdll: on macOS, a poll naps (native ARM64 Wine).
+
+NtYieldExecution, which SwitchToThread and Sleep(0) end in, is swtch() in this
+Wine: a yield keeps the thread's place already. But swtch() returns at once
+while no other thread waits for the core, so a thread that polls with it burns
+a whole core.
+
+With WINMAC_SHORT_YIELD=1 a thread that yields again and again with no work in
+between is polling: after 100 us of that it naps between two polls, for an
+eighth of the time it has polled and 50 us at most. Unset or 0, a yield is
+swtch() as before. The same switch as patches/ntdll-short-yield.patch, whose
+numbers are in docs/macos.md.
+
+Like Wine, this patch is under the LGPL 2.1 or later. Applied by
+tools/macos/build-wine-arm64.sh.
+--- a/dlls/ntdll/unix/sync.c	2026-12-27 16:23:53
++++ b/dlls/ntdll/unix/sync.c	2026-12-27 16:23:53
+@@ -2459,7 +2459,50 @@
+     select_op.signal_and_wait.wait = wine_server_obj_handle( wait );
+     select_op.signal_and_wait.signal = wine_server_obj_handle( signal );
+     return server_wait( &select_op, sizeof(select_op.signal_and_wait), flags, timeout );
++}
++
++
++#ifdef __APPLE__
++
++/* WinMac: WINMAC_SHORT_YIELD=1. swtch() returns at once while no other thread waits for the core, so a thread
++ * that polls with it burns a whole core. */
++static BOOL short_yield(void)
++{
++    static int on = -1;
++
++    if (on < 0)
++    {
++        const char *env = getenv( "WINMAC_SHORT_YIELD" );
++        on = env && !strcmp( env, "1" );
++    }
++    return on;
++}
++
++/* A thread that asks again and again and does no work in between is polling: once it has polled for 100 us
++ * it naps instead, for an eighth of the time it has polled and 50 us at most. The naps leave the core to any
++ * thread, and what the thread waits for is seen no later than that. */
++static BOOL yield_core(void)
++{
++    static uint64_t us;  /* the ticks in a microsecond */
++    static __thread uint64_t first, last;
++    BOOL ret = TRUE;
++    uint64_t now;
++
++    if (!us)
++    {
++        mach_timebase_info_data_t timebase;
++        mach_timebase_info( &timebase );
++        us = 1000ull * timebase.denom / timebase.numer;
++    }
++    now = mach_absolute_time();
++    if (now - last > 2 * us) first = now;
++    if (now - first < 100 * us) ret = swtch();
++    else mach_wait_until( now + min( (now - first) / 8, 50 * us ));
++    last = mach_absolute_time();
++    return ret;
+ }
++
++#endif  /* __APPLE__ */
+ 
+ 
+ /******************************************************************
+@@ -2468,6 +2511,7 @@
+ NTSTATUS WINAPI NtYieldExecution(void)
+ {
+ #if defined(__APPLE__)
++    if (short_yield()) return yield_core() ? STATUS_SUCCESS : STATUS_NO_YIELD_PERFORMED;
+     return swtch() ? STATUS_SUCCESS : STATUS_NO_YIELD_PERFORMED;
+ #elif defined(HAVE_SCHED_YIELD)
+ #ifdef RUSAGE_THREAD

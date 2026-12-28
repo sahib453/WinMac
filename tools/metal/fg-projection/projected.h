@@ -29,7 +29,7 @@ typedef struct {
 } FGProjectParams;
 _Static_assert(sizeof(FGProjectParams) == 48, "metal motion layout");
 static id<MTLComputePipelineState> fg_project_pso, fg_synthesize_pso, fg_camera_pso, fg_risk_pso;
-static id<MTLComputePipelineState> fg_settle_pso; // nil unless WINMAC_METALFX_FG_SETTLE is on
+static id<MTLComputePipelineState> fg_settle_pso, fg_settle_layered_pso; // nil unless WINMAC_METALFX_FG_SETTLE is on
 static id<MTLComputePipelineState> fg_around_pso; // its helper, there with it
 static id<MTLBuffer> fg_project_map, fg_project_camera;
 static id<MTLTexture> fg_project_depth, fg_project_motion;
@@ -382,14 +382,23 @@ static BOOL fg_project_compile(id<MTLDevice> d)
         fg_camera_pso = model ? [d newComputePipelineStateWithFunction:model error:&err] : nil;
         id<MTLFunction> risk = [lib newFunctionWithName:@"wmMotionRisk"];
         fg_risk_pso = risk ? [d newComputePipelineStateWithFunction:risk error:&err] : nil;
-        id<MTLFunction> settle = fg_settle_mode() ? [lib newFunctionWithName:@"wmSettle"] : nil;
-        fg_settle_pso = settle ? [d newComputePipelineStateWithFunction:settle error:&err] : nil;
-        id<MTLFunction> around = fg_settle_mode() ? [lib newFunctionWithName:@"wmAround"] : nil;
-        fg_around_pso = around ? [d newComputePipelineStateWithFunction:around error:&err] : nil;
+        if (fg_settle_mode()) {
+            id<MTLFunction> around = [lib newFunctionWithName:@"wmAround"];
+            fg_around_pso = around ? [d newComputePipelineStateWithFunction:around error:&err] : nil;
+            for (int k = 0; k < 2; k++) {
+                bool is_layered = k != 0;
+                MTLFunctionConstantValues *fc = [MTLFunctionConstantValues new];
+                [fc setConstantValue:&is_layered type:MTLDataTypeBool atIndex:0];
+                id<MTLFunction> fn = [lib newFunctionWithName:@"wmSettle" constantValues:fc error:&err];
+                id<MTLComputePipelineState> pso = fn ? [d newComputePipelineStateWithFunction:fn error:&err] : nil;
+                if (k) fg_settle_layered_pso = pso; else fg_settle_pso = pso;
+            }
+        }
         if (fg_settle_mode() && (!fg_settle_pso || fg_settle_pso.maxTotalThreadsPerThreadgroup < 128 ||
+                                 !fg_settle_layered_pso || fg_settle_layered_pso.maxTotalThreadsPerThreadgroup < 128 ||
                                  !fg_around_pso || fg_around_pso.maxTotalThreadsPerThreadgroup < 128)) {
             fprintf(stderr, "winmac_metal: FG settle unavailable: %s\n", err.localizedDescription.UTF8String ?: "shape");
-            fg_settle_pso = nil;
+            fg_settle_pso = fg_settle_layered_pso = nil;
         }
         if (!fg_risk_pso || fg_risk_pso.maxTotalThreadsPerThreadgroup < 128 ||
             !fg_camera_pso || fg_camera_pso.maxTotalThreadsPerThreadgroup < 128 || !fg_project_pso ||

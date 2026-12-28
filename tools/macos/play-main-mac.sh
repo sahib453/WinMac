@@ -309,6 +309,10 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # rasterization, which Apple GPUs lack, so they came out thin and broken (dotted against the sky) with MetalFX and
   # FSR 4 alike; with it they are solid, anti-aliased lines. Played on Apple family 10 (M5 Pro) only. 0 turns it off.
   d WINMAC_WIRE_OVERLAY 1
+  # The title's own wires stay out of the scene where the overlay draws them. Left under it as broken lines at render size
+  # they gave dark dots that crawl along the wires in motion, most at small sizes (#797, 1728x1080 on an M4 Pro). SPREAD
+  # draws a wire at nine heights of a pixel, so a nearly level one does not change its weight in steps. 0 turns each off.
+  d WINMAC_WIRE_OVERLAY_ONCE 1;     d WINMAC_WIRE_OVERLAY_SPREAD 1
   # Repair invalid motion with the title's camera, keeping valid vectors at depth edges.
   # The guard corrects outliers in generated frames when both rendered frames agree.
   # Only a caller-supplied switch takes precedence over settings.ini.
@@ -338,6 +342,10 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # work 40,000 times on Apple family 10 (M5 Pro): locks 27 times over 50 ms, 362 at most; atomics never over 7, the
   # same picture. Families 7 and 8 keep the locks, and family 9 does again (next paragraph). 0 turns it off.
   if [ "${fg_family:-0}" -ge 1010 ] 2> /dev/null; then d WINMAC_NATIVE_ATOMICS 1; fi
+  # The sun's shadow for every pixel, by the title's own programs for it: edges in the sun lose their teeth. On Apple
+  # family 10 (M5, M6): 0.3 to 0.9 ms a frame on a sunny deck, no cost seen in a busy street (24 GB M5 Pro, 27 Dec 2026;
+  # an M6 is not measured). On the other families it comes with WINMAC_PRO_LOOK=1. 0 turns it off.
+  if [ "$fg_family" = 1010 ]; then d WINMAC_FULL_SUN_SHADOWS 1; fi
   # Apple family 9 (M3, M4) goes back to what v0.1.15 had for three switches measured on family 10 only. With v0.1.16's
   # values the Metal 4 queue reported GPU hangs there (iogpu=3) and whole Macs froze (#663: M3 Pro, M4 Pro; #241: M4 Max).
   # On the M4 Max the same save gave 29 GPU errors in 2.8 minutes with alias visibility on and none in 3.2 with it off,
@@ -378,9 +386,13 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   d WINMAC_HALVES_FAST_FIRST 1
   d WINMAC_HALVES_GROUP_SKIP 1
   d WINMAC_SHADER_CLEAN 1
-  # The clean-up passes from 64 up give the same results in less GPU time. Measured on Apple family 9 (M4 Pro) and 10
-  # (M5 Pro) only, so other families keep the passes they had.
-  case "$fg_family" in 1009|1010) ;; *) d WINMAC_SHADER_CLEAN_PASSES 31 ;; esac
+  # On Apple family 7 (M1 and M1 Max) add only the two measured passes, 64 and 128.
+  # Families 9 and 10 keep following the shader defaults.
+  case "$fg_family" in
+    1007) d WINMAC_SHADER_CLEAN_PASSES 223 ;;
+    1009|1010) ;;
+    *) d WINMAC_SHADER_CLEAN_PASSES 31 ;;
+  esac
   # With hardware rays the top-level structures are updated where they stand, 12 times in a row at most, in place of
   # being built each frame. Measured on Apple family 10 (M5 Pro) only.
   if [ "$fg_family" = 1010 ] && [ "${WINMAC_METAL_RT:-}" = only ]; then d WINMAC_METAL_RT_TOP_REFIT 12; fi
@@ -399,7 +411,8 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # Apple family 9: starts with 0), so the Metal 3 compiler is kept there. sw_vers can name macOS 26 "16".
   macos_major=$(sw_vers -productVersion 2>/dev/null || true); macos_major=${macos_major%%.*}
   case "$macos_major" in
-    16|26) d WINMAC_METAL_MTL4_COMPILER 0 ;;
+    # WINMAC_METAL_MTL4_MACOS26=1 or 2 steps over that divide, so the Metal 4 compiler is on with it.
+    16|26) case "${WINMAC_METAL_MTL4_MACOS26:-0}" in 1|2) d WINMAC_METAL_MTL4_COMPILER 1 ;; *) d WINMAC_METAL_MTL4_COMPILER 0 ;; esac ;;
     *) d WINMAC_METAL_MTL4_COMPILER 1 ;;
   esac
   d WINMAC_METAL_FWD_PROGRESS 2
@@ -421,7 +434,8 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   d WINMAC_METAL_SCOPED_BARRIERS 1
   d WINMAC_METAL_SINGLE_CLAMP 1
   # CPU, bridge and streaming: texture heap cache, scratch and packet reuse, heap assist, DirectStorage memory cache
-  # (sized by the Mac's memory: 1 GiB from 24 GB, 512 MiB at 16 GB, 256 MiB below), batched DirectStorage, the
+  # (sized by the Mac's memory: 1 GiB from 24 GB, 512 MiB at 16 GB, 256 MiB below; 128 MiB beside the store on disk,
+  # WINMAC_DSTORAGE_STORE=bcpack, which answers what memory let go), batched DirectStorage, the
   # handle-table guard, XInput polled off the title's thread.
   d WINMAC_METAL_TEX_HEAP_CACHE 1
   d WINMAC_METAL_SYNC_SCRATCH 1
@@ -429,7 +443,8 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   d WINMAC_METAL_HEAP_ASSIST 1
   d WINMAC_DSTORAGE_MEMCACHE 1
   mem_all=$(sysctl -n hw.memsize 2>/dev/null || echo 0)
-  if [ "$mem_all" -ge 25769803776 ]; then d WINMAC_DSTORAGE_MEMCACHE_MB 1024
+  if [ "${WINMAC_DSTORAGE_STORE:-}" = bcpack ]; then d WINMAC_DSTORAGE_MEMCACHE_MB 128
+  elif [ "$mem_all" -ge 25769803776 ]; then d WINMAC_DSTORAGE_MEMCACHE_MB 1024
   elif [ "$mem_all" -ge 17179869184 ]; then d WINMAC_DSTORAGE_MEMCACHE_MB 512
   else d WINMAC_DSTORAGE_MEMCACHE_MB 256; fi
   d WINMAC_DSTORAGE_BATCH 1
@@ -438,9 +453,11 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   d WINMAC_METALFX_FG_PROJECT 1
   d WINMAC_METALFX_FG_EDGE 1
   # Generated frames made by one step that checks each motion against both rendered frames, in place of MetalFX and the
-  # guards: far less tearing under the car, at poles and overhead wires, for 1.6 ms of GPU a frame against 3.3 of MetalFX.
-  # Played on Apple family 10 (M5 Pro) only, and it acts there only (it needs FG_PROJECT). Lane lines close behind the car
-  # can still break in daylight. 0 turns it off; swap changes over every 8 s, with a green dot while it is on.
+  # guards: far less tearing under the car, at poles and overhead wires, for 1.6 ms of GPU a frame against 3.3 of MetalFX
+  # on M5 Pro, and 0.93 to 0.95 ms against 1.71 ms (p99 interval 71.8 to 79.8 ms against 299.8 ms) on M1 Max at 720p.
+  # Measured on Apple family 7 (M1 Max) and family 10 (M5 Pro), and it acts there only (it needs FG_PROJECT). Lane lines
+  # close behind the car can still break in daylight. 0 turns it off; swap changes over every 8 s, with a green dot while
+  # it is on.
   d WINMAC_METALFX_FG_SETTLE 1
   # With HDR10 output that step takes the scene as it is before the HUD goes over it. Without this every generated frame
   # moves the HUD with the scene, and the HUD flickers. Apple family 10 (M5), played on an M5 Pro only; 0 turns it off.

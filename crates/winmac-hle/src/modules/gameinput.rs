@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -58,24 +58,32 @@ mod menu;
 
 type PromptKeys = Vec<(winmac_core::pad::PadControl, Vec<u8>)>;
 
-/// Gameplay and menu bindings, respectively.
+use winmac_game::prompts::{KeyboardLabels, Style};
+
 /// What the on-screen prompts show for each pad control: the keys `controls.ini` binds to it, first choice
 /// first; `None` outside the PC layout. A right stick direction with no key is drawn as a mouse movement.
-pub fn bound_keys() -> Option<(PromptKeys, PromptKeys)> {
+pub fn bound_keys() -> Option<KeyboardLabels> {
     pc_keymap_enabled().then(|| {
         let bindings = bind::load();
         let mouse = mouse_pad_enabled();
-        (prompt_keys(&bindings, false, mouse), prompt_keys(&bindings, true, mouse))
+        KeyboardLabels {
+            right_drag: bindings.keys("right_stick_drag").iter().copied().filter(|_| context_prompts())
+                .find(|key| mouse || !matches!(*key, 1 | 2 | 4 | 5 | 6)),
+            play: prompt_keys(&bindings, Style::KeyCaps, mouse),
+            menu: prompt_keys(&bindings, Style::MenuKeys, mouse),
+            drive: prompt_keys(&bindings, Style::DriveKeys, mouse),
+            flight: prompt_keys(&bindings, Style::FlightKeys, mouse),
+        }
     })
 }
 
-fn prompt_keys(bindings: &bind::Bindings, menu: bool, mouse: bool) -> PromptKeys {
+fn prompt_keys(bindings: &bind::Bindings, style: Style, mouse: bool) -> PromptKeys {
     use winmac_core::pad::PadControl as C;
     let of = |actions: &[&str]| actions.iter().flat_map(|a| bindings.keys(a)).copied().collect::<Vec<u8>>();
     let actions: [(C, &[&str]); 20] = [
         (C::Menu, &["menu", "pause"]),
         (C::View, &["view", "map"]),
-        (C::A, if menu { &["confirm", "sprint"] } else { &["sprint", "confirm"] }),
+        (C::A, if style == Style::MenuKeys { &["confirm", "sprint"] } else { &["sprint", "confirm"] }),
         (C::B, &["cancel", "reload"]),
         (C::X, &["jump", "melee"]),
         (C::Y, &["enter_vehicle"]),
@@ -95,9 +103,39 @@ fn prompt_keys(bindings: &bind::Bindings, menu: bool, mouse: bool) -> PromptKeys
         (C::LeftStickRight, &["move_right"]),
     ];
     let mut keys: Vec<(C, Vec<u8>)> = actions.into_iter().map(|(control, names)| (control, of(names))).collect();
+    // Match Play::apply after the vehicle has claimed its keys. In particular
+    // Q opens the radio while driving, even though it also appears under cover.
+    let claimed = play::claimed_keys(bindings, style == Style::DriveKeys, style == Style::FlightKeys);
+    for (button, bound) in &mut keys {
+        bound.retain(|key| !claimed.contains(key));
+        *bound = match (style, *button) {
+            (Style::DriveKeys, C::Left) => of(&["radio_wheel"]).into_iter().chain(bound.iter().copied()).collect(),
+            (Style::DriveKeys, C::RightShoulder) => [play::MOUSE_LEFT].into_iter().chain(bound.iter().copied()).collect(),
+            (Style::DriveKeys, C::RightTrigger) => of(&["drive_gas", "move_up"]),
+            (Style::DriveKeys, C::LeftTrigger) => of(&["drive_brake", "move_down"]),
+            (Style::DriveKeys, C::LeftStickLeft) => of(&["drive_left", "move_left"]),
+            (Style::DriveKeys, C::LeftStickRight) => of(&["drive_right", "move_right"]),
+            (Style::DriveKeys, C::LeftStickUp) => vec![0xA0],
+            (Style::DriveKeys, C::LeftStickDown) => vec![0xA2],
+            (Style::DriveKeys, C::A) => of(&["handbrake"]),
+            (Style::DriveKeys, C::X) => of(&["headlights"]),
+            (Style::DriveKeys, C::LeftStick) => of(&["horn"]).into_iter().chain(bound.iter().copied()).collect(),
+            (Style::FlightKeys, C::LeftStick) => of(&["flight_gear"]).into_iter().chain(bound.iter().copied()).collect(),
+            (Style::FlightKeys, C::LeftStickUp) => of(&["flight_pitch_down"]),
+            (Style::FlightKeys, C::LeftStickDown) => of(&["flight_pitch_up"]),
+            (Style::FlightKeys, C::LeftStickLeft) => of(&["flight_roll_left"]),
+            (Style::FlightKeys, C::LeftStickRight) => of(&["flight_roll_right"]),
+            (Style::FlightKeys, C::RightTrigger) => of(&["flight_throttle_up"]),
+            (Style::FlightKeys, C::LeftTrigger) => of(&["flight_throttle_down"]),
+            (Style::FlightKeys, C::X) => of(&["flight_yaw_left"]),
+            (Style::FlightKeys, C::B) => of(&["flight_yaw_right"]),
+            (Style::FlightKeys, C::RightShoulder) => of(&["flight_fire"]),
+            _ => continue,
+        };
+    }
     // The left button presses X only unarmed (`lmb_melee`), so X's prompts (climb, smash) show its key; the mouse
     // is shown only when no key is bound to X.
-    if mouse && bindings.option("lmb_melee") != 0.0
+    if matches!(style, Style::KeyCaps | Style::MenuKeys) && mouse && bindings.option("lmb_melee") != 0.0
         && let Some((_, x)) = keys.iter_mut().find(|(control, _)| *control == C::X)
     {
         x.push(0x01);
@@ -118,7 +156,7 @@ fn prompt_keys(bindings: &bind::Bindings, menu: bool, mouse: bool) -> PromptKeys
 fn menu_prompts_prefer_confirm_and_fall_back_to_gameplay() {
     use winmac_core::pad::PadControl;
     let first = |text, menu| {
-        prompt_keys(&bind::Bindings::parse(text), menu, true)
+        prompt_keys(&bind::Bindings::parse(text), if menu { Style::MenuKeys } else { Style::KeyCaps }, true)
             .into_iter().find(|(button, _)| *button == PadControl::A).unwrap().1[0]
     };
     assert_eq!(first("", false), 0x20);
@@ -128,10 +166,22 @@ fn menu_prompts_prefer_confirm_and_fall_back_to_gameplay() {
 }
 
 /// Start on the front end. The icon callback only reads the latest input poll.
-static MENU_PROMPTS: AtomicBool = AtomicBool::new(true);
+static KEYBOARD_CONTEXT: AtomicU8 = AtomicU8::new(play::Context::Menu as u8);
 
-pub fn menu_prompts() -> bool {
-    MENU_PROMPTS.load(Ordering::Relaxed)
+/// Opt in at startup so the icon movie and the poll agree on available layouts.
+pub fn context_prompts() -> bool {
+    static ENABLED: LazyLock<bool> = LazyLock::new(|| std::env::var("WINMAC_CONTEXT_PROMPTS").is_ok_and(|v| v == "1"));
+    *ENABLED
+}
+
+pub fn keyboard_style() -> Style {
+    use play::Context;
+    match KEYBOARD_CONTEXT.load(Ordering::Relaxed) {
+        n if n == Context::Menu as u8 => Style::MenuKeys,
+        n if n == Context::Drive as u8 && context_prompts() => Style::DriveKeys,
+        n if n == Context::Flight as u8 && context_prompts() => Style::FlightKeys,
+        _ => Style::KeyCaps,
+    }
 }
 
 /// One keyboard and mouse action for the settings menu's Keys page: its keys now and its default's.
@@ -1015,7 +1065,8 @@ impl Hub {
             // input the title got; a poll that panics is logged and the next one runs.
             let mut panics = 0u32;
             loop {
-                std::thread::sleep(POLL);
+                winmac_gpu::pause::sleep(POLL);
+                crate::population::look_beside_input();
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hub.poll())).is_err() {
                     panics += 1;
                     if panics <= 5 {
@@ -1304,8 +1355,8 @@ impl State {
                 .map(|b| b.1),
         );
         let title = crate::modules::title_controls::look();
-        MENU_PROMPTS.store(title.map || !title.playing, Ordering::Relaxed);
         let (mut pad, look) = self.play.apply(mouse, &down, title, take_motion(), now);
+        KEYBOARD_CONTEXT.store(look.context as u8, Ordering::Relaxed);
         #[cfg(windows)]
         {
             use crate::settings::options::Control;
@@ -2161,6 +2212,22 @@ enum SlotAction {
     XInput(Option<(PadState, u32)>),
 }
 
+/// `WINMAC_XINPUT_REST=1`: how long the poller rests between looks when it has no pad to read.
+#[cfg(any(windows, test))]
+const PAD_REST: Duration = Duration::from_millis(50);
+/// Paused this long, the poller is not waiting for a short re-arm but for another input owner.
+#[cfg(any(windows, test))]
+const PAUSED_LONG: Duration = Duration::from_secs(2);
+
+/// The poller's sleep after a look: `rest` when every slot is known to be empty (each is asked again
+/// only once a second) or asking has been paused for long, else `poll`. A connected pad, one slot not
+/// asked yet or a short pause keeps the full rate, so a pad in use is read as often as ever.
+#[cfg(any(windows, test))]
+fn poller_sleep(poll: Duration, rest: Option<Duration>, paused: Option<Duration>, all_empty: bool) -> Duration {
+    let idle = paused.map_or(all_empty, |paused| paused >= PAUSED_LONG);
+    rest.filter(|_| idle).map_or(poll, |rest| rest.max(poll))
+}
+
 #[cfg(any(windows, test))]
 struct AsyncXInput {
     shared: std::sync::Arc<XInputShared>,
@@ -2172,10 +2239,30 @@ struct AsyncXInput {
 
 #[cfg(any(windows, test))]
 impl AsyncXInput {
+    #[cfg(test)]
     fn start_with<SP, SR, P, R>(
         spawn_poller: SP,
         spawn_rumble: SR,
         poll_interval: Duration,
+        empty_recheck: Duration,
+        poll_slot: P,
+        send_rumble: R,
+    ) -> Self
+    where
+        SP: FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>>,
+        SR: FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>>,
+        P: FnMut(usize) -> Option<(PadState, u32)> + Send + 'static,
+        R: FnMut(usize, u16, u16) + Send + 'static,
+    {
+        Self::start_resting(spawn_poller, spawn_rumble, poll_interval, None, empty_recheck, poll_slot, send_rumble)
+    }
+
+    /// `rest`: the poller's sleep with no pad to read ([`poller_sleep`]).
+    fn start_resting<SP, SR, P, R>(
+        spawn_poller: SP,
+        spawn_rumble: SR,
+        poll_interval: Duration,
+        rest: Option<Duration>,
         empty_recheck: Duration,
         mut poll_slot: P,
         mut send_rumble: R,
@@ -2194,6 +2281,7 @@ impl AsyncXInput {
         let poller_running = match spawn_poller(Box::new(move || {
             let mut empty_until: [Option<Instant>; PADS] = [None; PADS];
             let mut generation = 0;
+            let mut paused: Option<Instant> = None;
             loop {
                 #[cfg(test)]
                 if poll_shared.is_shutdown() {
@@ -2205,9 +2293,11 @@ impl AsyncXInput {
                     generation = current;
                 }
                 if !poll_shared.may_ask() {
-                    std::thread::sleep(poll_interval);
+                    let since = paused.get_or_insert_with(Instant::now).elapsed();
+                    winmac_gpu::pause::sleep(poller_sleep(poll_interval, rest, Some(since), false));
                     continue;
                 }
+                paused = None;
                 let now = Instant::now();
                 let mut snap: [PolledSlot; PADS] = [None; PADS];
                 let mut updated = [false; PADS];
@@ -2237,7 +2327,8 @@ impl AsyncXInput {
                 if updated.iter().any(|&u| u) {
                     poll_shared.update_slots(generation, &snap, &updated);
                 }
-                std::thread::sleep(poll_interval);
+                let all_empty = empty_until.iter().all(Option::is_some);
+                winmac_gpu::pause::sleep(poller_sleep(poll_interval, rest, None, all_empty));
             }
         })) {
             Ok(_handle) => {
@@ -2493,10 +2584,16 @@ mod host {
         }
 
         fn start() -> Self {
-            Self::start_with(
+            // `WINMAC_XINPUT_REST=1` (off by default): with no pad to read the poller rests.
+            let rest = std::env::var_os("WINMAC_XINPUT_REST").is_some_and(|v| v == "1").then_some(PAD_REST);
+            if rest.is_some() {
+                tracing::info!("WINMAC_XINPUT_REST=1: the XInput poller rests while there is no controller to read");
+            }
+            Self::start_resting(
                 |f| std::thread::Builder::new().name("xinput poller".into()).spawn(f),
                 |f| std::thread::Builder::new().name("xinput rumble".into()).spawn(f),
                 POLL_INTERVAL,
+                rest,
                 EMPTY_SLOT_RECHECK,
                 poll_xinput_hw,
                 send_rumble_hw,
@@ -4264,6 +4361,58 @@ mod tests {
             rumble_rx.recv_timeout(Duration::from_secs(1)),
             Ok((1, 1234, 5678))
         );
+    }
+
+    #[test]
+    fn the_xinput_poller_rests_only_with_nothing_to_read() {
+        let (poll, rest) = (Duration::from_millis(4), PAD_REST);
+        let sleep = |paused, all_empty| poller_sleep(poll, Some(rest), paused, all_empty);
+        // A pad is there, or a slot was not asked yet.
+        assert_eq!(sleep(None, false), poll);
+        assert_eq!(sleep(None, true), rest);
+        // A re-arm's short pause keeps the rate; the native pad's long one does not.
+        assert_eq!(sleep(Some(Duration::ZERO), false), poll);
+        assert_eq!(sleep(Some(Duration::from_millis(1999)), true), poll);
+        assert_eq!(sleep(Some(PAUSED_LONG), false), rest);
+        // Without the switch nothing changes, and a rest never makes the looks more frequent.
+        assert_eq!(poller_sleep(poll, None, None, true), poll);
+        assert_eq!(poller_sleep(poll, None, Some(PAUSED_LONG), true), poll);
+        assert_eq!(poller_sleep(rest * 2, Some(rest), None, true), rest * 2);
+    }
+
+    /// A pad that comes while the poller rests is found, and from then on read at the full rate.
+    #[test]
+    fn a_resting_xinput_poller_finds_a_pad_and_speeds_up() {
+        let here = std::sync::Arc::new(AtomicBool::new(false));
+        let reads = std::sync::Arc::new(AtomicU64::new(0));
+        let (pad_here, pad_reads) = (here.clone(), reads.clone());
+        let pad = PadState { buttons: A, ..Default::default() };
+        let xinput = AsyncXInput::start_resting(
+            |f| std::thread::Builder::new().name("test xinput poller".into()).spawn(f),
+            |f| std::thread::Builder::new().name("test xinput rumble".into()).spawn(f),
+            Duration::from_millis(1),
+            Some(Duration::from_millis(20)),
+            Duration::from_millis(40),
+            move |slot| {
+                (slot == 0 && pad_here.load(Ordering::Acquire)).then(|| (pad, pad_reads.fetch_add(1, Ordering::AcqRel) as u32))
+            },
+            |_, _, _| {},
+        );
+        let read_until = |enough: u64| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while reads.load(Ordering::Acquire) < enough && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            reads.load(Ordering::Acquire) >= enough
+        };
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(matches!(xinput.poll_cached(0), PollResult::Ready(None)));
+        here.store(true, Ordering::Release);
+        assert!(read_until(1), "the pad was not found");
+        // 100 more reads at the resting pace would take 2 s.
+        let start = Instant::now();
+        assert!(read_until(101));
+        assert!(start.elapsed() < Duration::from_millis(1500), "{:?}", start.elapsed());
     }
 
     #[test]

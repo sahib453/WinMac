@@ -172,6 +172,7 @@ pub fn virtual_ui(profile: Option<&Profile>) -> Result<(virtual_ui::Table, Origi
             map_px_to_norm: code(s.map_px_to_norm),
             map_set_cursor_px: code(s.map_set_cursor_px),
             map_hit_region_px: code(s.map_hit_region_px),
+            map_icon_min: s.map_icon_min.map(|m| virtual_ui::MapIconMin { call: code(m.call), tramp: code(m.tramp) }),
             map_norm_to_world: s.map_norm_to_world,
         }))
     });
@@ -938,6 +939,11 @@ arena = "arena"
         let (t, origin) = virtual_ui(Some(&p)).unwrap();
         assert_eq!(origin, Origin::Profile);
         assert_eq!((t.ui_res_w, t.map_norm_to_world), ((0x10, vec![1]), 0xf0));
+        assert_eq!(t.map_icon_min, None);
+        let with = "map_icon_min = { call = { rva = 0x100, bytes = [15] }, tramp = { rva = 0x110, bytes = [16] } }";
+        let p = Profile::parse(&format!("{text}{with}\n"), Path::new("p.toml")).unwrap();
+        let m = virtual_ui(Some(&p)).unwrap().0.map_icon_min.unwrap();
+        assert_eq!((m.call, m.tramp), ((0x100, vec![15]), (0x110, vec![16])));
         let bad = Profile::parse(&text.replace("map_norm_to_world", "bad_key"), Path::new("p.toml")).unwrap();
         assert!(virtual_ui(Some(&bad)).unwrap_err().contains("[virtual_ui]"));
     }

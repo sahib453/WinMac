@@ -1,0 +1,58 @@
+# Takes pictures, videos and restricted text out of issues and pull requests (tools/github/moderate.py says what and how).
+# The restricted words are in the repository secret MODERATION_WORDS, split by commas, so that no public file lists them.
+name: Moderate
+
+on:
+  issues:
+    types: [opened, edited]
+  issue_comment:
+    types: [created, edited]
+  # New pull requests and comments on a diff: their own events have no write access for a fork's pull request, so they
+  # are read every hour. (GitHub blocks pull_request_target on public repositories by default.)
+  schedule:
+    - cron: '23 * * * *'
+  # Older posts. Lists what it would do unless "apply" is ticked.
+  workflow_dispatch:
+    inputs:
+      since:
+        description: Look at posts changed since this day (YYYY-MM-DD)
+        required: true
+      apply:
+        description: Edit and delete them, instead of only listing them
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  moderate:
+    # Not for forks of this repository, the owner's posts or bots.
+    if: github.repository == 'sahib453/WinMac' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.actor != github.repository_owner && github.event.sender.type != 'Bot'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      MODERATION_WORDS: ${{ secrets.MODERATION_WORDS }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+          persist-credentials: false
+      - name: This post
+        if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
+        run: python3 tools/github/moderate.py event
+      - name: New pull requests and comments on diffs
+        if: github.event_name == 'schedule'
+        # Six hours back: scheduled runs can be late or skipped.
+        run: python3 tools/github/moderate.py sweep --only hourly --apply --since "$(date -u -d '6 hours ago' +%Y-%m-%dT%H:%M:%SZ)"
+      - name: Older posts
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          SINCE: ${{ inputs.since }}
+          APPLY: ${{ inputs.apply && '--apply' || '' }}
+        run: |
+          [[ $SINCE =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "since must be YYYY-MM-DD"; exit 2; }
+          python3 tools/github/moderate.py sweep --since "${SINCE}T00:00:00Z" $APPLY

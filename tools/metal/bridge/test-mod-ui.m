@@ -177,11 +177,15 @@ int main(int argc, const char **argv)
             assert(mprotect(mapping, page, PROT_READ) == 0);
             assert(calls[31](&writable) == 0 && writable.answer == 0);
             assert(munmap(mapping, page) == 0);
+            struct { u64 len, ok, handle, gpu, cpu; } buffer = {.len = page};
+            assert(calls[16](&buffer) == 0 && buffer.ok && buffer.handle);
+            struct { u64 handles, count; } batch = {.handles = (u64)&buffer.handle, .count = 1};
+            assert(calls[32](&batch) == 0);
             struct mod_ui_input input = {.size = sizeof input};
             struct mod_ui_frame frame = {.size = sizeof frame};
             struct mod_ui_args args = {.op = 1, .input = (u64)&input, .frame = (u64)&frame};
-            assert(calls[32](&args) == 0 && args.ok);
-            printf("Live bridge ABI %llu: HDR call 30, writable-memory call 31 and native UI call 32 passed\n", init.abi);
+            assert(calls[33](&args) == 0 && args.ok);
+            printf("Live bridge ABI %llu: HDR call 30, writable-memory call 31, batch-release call 32 and native UI call 33 passed\n", init.abi);
             return 0;
         }
         device = MTLCreateSystemDefaultDevice();

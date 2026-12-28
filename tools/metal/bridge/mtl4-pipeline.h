@@ -3,6 +3,7 @@
 // v0.1.7 archive compatibility), warm Metal 3 cache preservation, macOS 26/27
 // pipeline hints, and adaptive compiler XPC concurrency scaling.
 #include <sys/sysctl.h>
+#include "zero-divide.h"
 
 struct converted_fn {
     __strong id<MTLFunction> fn;
@@ -47,9 +48,25 @@ static pthread_rwlock_t mtl4_slot_rwlock[ARCHIVE_KINDS][MTL4_SLOTS];
 static _Atomic int mtl4_active_slot[ARCHIVE_KINDS];
 static _Atomic uint32_t mtl4_rr[ARCHIVE_KINDS];
 static _Atomic int mtl4_next_shard_idx[ARCHIVE_KINDS];
+static _Atomic int mtl4_timer_saves[ARCHIVE_KINDS];
 static _Atomic u64 mtl4_slot_dirty[ARCHIVE_KINDS][MTL4_SLOTS];
 static _Atomic int mtl4_slot_flush_queued[ARCHIVE_KINDS][MTL4_SLOTS];
 static int mtl4_double_buffered = 0;
+// WINMAC_METAL_MTL4_MACOS26=1: one MTL4Compiler for everything on macOS 26, where several at work at once can damage
+// memory (fixed in macOS 27). One compiler still makes pipelines on many threads. Its serializer takes in every kind of
+// pipeline, so all kinds share the slot, the lock and the files of the first one.
+static int mtl4_one_compiler = 0;
+static int mtl4_kind(int kind) { return mtl4_one_compiler ? 0 : kind; }
+
+static int mtl4_wants_one_compiler(void)
+{
+    if (@available(macOS 27.0, *)) return 0;
+    return mtl4_macos26_mode() == 1;
+}
+
+// MetalFX has a compiler of its own. With one for everything, it works only while the other one rests.
+static void mtl4_fx_compile_begin(void) { if (mtl4_one_compiler) pthread_rwlock_wrlock(&mtl4_slot_rwlock[0][0]); }
+static void mtl4_fx_compile_end(void) { if (mtl4_one_compiler) pthread_rwlock_unlock(&mtl4_slot_rwlock[0][0]); }
 
 typedef void (^archive_add_block)(id<MTLBinaryArchive>, NSString *);
 static NSMutableArray<archive_add_block> *archive_unsaved[ARCHIVE_KINDS];
@@ -74,6 +91,11 @@ static int gpu_family;
 static const u64 ARCHIVE_SAVE_BATCH = 128;
 static const long long ARCHIVE_SAVE_DELAY_S = 30;
 static const long long MTL4_ARCHIVE_SAVE_DELAY_S = 120;
+// The first saves of a session take even one new pipeline, soon: a warm session makes only a few, and one that is
+// killed never reaches the save at exit. Bounded, as every save is a new file that each later miss searches.
+static const long long MTL4_EARLY_SAVE_DELAY_S = 20;
+static const int MTL4_EARLY_SAVES = 8;
+static const int MTL4_EARLY_SAVE_MAX_SHARDS = 200;
 static const int ARCHIVE_MAX_SHARDS = 999;
 
 static u64 host_physical_mem_bytes(void)
@@ -216,6 +238,10 @@ static int mtl4_compiler_enabled(void)
             if (@available(macOS 26.0, *)) {
                 // MTLGPUFamilyMetal4 = 5002
                 if (device && [device supportsFamily:(MTLGPUFamily)5002]) on = 1;
+                if (on && mtl4_macos26_mode() && !zero_divide_install()) {
+                    fprintf(stderr, "winmac_metal: WINMAC_METAL_MTL4_MACOS26 could not be set up: Metal 3 pipelines\n");
+                    on = 0;
+                }
             }
 #endif
         }
@@ -262,8 +288,10 @@ static u64 mtl4_flush_batch(void)
     return batch;
 }
 
-static u64 mtl4_timer_min_pipelines(void)
+static u64 mtl4_timer_min_pipelines(int kind)
 {
+    if (atomic_load(&mtl4_timer_saves[kind]) < MTL4_EARLY_SAVES
+        && atomic_load(&mtl4_next_shard_idx[kind]) < MTL4_EARLY_SAVE_MAX_SHARDS) return 1;
     u64 b = mtl4_flush_batch();
     u64 m = b / 4;
     if (m < 1) m = 1;
@@ -304,7 +332,8 @@ static int init_mtl4_compilers(int with_serializers)
             "winmac-mtl4-render", "winmac-mtl4-compute", "winmac-mtl4-mesh", "winmac-mtl4-geom"
         };
         int low_mem = host_is_low_mem(host_physical_mem_bytes(), device ? (u64)device.recommendedMaxWorkingSetSize : 0);
-        int slots = !with_serializers ? 1 : (prebuild_mode() ? (low_mem ? 2 : MTL4_SLOTS) : 2);
+        int one = mtl4_wants_one_compiler();
+        int slots = !with_serializers || one ? 1 : (prebuild_mode() ? (low_mem ? 2 : MTL4_SLOTS) : 2);
         for (int kind = 0; kind < ARCHIVE_KINDS; kind++) {
             atomic_store(&mtl4_active_slot[kind], 0);
             for (int s = 0; s < MTL4_SLOTS; s++) {
@@ -315,7 +344,7 @@ static int init_mtl4_compilers(int with_serializers)
                 mtl4_serializers[kind][s] = nil;
             }
         }
-        for (int kind = 0; kind < ARCHIVE_KINDS; kind++) {
+        for (int kind = 0; kind < (one ? 1 : ARCHIVE_KINDS); kind++) {
             for (int s = 0; s < slots; s++) {
                 NSError *err = nil;
                 id<MTL4PipelineDataSetSerializer> ser = nil;
@@ -344,6 +373,11 @@ static int init_mtl4_compilers(int with_serializers)
                 mtl4_compilers[kind][s] = comp;
                 mtl4_serializers[kind][s] = ser;
             }
+        }
+        if (one) {
+            for (int kind = 1; kind < ARCHIVE_KINDS; kind++) mtl4_compilers[kind][0] = mtl4_compilers[0][0];
+            mtl4_one_compiler = 1;
+            fprintf(stderr, "winmac_metal: one Metal 4 compiler for every kind of pipeline (WINMAC_METAL_MTL4_MACOS26=1)\n");
         }
         mtl4_slot_count = slots;
         mtl4_double_buffered = (slots > 1) ? 1 : 0;
@@ -864,6 +898,11 @@ static void init_cache(const char *given, BOOL archive_write)
                     atomic_store(&mtl4_next_shard_idx[kind], max_idx[kind] + 1);
                     atomic_store(&write_shard_idx[kind], max_idx[kind] + 1);
                 }
+                if (mtl4_one_compiler) {
+                    NSMutableArray *all = [NSMutableArray new];
+                    for (int kind = 0; kind < ARCHIVE_KINDS; kind++) [all addObjectsFromArray:read_mtl4_archives_by_kind[kind]];
+                    read_mtl4_archives_by_kind[0] = [all copy];
+                }
                 fprintf(stderr, "winmac_metal: shader cache %s (compiler=metal4, %llu shards read%s, req_tpg=%d)\n",
                         root.UTF8String ?: "?", (unsigned long long)total_loaded4,
                         refused4 ? ", stale removed" : "", req_tpg_enabled());
@@ -1124,14 +1163,16 @@ static void save_archive_kind_on_queue_ex(int kind, int force)
     if (mtl4_compiler_active) {
         int n = mtl4_slot_count > 0 ? mtl4_slot_count : 1;
         int cur = mtl4_double_buffered ? (atomic_load_explicit(&mtl4_active_slot[kind], memory_order_acquire) % n) : 0;
-        u64 min_dirty = force ? 1 : mtl4_timer_min_pipelines();
+        u64 min_dirty = force ? 1 : mtl4_timer_min_pipelines(kind);
         for (int s = 0; s < n; s++) {
             if (s != cur && atomic_load_explicit(&mtl4_slot_dirty[kind][s], memory_order_acquire) >= min_dirty) {
                 save_mtl4_slot_on_queue(kind, s);
+                if (!force) atomic_fetch_add(&mtl4_timer_saves[kind], 1);
             }
         }
         if (atomic_load_explicit(&mtl4_slot_dirty[kind][cur], memory_order_acquire) >= min_dirty) {
             save_mtl4_slot_on_queue(kind, cur);
+            if (!force) atomic_fetch_add(&mtl4_timer_saves[kind], 1);
         }
         return;
     }
@@ -1215,13 +1256,16 @@ static void schedule_mtl4_archive_flush(int kind, int slot, u64 dirty_after)
         }
         return;
     }
-    if (!prebuild_mode() && dirty_after >= mtl4_timer_min_pipelines()
+    u64 min_dirty = mtl4_timer_min_pipelines(kind);
+    if (!prebuild_mode() && dirty_after >= min_dirty
         && atomic_exchange(&archive_save_scheduled, 1) == 0) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, MTL4_ARCHIVE_SAVE_DELAY_S * NSEC_PER_SEC), archive_save_queue, ^{
+        long long delay_s = min_dirty == 1 ? MTL4_EARLY_SAVE_DELAY_S : MTL4_ARCHIVE_SAVE_DELAY_S;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay_s * NSEC_PER_SEC), archive_save_queue, ^{
+            // Cleared first: a pipeline made while this save runs must get a timer of its own.
+            atomic_store(&archive_save_scheduled, 0);
             @autoreleasepool {
                 save_archive_on_queue_ex(0);
             }
-            atomic_store(&archive_save_scheduled, 0);
         });
     }
 }
@@ -1245,17 +1289,18 @@ static MTL4FunctionDescriptor *mtl4_fn_desc(const struct converted_fn *cf)
 API_AVAILABLE(macos(26.0))
 static id<MTLComputePipelineState> mtl4_lookup_compute_archive(MTL4ComputePipelineDescriptor *d4)
 {
-    NSArray *arcs = read_mtl4_archives_by_kind[ARCHIVE_KIND_COMPUTE];
+    int kind = mtl4_kind(ARCHIVE_KIND_COMPUTE);
+    NSArray *arcs = read_mtl4_archives_by_kind[kind];
     NSUInteger n = arcs.count;
     if (!n) return nil;
-    NSUInteger start = atomic_load_explicit(&mtl4_last_hit_shard[ARCHIVE_KIND_COMPUTE], memory_order_relaxed);
+    NSUInteger start = atomic_load_explicit(&mtl4_last_hit_shard[kind], memory_order_relaxed);
     if (start >= n) start = 0;
     for (NSUInteger off = 0; off < n; off++) {
         NSUInteger idx = (start + off) % n;
         id<MTL4Archive> arc = arcs[idx];
         id<MTLComputePipelineState> pso = [arc newComputePipelineStateWithDescriptor:d4 error:nil];
         if (pso) {
-            if (idx != start) atomic_store_explicit(&mtl4_last_hit_shard[ARCHIVE_KIND_COMPUTE], idx, memory_order_relaxed);
+            if (idx != start) atomic_store_explicit(&mtl4_last_hit_shard[kind], idx, memory_order_relaxed);
             return pso;
         }
     }
@@ -1320,6 +1365,7 @@ API_AVAILABLE(macos(26.0))
 static id<MTLRenderPipelineState> mtl4_build_render_pipeline(int archive_kind, const char *label, MTL4PipelineDescriptor *d4, NSError **out_err)
 {
     id<MTLRenderPipelineState> pipeline = nil;
+    archive_kind = mtl4_kind(archive_kind);
     int has_arc = use_mtl4_archive_kind(archive_kind);
     if (has_arc) pipeline = mtl4_lookup_render_archive(archive_kind, d4);
     if (pipeline) {
@@ -1343,6 +1389,7 @@ static id<MTLRenderPipelineState> mtl4_build_render_pipeline(int archive_kind, c
         pthread_rwlock_unlock(&mtl4_slot_rwlock[archive_kind][s]);
         return pso;
     });
+    zero_divide_note();
     if (pipeline) {
         atomic_fetch_add(&archive_added, 1);
         note_slow_compile(label, (__bridge const void *)pipeline, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t) / 1000000);

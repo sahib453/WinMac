@@ -121,6 +121,17 @@ static NSString *const OUT_COLOUR_SOURCE = @
     "                      dot(l, float3(0.0163914, 0.0880133, 0.8955953)));\n"
     "    return hdr_pq(w * (PAPER_WHITE / 10000.0));\n"
     "}\n"
+    "#elif defined(HDR_PQ_LUT) && HDR_PQ_LUT\n"
+    // PQ(LAYER_SCALE * PQ^-1(c)) is 1D and smooth across [0, 1]; 257 double-precision knots avoid 12 pow() calls
+    // per pixel and avoid hdr_pow()'s 1e-7 floor flattening near-black PQ codes 1..8 to code 6.
+    "static float3 out_colour(float3 c) {\n"
+    "    float3 pos = saturate(c) * 256.0f;\n"
+    "    uint3 i0 = min(uint3(pos), uint3(255u));\n"
+    "    float3 f = pos - float3(i0);\n"
+    "    float3 v0 = float3(hdr_pq_scale_lut[i0.r], hdr_pq_scale_lut[i0.g], hdr_pq_scale_lut[i0.b]);\n"
+    "    float3 v1 = float3(hdr_pq_scale_lut[i0.r + 1u], hdr_pq_scale_lut[i0.g + 1u], hdr_pq_scale_lut[i0.b + 1u]);\n"
+    "    return mix(v0, v1, f);\n"
+    "}\n"
     "#else\n"
     "static float3 out_colour(float3 c) {\n"
     "    float3 p = pow(saturate(c), 1.0 / 78.84375);\n"
@@ -128,16 +139,44 @@ static NSString *const OUT_COLOUR_SOURCE = @
     "}\n"
     "#endif\n";
 
+// 257-knot table for PQ(scale * PQ^-1(c)) on c in [0, 1], computed in double precision (0-LSB exact across all
+// 1024 10-bit PQ codes and <0.009 LSB linear interpolation error between codes).
+static NSString *hdr_pq_lut_source(double scale)
+{
+    static const double m1 = 0.1593017578125, m2 = 78.84375;
+    static const double c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
+    NSMutableString *s = [NSMutableString stringWithCapacity:4096];
+    [s appendString:@"constant float hdr_pq_scale_lut[257] = {\n"];
+    for (int i = 0; i <= 256; i++) {
+        double c = (double)i / 256.0, out = 0.0;
+        if (c > 0.0) {
+            double p = pow(c, 1.0 / m2);
+            double num = p - c1;
+            if (num > 0.0) {
+                double y = pow(num / (c2 - c3 * p), 1.0 / m1);
+                double q = pow(y * scale, m1);
+                out = pow((c1 + c2 * q) / (1.0 + c3 * q), m2);
+            }
+        }
+        [s appendFormat:@"%.8ff%s", (float)out, i < 256 ? ((i % 8 == 7) ? ",\n" : ",") : "\n};\n"];
+    }
+    return s;
+}
+
 // A present library for HDR10 output, `convert` choosing HDR_OUT.
 static id<MTLLibrary> hdr_library(NSString *present_source, int convert, NSError **e)
 {
+    double scale = HDR_LAYER_WHITE / HDR_REFERENCE_WHITE;
     MTLCompileOptions *o = [MTLCompileOptions new];
     o.preprocessorMacros = @{
         @"HDR_OUT" : @(convert ? 1 : 0),
+        @"HDR_PQ_LUT" : @(convert ? 0 : 1),
         @"PAPER_WHITE" : [NSString stringWithFormat:@"%.1ff", hdr_paper_white()],
-        @"LAYER_SCALE" : [NSString stringWithFormat:@"%.6ff", HDR_LAYER_WHITE / HDR_REFERENCE_WHITE],
+        @"LAYER_SCALE" : [NSString stringWithFormat:@"%.6ff", scale],
     };
-    return [device newLibraryWithSource:[OUT_COLOUR_SOURCE stringByAppendingString:present_source] options:o error:e];
+    NSString *prefix = convert ? OUT_COLOUR_SOURCE
+                               : [hdr_pq_lut_source(scale) stringByAppendingString:OUT_COLOUR_SOURCE];
+    return [device newLibraryWithSource:[prefix stringByAppendingString:present_source] options:o error:e];
 }
 
 // 30: what HDR10 output can show, in nits; `on` 0 for SDR. The headrooms are the screens' (for the log).

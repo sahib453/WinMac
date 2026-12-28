@@ -42,6 +42,7 @@ Other memory sizes work but were not measured: results will differ. 16 GB Macs n
    ```
    It prints one line, for example `min=14.6 p5=16.6 p10=22.9 med=27.1 mean=26.3 >=20:95% >=25:78% >=30:9%` (5 s windows). The log
    is `bench-logs/mytag.log`. `BUCKETS=1 tools/macos/score-bench.sh bench-logs/mytag.log` (or `--buckets`) prints the aggregate ms-bucket summary (including `WINMAC_METAL_STATS=1` Rust phases/percentiles and `WINMAC_METAL_CPU_TIMES=1` bridge timings when present); `DETAIL=1` (or `--detail`) prints the bucket summary and every window.
+   On all Macs, `unmap_wait` sums the milliseconds and wait counts reported across those windows, not per frame.
 
 ## What you should see on the same Mac
 

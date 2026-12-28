@@ -24,8 +24,20 @@ static int ct_on(void) { return getenv("WINMAC_METAL_CPU_TIMES") != NULL; }
 @implementation TestDrawable
 - (void)addPresentedHandler:(MTLDrawablePresentedHandler)handler { handler((id)self); }
 @end
+static int gap_is(u64 busy_ms, u64 idle_ms, u64 late_ms, u64 big, u64 cbs) {
+    return (atomic_load(&gap_busy_ns)+500000)/1000000==busy_ms && (atomic_load(&gap_idle_ns)+500000)/1000000==idle_ms
+        && (atomic_load(&gap_late_ns)+500000)/1000000==late_ms && atomic_load(&gap_big_n)==big && atomic_load(&gap_cbs)==cbs;
+}
 int main(void) {
     @autoreleasepool {
+        gap_note(0.9,1.0,1.1);   // the first buffer has no gap before it
+        assert(gap_is(100,0,0,0,1));
+        gap_note(1.15,1.2,1.3);  // 100 ms idle, 50 ms of it before the commit
+        assert(gap_is(200,100,50,1,2));
+        gap_note(1.2,1.25,1.35); // overlaps the last one: only the new 50 ms are busy
+        assert(gap_is(250,100,50,1,3));
+        gap_note(1.2,1.26,1.32); // inside time already counted
+        assert(gap_is(250,100,50,1,4));
         id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();
         id<MTLCommandQueue> queue = [gpu newCommandQueue];
         id<MTLResidencySet> set = [gpu newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];

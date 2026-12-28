@@ -30,6 +30,8 @@ jobs:
       # Nothing from a game is ever committed (docs/asset-policy.md).
       - name: Asset policy
         run: cargo xtask policy
+      - name: Moderation tests
+        run: python3 tools/github/test_moderate.py
       - name: xtask tests
         run: cargo test -p xtask --locked
       # Texture layouts and codecs, BCPack among them.

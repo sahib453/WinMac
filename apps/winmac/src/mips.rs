@@ -27,7 +27,10 @@
 //! the console counted the bucket blocks the range lay in: added to the
 //! residency update's counter when it is handed out, taken from it (or
 //! released) when it is given back. The size each small handle was counted
-//! at is kept until its release.
+//! at is kept until its release. A job sets pages aside by the console's
+//! blocks, so its small ranges can come to more than that: with
+//! `WINMAC_MIP_GUARDS=1` the count then has bytes to take, not to give,
+//! which the next releases pay ([`settle`]).
 //!
 //! A loaded texture (a resource's, placed by `tex_init_loaded_q`) is held
 //! under the third kind of handle (`winmac_gpu::mips::hand_out_loaded`),
@@ -64,7 +67,7 @@
 //! `k` levels starts at entry `E - k`. Branch labels are the title's addresses.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
 use winmac_game::hooks::Function;
@@ -192,8 +195,29 @@ impl At {
     }
 
     fn pool_release(&self, bytes: u64) {
+        if guards() {
+            return self.pool_gives(i64::try_from(bytes).unwrap_or(i64::MAX));
+        }
         // SAFETY: `xmem_stream_pool_release(bytes)`.
         unsafe { self.call1(self.m.calls.pool_release, bytes) };
+    }
+    /// `bytes` given back to the stream pool's count, or taken from it when
+    /// negative ([`settle`]).
+    fn pool_gives(&self, bytes: i64) {
+        if bytes < 0 {
+            warn(Warn::PoolOwed, || {
+                format!(
+                    "a streaming job's small textures came to {} bytes more than it had set aside; the next textures \
+                     given back pay for them",
+                    bytes.unsigned_abs()
+                )
+            });
+        }
+        let release = settle(&POOL_OWED, bytes);
+        if release != 0 {
+            // SAFETY: `xmem_stream_pool_release(bytes)`.
+            unsafe { self.call1(self.m.calls.pool_release, release) };
+        }
     }
     fn round_size(&self, bytes: u32) -> u32 {
         // SAFETY: `xmem_mip_round_alloc_size(bytes) -> bytes`.
@@ -477,9 +501,46 @@ enum Warn {
     /// The colour ramp's texture is no loaded handle's, or has no plain
     /// image (a resource object).
     RampTexture,
+    /// A texture in the GPU's order put back for a reader of the title's.
+    BackToTitle,
+    /// A streaming job's small ranges came to more than its pages.
+    PoolOwed,
 }
 
-static WARNED: [AtomicBool; 11] = [const { AtomicBool::new(false) }; 11];
+static WARNED: [AtomicBool; 13] = [const { AtomicBool::new(false) }; 13];
+
+/// `WINMAC_MIP_GUARDS=1` (off by default): the stops of the title's own that
+/// this module reaches or causes do not end the run.
+fn guards() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(winmac_loader::first_level::wanted);
+    *ON
+}
+
+/// Bytes the stream pool's count is short of what is handed out.
+static POOL_OWED: AtomicU64 = AtomicU64::new(0);
+
+/// What of `gives` bytes is released to the title's count once `owed` is paid
+/// from it. The title's release takes an unsigned count and stops the title
+/// (0x80000003 at `title+0x221C150`) at one larger than what the pool has in
+/// use, so bytes to take from the pool (`gives` below 0) are owed instead,
+/// and the next ones given pay for them.
+fn settle(owed: &AtomicU64, gives: i64) -> u64 {
+    let left = |owed: u64| i128::from(gives) - i128::from(owed);
+    // Relaxed: the number is all there is to it.
+    let before = owed
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |owed| {
+            Some(u64::try_from(-left(owed)).unwrap_or(0))
+        })
+        .unwrap_or_else(|owed| owed);
+    u64::try_from(left(before)).unwrap_or(0)
+}
+
+/// What a job gives back to the stream pool's count as its reads are issued:
+/// the 64 KiB pages it had set aside for whole ranges, less the small ranges
+/// handed out for it. Below 0 where those came to more.
+fn job_gives(pages_in: i32, small: i32) -> i64 {
+    (i64::from(pages_in) << 16) - i64::from(small)
+}
 
 fn warn(kind: Warn, what: impl FnOnce() -> String) {
     if !WARNED[kind as usize].swap(true, Ordering::Relaxed) {
@@ -641,7 +702,11 @@ extern "system" fn residency_update(job: u64) -> u64 {
         }
         let out = get::<i32>(job + 0x7C);
         if out < 0 {
-            t.pool_release(out.wrapping_mul(-65536) as i64 as u64);
+            t.pool_release(if guards() {
+                u64::from(out.unsigned_abs()) << 16
+            } else {
+                out.wrapping_mul(-65536) as i64 as u64
+            });
         }
         let mut i = get::<u32>(job + 0x68);
         let write_at = get::<u32>(job + 0x6C);
@@ -711,7 +776,11 @@ extern "system" fn residency_update(job: u64) -> u64 {
             }
         }
         let pages_in = get::<i32>(job + 0x78);
-        t.pool_release((i64::from(pages_in.wrapping_shl(16))).wrapping_sub(i64::from(counter)) as u64);
+        if guards() {
+            t.pool_gives(job_gives(pages_in, counter));
+        } else {
+            t.pool_release((i64::from(pages_in.wrapping_shl(16))).wrapping_sub(i64::from(counter)) as u64);
+        }
         put::<u64>(job + 0x58, u64::MAX);
         let pending = t.g(t.m.globals.jobs_pending);
         put::<usize>(pending, get::<usize>(get::<usize>(pending)));
@@ -1422,7 +1491,7 @@ static NO_IMAGE: AtomicU64 = AtomicU64::new(0);
 /// index of its own and redirects those loads
 /// (`winmac_loader::title_tls_index`), so code of ours that does what a
 /// title function does takes the block from that index.
-fn title_tls_block() -> usize {
+pub(crate) fn title_tls_block() -> usize {
     let array: usize;
     // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
     #[cfg(target_arch = "x86_64")]
@@ -1598,6 +1667,71 @@ fn finish_readback(t: &At, item: usize) {
     }
 }
 
+/// The title's functions as they were, of the loaded textures' that stand behind `WINMAC_DIRECT_TEXTURES`
+/// alone ([`install`]): what every texture not in the GPU's order goes through, start to end, and what one
+/// that is goes back to where a step of ours cannot be done. 0: not placed that way.
+static OWN: [AtomicUsize; 12] = [const { AtomicUsize::new(0) }; 12];
+const OWN_INIT: usize = 0;
+const OWN_BC_LEVEL0: usize = 1;
+const OWN_WIND: usize = 2;
+const OWN_ROWS: usize = 3;
+/// The eight fills, from here.
+const OWN_FILLS: usize = 4;
+
+fn own(which: usize) -> Option<usize> {
+    Some(OWN[which].load(Ordering::Acquire)).filter(|&at| at != 0)
+}
+
+/// The title's function `which` called with `a` and `b` (one that takes fewer leaves the rest).
+///
+/// # Safety
+/// The function's own arguments, as its caller gave them.
+unsafe fn call_own(at: usize, a: u64, b: u64) -> u64 {
+    // SAFETY: the detour's copy of the function's start; at most two integer arguments, by the caller.
+    unsafe {
+        let f: extern "system" fn(u64, u64) -> u64 = std::mem::transmute(at);
+        f(a, b)
+    }
+}
+
+/// A step of ours that cannot be done for the texture at `handle`: its bytes go back to the console's order, and
+/// the title's own function reads them. False where there is none.
+fn back_to_the_title(which: usize, handle: u64, why: &str) -> bool {
+    if own(which).is_none() {
+        return false;
+    }
+    warn(Warn::BackToTitle, || format!("a texture in the GPU's order is put back in the console's for the title's own reader: {why}"));
+    layer::turn_back(handle);
+    true
+}
+
+/// The bytes a loaded texture has: count * stride.
+///
+/// # Safety
+/// The title's texture.
+unsafe fn loaded_size(tex: usize) -> u32 {
+    // SAFETY: by the caller.
+    unsafe { (u32::from(get::<u16>(tex + 0xC)) & 0xFFF).wrapping_mul(get::<u32>(tex + 8)) }
+}
+
+/// Whether a loaded texture not yet placed can be turned to the GPU's order, by its description alone: all its
+/// levels there, and a format and shape the layer takes.
+///
+/// # Safety
+/// The title's texture.
+unsafe fn can_be_turned(t: &At, tex: usize) -> bool {
+    // SAFETY: by the caller; the title's functions of a description, which write nothing but `desc`.
+    unsafe {
+        let size = loaded_size(tex);
+        if !block_format(get::<u8>(tex + 0x3F)) || size < t.call1(t.m.calls.plain_size, (tex + 0x38) as u64) as u32 {
+            return false;
+        }
+        let mut desc = Block::<56>::new();
+        t.d3d_desc(&mut desc, tex + 0x38, get::<u16>(tex + 0xE));
+        layer::can_take_loaded(&std::array::from_fn(|i| desc.get32(4 * i)), u64::from(size))
+    }
+}
+
 /// In place of `tex_init_loaded_q(texture, &map) -> texture`: a
 /// loaded texture's place, the title's lines in the title's order; where
 /// The title passed the texture's memory to `tex_create_d3d_resource`, a
@@ -1613,6 +1747,17 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
     // SAFETY: the title's texture, being placed, and its map; the title's
     // functions of these arguments; the blocks live through each call.
     unsafe {
+        // Of `WINMAC_DIRECT_TEXTURES`: one that cannot be turned is placed by the title's own function.
+        if let Some(own) = own(OWN_INIT)
+            && !can_be_turned(t, tex)
+        {
+            let placed = call_own(own, texture, map);
+            let memory = get::<u64>(tex + 0x18);
+            if memory != 0 && !layer::is_handle(memory) {
+                layer::placed_plainly(memory as usize, u64::from(loaded_size(tex)));
+            }
+            return placed;
+        }
         // The resource base fixes +0x18, +0x28 and +0x30.
         t.call2(c.place_base, texture, map);
         put::<usize>(tex, t.g(t.m.globals.loaded_vtable));
@@ -1622,8 +1767,7 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
             let slices = if get::<u8>(tex + 0x3E) != 3 { u32::from(get::<u16>(tex + 0x3C)) } else { 1 };
             t.call4(c.alloc_state_track, texture, u64::from(get::<u8>(tex + 0x42)), u64::from(slices), u64::from(bind));
         }
-        // Count * stride, the texture's bytes.
-        let size = (u32::from(get::<u16>(tex + 0xC)) & 0xFFF).wrapping_mul(get::<u32>(tex + 8));
+        let size = loaded_size(tex);
         let plain = || t.call1(c.plain_size, (tex + 0x38) as u64) as u32;
         // The level count cut, one at a time and not below 1,
         // while the bytes are under the description's.
@@ -1663,7 +1807,16 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
         let mut placement = Block::<48>::new();
         placement.u64(0x10, handle.unwrap_or(memory));
         placement.u64(0x18, u64::from(size));
-        let created = t.call4(c.create_resource, texture, placement.at() as u64, 0, 0) as u8 != 0;
+        let create = || t.call4(c.create_resource, texture, placement.at() as u64, 0, 0) as u8 != 0;
+        let mut created = create();
+        if !created
+            && let Some(handle) = handle
+            && layer::is_loaded(handle)
+            && back_to_the_title(OWN_INIT, handle, "no resource was made over it")
+        {
+            // Once more, as the title makes any other.
+            created = create();
+        }
         if let Some(handle) = handle {
             layer::field_names(handle, get::<u64>(tex + 0x18) == handle);
         }
@@ -2076,8 +2229,23 @@ fn fill(index: usize) {
         };
         let title_layout = get::<usize>(t.g(t.m.globals.view_layouts) + 8 * (entry + 10 * swizzled));
         let size = u64::from(high) << 32 | u64::from(width);
-        let (layout, texels) = match loaded_handle(texture) {
-            Some(handle) => loaded_view(texture, handle, title_layout, function),
+        let handle = loaded_handle(texture);
+        let ours = handle.and_then(|handle| loaded_view(texture, handle, title_layout, function));
+        if ours.is_none()
+            && let Some(own) = own(OWN_FILLS + index)
+        {
+            // Not in the GPU's order: the title's fill, from its start (the view's address is still 0).
+            if let Some(handle) = handle {
+                back_to_the_title(OWN_FILLS + index, handle, "no plain image of it for a processor sampler view");
+            }
+            call_own(own, 0, 0);
+            return;
+        }
+        let (layout, texels) = match ours {
+            Some(view) => view,
+            None if handle.is_some() => {
+                unreached(function, "a CPU sampler view's texture has no plain image (the layer's premise line says why)")
+            }
             None => (title_layout, t.call2(t.m.calls.cpu_address_of, get(texture + 0x18), get(texture + 0x20))),
         };
         put::<usize>(view + 24, layout);
@@ -2089,11 +2257,11 @@ fn fill(index: usize) {
 /// A view's layout object and texels for a loaded texture: the level the
 /// title's layout names (+20; the title makes them all for level 0), the
 /// layer's layout of the texture's own description at that level, and the
-/// level's plain image laid out by it.
+/// level's plain image laid out by it. None: the layer has no image of it.
 ///
 /// # Safety
 /// The title's texture and its layout object (or 0).
-unsafe fn loaded_view(texture: usize, handle: u64, title_layout: usize, function: u64) -> (usize, u64) {
+unsafe fn loaded_view(texture: usize, handle: u64, title_layout: usize, function: u64) -> Option<(usize, u64)> {
     // SAFETY: by the caller.
     unsafe {
         let level = if title_layout != 0 {
@@ -2123,14 +2291,12 @@ unsafe fn loaded_view(texture: usize, handle: u64, title_layout: usize, function
                 )
             });
         }
-        let Some(image) = layer::level_image(handle, level) else {
-            unreached(function, "a CPU sampler view's texture has no plain image (the layer's premise line says why)");
-        };
+        let image = layer::level_image(handle, level)?;
         let mut plain = vec![0u8; l.size as usize].into_boxed_slice();
         lay_out(&image, l.measures(), plain.as_mut_ptr(), plain.len(), "a CPU sampler view");
         let texels = plain.as_ptr() as u64;
         VIEW_IMAGES.lock().unwrap_or_else(|e| e.into_inner()).push(plain);
-        (layout, texels)
+        Some((layout, texels))
     }
 }
 
@@ -2223,6 +2389,30 @@ extern "system" fn rows_from_memory(object: u64) {
     let t = at();
     let c = &t.m.calls;
     let o = object as usize;
+    // Of `WINMAC_DIRECT_TEXTURES`: looked at before anything is written. Only the rows of a texture in the GPU's
+    // order, all of them there, are ours to read.
+    // SAFETY: the title's object; the title's function of it.
+    let turned = match own(OWN_ROWS) {
+        None => None,
+        Some(own) => unsafe {
+            let found = rows_texture(t, o).filter(|&(tex, ..)| layer::is_loaded(get::<u64>(tex + 0x18)));
+            let read = found.and_then(|(tex, rows, words)| {
+                let (handle, len) = (get::<u64>(tex + 0x18), 4 * rows as usize * words as usize);
+                match layer::placed_row_prefix(handle, len).filter(|b| b.len() == len) {
+                    Some(bytes) => Some((tex, bytes)),
+                    None => {
+                        back_to_the_title(OWN_ROWS, handle, "its rows are longer than it is");
+                        None
+                    }
+                }
+            });
+            if read.is_none() {
+                call_own(own, object, 0);
+                return;
+            }
+            read
+        },
+    };
     // SAFETY: the title's object, drawable, texture list and textures, as
     // its function reads them; its allocator's memory.
     unsafe {
@@ -2290,7 +2480,9 @@ extern "system" fn rows_from_memory(object: u64) {
         // The bytes the rows are read from: a loaded texture's from the
         // layer, by its handle.
         let memory = get::<u64>(tex + 0x18);
-        let placed = if layer::is_loaded(memory) {
+        let placed = if let Some((_, bytes)) = turned.filter(|&(at, _)| at == tex) {
+            Some(bytes)
+        } else if layer::is_loaded(memory) {
             Some(rows_memory(memory, 4 * rows as usize * row_len as usize))
         } else if layer::is_handle(memory) {
             unreached(0x1_4404_D956, "the rows' texture is a mip texture, whose memory is a handle")
@@ -2335,6 +2527,31 @@ extern "system" fn rows_from_memory(object: u64) {
             put::<u32>(e, count);
             put::<u32>(e + 4, count);
             put::<u64>(e + 8, kept);
+        }
+    }
+}
+
+/// The texture [`rows_from_memory`] reads, with its rows and a row's dwords, found as it finds it; nothing is
+/// written.
+///
+/// # Safety
+/// The title's object.
+unsafe fn rows_texture(t: &At, o: usize) -> Option<(usize, u32, u32)> {
+    // SAFETY: by the caller, as in `rows_from_memory`.
+    unsafe {
+        let archetype = Some(get::<u64>(o + 8)).filter(|&a| a != 0)?;
+        let drawable = Some(t.call1(t.m.calls.archetype_drawable, archetype) as usize).filter(|&d| d != 0)?;
+        let mut list = Some((get::<u64>(get::<usize>(drawable + 0x10) + 0x30) & !7) as usize).filter(|&l| l != 0)?;
+        let default = get::<u64>(t.g(t.m.globals.default_view));
+        loop {
+            let tex = Some(get::<usize>(list)).filter(|&t| t != 0)?;
+            list += 8;
+            if get::<u64>(tex + 0x28) != default && get::<u64>(tex + 0x18) != 0 {
+                let (rows, words) = row_dimensions(get::<u16>(tex + 0x38));
+                if rows != 0 {
+                    return Some((tex, rows, words));
+                }
+            }
         }
     }
 }
@@ -2417,11 +2634,11 @@ fn readback_item(t: &At, texture: u64, level: u32, copy_out: bool) -> usize {
 /// title's allocation laid out by the item's layout object (its row and
 /// slice pitches, as `tex_cpu_detile_copy_q` writes them), +0x18 the image,
 /// +0x24 its size, +0x4A (plain image) and +0x49 (copied out: the item
-/// frees the image with itself) set. `site` names the reader.
+/// frees the image with itself) set. What was missing, with the item as it was: then nothing was done.
 ///
 /// # Safety
 /// `item` is a readback item the title made for the texture of `handle`.
-unsafe fn give_image(t: &At, item: usize, handle: u64, site: u64) {
+unsafe fn give_image(t: &At, item: usize, handle: u64) -> Result<(), &'static str> {
     let c = &t.m.calls;
     // SAFETY: by the caller; the title's layout object and functions.
     unsafe {
@@ -2432,22 +2649,22 @@ unsafe fn give_image(t: &At, item: usize, handle: u64, site: u64) {
         }
         let layout = get::<usize>(item + 0x38);
         if layout == 0 || get::<usize>(layout) != t.g(t.m.globals.layout_vtable) {
-            unreached(site, "a loaded texture's readback item has no layout object of the title's");
-        }
-        // The plain image's size, layout vt+56.
-        let plain_size: extern "system" fn(usize) -> u32 = std::mem::transmute(get::<usize>(get::<usize>(layout) + 56));
-        let size = plain_size(layout);
-        put::<u32>(item + 0x24, size);
-        let to = t.call1(c.new16, u64::from(size)) as usize;
-        if to == 0 {
-            unreached(site, "xmem_new16 gave no memory for a readback item's image");
+            return Err("a loaded texture's readback item has no layout object of the title's");
         }
         // In place of the layout's detile (vt+40), the layer's
         // image of the level.
         let level = get::<u32>(item + 0x40);
         let Some(image) = layer::level_image(handle, level) else {
-            unreached(site, "a wind readback's texture has no plain image (the layer's premise line says why)");
+            return Err("a wind readback's texture has no plain image (the layer's premise line says why)");
         };
+        // The plain image's size, layout vt+56.
+        let plain_size: extern "system" fn(usize) -> u32 = std::mem::transmute(get::<usize>(get::<usize>(layout) + 56));
+        let size = plain_size(layout);
+        let to = t.call1(c.new16, u64::from(size)) as usize;
+        if to == 0 {
+            return Err("xmem_new16 gave no memory for a readback item's image");
+        }
+        put::<u32>(item + 0x24, size);
         let measures = Measures {
             row: get::<u32>(layout + 32),
             slice: get::<u32>(layout + 36),
@@ -2464,6 +2681,7 @@ unsafe fn give_image(t: &At, item: usize, handle: u64, site: u64) {
         put::<u32>(item + 0x24, bytes);
         put::<u8>(item + 0x4A, 1);
         put::<u8>(item + 0x49, 1);
+        Ok(())
     }
 }
 
@@ -2477,14 +2695,26 @@ extern "system" fn bc_level0(texture: u64) -> u64 {
     let tex = texture as usize;
     // SAFETY: the title's texture and its allocation of the cache.
     unsafe {
-        let cache = t.call1(t.m.calls.new16, 0x4508) as usize;
         let handle = loaded_handle(tex);
+        if handle.is_none()
+            && let Some(own) = own(OWN_BC_LEVEL0)
+        {
+            return call_own(own, texture, 0);
+        }
         let item = readback_item(t, texture, 0, handle.is_none());
         if let Some(handle) = handle
             && item != 0
+            && let Err(why) = give_image(t, item, handle)
         {
-            give_image(t, item, handle, 0x1_456E_19AE);
+            // The item, which nothing names, is left as it is.
+            if back_to_the_title(OWN_BC_LEVEL0, handle, why)
+                && let Some(own) = own(OWN_BC_LEVEL0)
+            {
+                return call_own(own, texture, 0);
+            }
+            unreached(0x1_456E_19AE, why);
         }
+        let cache = t.call1(t.m.calls.new16, 0x4508) as usize;
         put::<u64>(cache, item as u64);
         if !block_format(get::<u8>(tex + 0x3F)) {
             unreached(0x1_456E_1A3C, "the wind's level 0 readback of a texture of no block format");
@@ -2510,6 +2740,12 @@ extern "system" fn wind_levels(entry: u64) -> u64 {
     // +0xE0 items} and texture.
     unsafe {
         let texture = get::<u64>(e + 0xD0);
+        let handle = loaded_handle(texture as usize);
+        if handle.is_none()
+            && let Some(own) = own(OWN_WIND)
+        {
+            return call_own(own, entry, 0);
+        }
         if texture == 0 || get::<u32>(e + 0xDC) != 0 {
             return texture;
         }
@@ -2520,6 +2756,24 @@ extern "system" fn wind_levels(entry: u64) -> u64 {
                 put::<u32>(e + 0xDC, 0);
                 return texture;
             }
+        }
+        // The items first, while the entry is as it was: the title's own function can still do it all.
+        let mut items = Vec::with_capacity(levels as usize);
+        for level in 0..levels {
+            let item = readback_item(t, texture, level, false);
+            if let Some(handle) = handle
+                && item != 0
+                && let Err(why) = give_image(t, item, handle)
+            {
+                // The items made, which nothing names, are left as they are.
+                if back_to_the_title(OWN_WIND, handle, why)
+                    && let Some(own) = own(OWN_WIND)
+                {
+                    return call_own(own, entry, 0);
+                }
+                unreached(0x1_4097_83AA, why);
+            }
+            items.push(item);
         }
         let count = if get::<u32>(e + 0xD8) >= levels {
             0
@@ -2532,16 +2786,9 @@ extern "system" fn wind_levels(entry: u64) -> u64 {
             std::ptr::write_bytes((items + 8 * count as usize) as *mut u8, 0, 8 * levels.wrapping_sub(count) as usize);
         }
         put::<u32>(e + 0xDC, levels);
-        let handle = loaded_handle(texture as usize);
-        for level in 0..levels {
+        for (level, item) in items.into_iter().enumerate() {
             let cache = t.call1(c.new16, 0x1010) as usize;
             if cache != 0 {
-                let item = readback_item(t, get::<u64>(e + 0xD0), level, false);
-                if let Some(handle) = handle
-                    && item != 0
-                {
-                    give_image(t, item, handle, 0x1_4097_83AA);
-                }
                 // 256 tags {-1, 0xDEADBEEFDEADBEEF, 0}.
                 for i in (0..0x1000).step_by(16) {
                     put::<u32>(cache + i, u32::MAX);
@@ -2551,7 +2798,7 @@ extern "system" fn wind_levels(entry: u64) -> u64 {
                 put::<u64>(cache + 0x1008, item as u64);
                 put::<u32>(cache + 0x1000, 0x100);
             }
-            put::<usize>(get::<usize>(e + 0xE0) + 8 * level as usize, cache);
+            put::<usize>(get::<usize>(e + 0xE0) + 8 * level, cache);
         }
         get::<u64>(e + 0xE0)
     }
@@ -2563,21 +2810,75 @@ pub const SWITCH: &str = "WINMAC_MIPS_ON_CARD";
 
 /// Stage two (the loaded textures' functions under handles of a third
 /// kind) is ported here and has no layer under it yet
-/// (`winmac_gpu::mips`, "Loaded handles"): not placed whatever the switch
+/// (`winmac_gpu::mips`, "Loaded textures"): not placed whatever the switch
 /// says.
 const LOADED_BUILT: bool = false;
+
+/// Whether loaded textures are to lie in the game's memory in the GPU's
+/// order (`WINMAC_DIRECT_TEXTURES`): it needs the arena's memory
+/// (`WINMAC_PAGER_ARENA`), and without it says so.
+fn direct_asked() -> bool {
+    let asked = layer::direct_textures_asked();
+    if asked && !crate::pager::asked() {
+        println!("direct textures not applied: WINMAC_DIRECT_TEXTURES needs WINMAC_PAGER_ARENA=1");
+        return false;
+    }
+    asked
+}
+
+/// `WINMAC_DIRECT_TEXTURES` is off for this run, mip streaming is not touched: said, and the layer told.
+fn no_direct_textures(why: &str) {
+    println!("direct textures not applied: {why}; mip streaming stays on");
+    tracing::warn!("WINMAC_DIRECT_TEXTURES: off, no loaded texture lies in the game's memory: {why}; mip streaming stays on");
+    layer::refuse_direct_textures();
+}
+
+/// Whether the image at `base` has at `f` the code the table names.
+fn stands_as_named(base: usize, f: &Function) -> bool {
+    // SAFETY: the image is mapped at `base`; the entry's bytes are read.
+    unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) == f.entry }
+}
+
+/// Where [`OWN`] keeps the title's function `name`.
+fn own_of(name: &str) -> usize {
+    match name {
+        "tex_init_loaded_q" => OWN_INIT,
+        "tex_bc_readback_sync_level0_q" => OWN_BC_LEVEL0,
+        "tex_wind_entry_level_readbacks_create_q" => OWN_WIND,
+        "tex_rows_u32_read_from_memory_q" => OWN_ROWS,
+        _ => OWN_FILLS + FILLS.iter().position(|&(fill, _)| fill == name).expect("a fill"),
+    }
+}
+
+/// Whether [`install`] places `name`, one of the loaded textures' functions.
+fn takes_loaded(name: &str, stage: u32, direct: bool) -> bool {
+    (stage >= 2 && LOADED_BUILT) || (direct && name != "tex_release")
+}
 
 /// Places the replacements in the title image mapped at `base`, all of a
 /// stage or none: every entry is compared before the first is written.
 /// `stage` 1: the ten functions of the streamed mips. `stage` 2: the
 /// loaded textures' too (seven, the eight view fills and the colour
 /// ramp's two call sites); until [`LOADED_BUILT`] it is stage 1 and says
-/// so. Call before the title runs.
+/// so. `direct` ([`direct_asked`]): of stage 2's, the placing of a loaded
+/// texture (`tex_init_loaded_q`) and the processor's readers of a texture's
+/// memory, which ask the layer for each texture whether its bytes are in
+/// the GPU's order and go the title's way where not. Not the release (the
+/// bytes' life is the allocator's) and not the colour ramp's (it reads four
+/// bytes a texel, and only block formats are ever turned). These are detours,
+/// the title's functions kept ([`OWN`]): they alone run for a texture that is
+/// not turned, so one of them found to be other code, or not placed, turns
+/// `direct` off (said) and nothing else. Call before the title runs.
 ///
 /// The title's own functions stand behind a switch, so an image whose
 /// entries are not the code the table names is said and left as it is.
 /// `m`: the title profile's `[mips]` (`crate::tables::mips`).
 pub fn install(base: usize, stage: u32, m: &'static winmac_game::mips::Mips) -> Result<(), String> {
+    install_with(base, stage, m, direct_asked())
+}
+
+/// [`install`]; `direct`: `WINMAC_DIRECT_TEXTURES` is asked for and can be done.
+fn install_with(base: usize, stage: u32, m: &'static winmac_game::mips::Mips, mut direct: bool) -> Result<(), String> {
     let mut replacements: Vec<(&str, &Function, usize)> = vec![
         ("tex_mip_residency_update_q", &m.residency_update, residency_update as *const () as usize),
         ("tex_mip_release_levels_q", &m.release_levels, release_levels as *const () as usize),
@@ -2604,22 +2905,27 @@ pub fn install(base: usize, stage: u32, m: &'static winmac_game::mips::Mips) -> 
         ("tex_cpu_address_of_q", &m.ramp_address, ramp_address as *const () as usize),
         ("tex_xg_layout_create_q", &m.ramp_layout, ramp_layout as *const () as usize),
     ];
+    loaded.retain(|&(name, ..)| takes_loaded(name, stage, direct));
+    let mut detours = Vec::new();
     if stage >= 2 && LOADED_BUILT {
         replacements.append(&mut loaded);
+    } else if let Some((name, f, _)) = loaded.iter().find(|(_, f, _)| !stands_as_named(base, f)) {
+        let why = format!("{name} at title+{:#x} is not the code the table names (mips)", f.rva);
+        no_direct_textures(&why);
+        direct = false;
     } else {
+        detours = loaded;
+    }
+    if stage < 2 || !LOADED_BUILT {
         if stage >= 2 {
             tracing::warn!("{SWITCH}={stage}: the loaded textures' stage is not built; the streamed mips' stage alone is placed");
         }
         sites.clear();
     }
-    // SAFETY: the image is mapped at `base`; each entry's bytes are read.
-    let differs = replacements
-        .iter()
-        .find(|(_, f, _)| unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) } != f.entry);
-    if let Some((name, f, _)) = differs {
+    if let Some((name, f, _)) = replacements.iter().find(|(_, f, _)| !stands_as_named(base, f)) {
         return Err(format!("{name} at title+{:#x} is not the code the table names (mips)", f.rva));
     }
-    // SAFETY: as above.
+    // SAFETY: the image is mapped at `base`; the call's bytes are read.
     if let Some((name, site, _)) =
         sites.iter().find(|(_, s, _)| unsafe { std::slice::from_raw_parts((base + s.rva) as *const u8, 5) } != s.bytes)
     {
@@ -2632,6 +2938,20 @@ pub fn install(base: usize, stage: u32, m: &'static winmac_game::mips::Mips) -> 
         match unsafe { winmac_loader::call_site(base + site.rva, &site.bytes, hook) } {
             Ok(()) => tracing::debug!("hook: the colour ramp's call of {name} at title+{:#x} calls the layer (mips)", site.rva),
             Err(e) => panic!("the colour ramp's call of {name} at title+{:#x} not changed after it was compared: {e}", site.rva),
+        }
+    }
+    // Each alone changes nothing until a texture is turned, and none is with one of them missing.
+    for (name, f, hook) in detours {
+        let which = own_of(name);
+        // SAFETY: a function's first whole instructions, compared above, which are decoded here and refused if they
+        // cannot move; the hook has its signature; no title code runs yet.
+        match unsafe { winmac_loader::detour_found(base + f.rva, base + f.rva + f.entry.len(), hook, &OWN[which]) } {
+            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} detoured (mips)", f.rva),
+            Err(e) => {
+                no_direct_textures(&format!("{name} at title+{:#x}: {e}", f.rva));
+                direct = false;
+                break;
+            }
         }
     }
     let placed = replacements.len();
@@ -2647,12 +2967,166 @@ pub fn install(base: usize, stage: u32, m: &'static winmac_game::mips::Mips) -> 
         }
     }
     tracing::info!("{SWITCH}: {placed} title functions of mip streaming replaced; streamed levels live on the card only, under handles");
+    if direct {
+        tracing::info!("WINMAC_DIRECT_TEXTURES: loaded textures' placing and the readers of their memory are detoured");
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    use super::{job_gives, settle};
+
+    #[test]
+    fn a_job_whose_small_ranges_pass_its_pages_has_bytes_to_take() {
+        assert_eq!(job_gives(3, 0x1_1000), 0x1_F000);
+        assert_eq!(job_gives(1, 0x1_1000), -0x1000);
+        assert_eq!(job_gives(0, -0x3000), 0x3000);
+        // Past 2 GB of pages, where 32 bits wrap.
+        assert_eq!(job_gives(0x8000, 0), 0x8000_0000);
+    }
+
+    /// The title's count as its release keeps it: a stop below zero.
+    fn title(used: &mut u64, bytes: u64) {
+        *used = used
+            .checked_sub(bytes)
+            .expect("the title's stop at title+0x221C150");
+    }
+
+    #[test]
+    fn bytes_to_take_are_paid_by_the_next_releases_and_the_count_ends_right() {
+        let owed = AtomicU64::new(0);
+        // In use by the title's count, and what is handed out: one page set aside, 0x11000 bytes of small ranges.
+        let (mut used, mut held) = (0x1_0000u64, 0x1_1000i64);
+        title(&mut used, settle(&owed, job_gives(1, 0x1_1000)));
+        assert_eq!((used, owed.load(Relaxed)), (0x1_0000, 0x1000));
+        // Less than what is owed, then more, then with nothing owed.
+        for (gives, releases, still) in
+            [(0x800, 0, 0x800), (0x3000, 0x2800, 0), (0x5000, 0x5000, 0)]
+        {
+            let release = settle(&owed, gives);
+            assert_eq!((release, owed.load(Relaxed)), (releases, still));
+            title(&mut used, release);
+            held -= gives;
+        }
+        assert_eq!(i64::try_from(used).unwrap(), held);
+    }
+
+    #[test]
+    fn debts_add_up() {
+        let owed = AtomicU64::new(0);
+        assert_eq!(
+            (settle(&owed, -5), settle(&owed, 0), settle(&owed, -7)),
+            (0, 0, 0)
+        );
+        assert_eq!(owed.load(Relaxed), 12);
+        assert_eq!(settle(&owed, 12), 0);
+        assert_eq!(settle(&owed, 1), 1);
+    }
 }
 
 #[cfg(test)]
 mod row_tests {
     use super::*;
+
+    #[test]
+    fn the_loaded_textures_functions_are_placed_with_direct_textures_alone() {
+        for name in ["tex_init_loaded_q", "tex_release", "tex_rows_u32_read_from_memory_q", FILLS[0].0] {
+            assert!(!takes_loaded(name, 1, false) && !takes_loaded(name, 2, false), "{name}: off, nothing more than before");
+            assert_eq!(takes_loaded(name, 1, true), name != "tex_release");
+        }
+        // Without the switch the title's place is kept as it is, and none is said to be ours.
+        assert!(!direct_asked());
+        assert!(!layer::is_loaded(0x1234_5000) && layer::level_image(0x1234_5000, 0).is_none());
+    }
+
+    /// An image with the functions of the table at their places, each its first instructions and then a return of
+    /// its first argument and `mark`; nothing else in it (zeros).
+    fn image(m: &winmac_game::mips::Mips) -> usize {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn VirtualAlloc(at: *const core::ffi::c_void, size: usize, kind: u32, protection: u32) -> *mut core::ffi::c_void;
+        }
+        // SAFETY: a fresh allocation, committed (0x3000) and executable (0x40), as large as the table's furthest place.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 0x900_0000, 0x3000, 0x40) } as usize;
+        assert_ne!(base, 0);
+        written(m, base);
+        base
+    }
+
+    const MARK: u8 = 0x40;
+
+    fn written(m: &winmac_game::mips::Mips, base: usize) {
+        // The function, and what its first instructions take from the stack.
+        let mut functions = vec![
+            (m.residency_update, 0), (m.release_levels, 0), (m.release_ready, 0), (m.drop_ready, 0), (m.swap_in, 0),
+            (m.slot_free_memory, 0), (m.gpu_address, 0), (m.write_view, 0), (m.rewrite_view, 0), (m.readback_once, 0),
+            (m.init_loaded, 0x98), (m.bc_level0, 0x38), (m.wind_levels, 24), (m.rows_from_memory, 24),
+        ];
+        functions.extend(m.fills.iter().map(|f| (f.function, 0x28u32)));
+        for (f, stack) in functions {
+            let mut code = f.entry.to_vec();
+            // add rsp, stack; lea rax, [rcx + MARK]; ret.
+            code.extend([0x48, 0x81, 0xC4]);
+            code.extend(stack.to_le_bytes());
+            code.extend([0x48, 0x8D, 0x41, MARK, 0xC3]);
+            // SAFETY: inside the image.
+            unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), (base + f.rva) as *mut u8, code.len()) };
+        }
+    }
+
+    fn is_jump(base: usize, f: &Function) -> bool {
+        // SAFETY: inside the image.
+        unsafe { get::<u8>(base + f.rva) == 0xE9 }
+    }
+
+    /// One function of the loaded textures' that is other code turns those off alone; with all of them there, a
+    /// texture not in the GPU's order goes through the title's own functions.
+    #[test]
+    fn what_is_not_turned_runs_the_titles_own_code_and_a_mismatch_leaves_mip_streaming_on() {
+        let m = winmac_game::mips::mips();
+        let base = image(m);
+        let loaded = [&m.init_loaded, &m.bc_level0, &m.wind_levels, &m.rows_from_memory, &m.fills[0].function, &m.fills[7].function];
+        // SAFETY: the image's own bytes, and its functions of these arguments.
+        unsafe {
+            put::<u8>(base + m.wind_levels.rva, 0x90);
+            install_with(base, 1, m, true).expect("mip streaming is placed");
+            assert!(is_jump(base, &m.residency_update) && is_jump(base, &m.readback_once));
+            assert!(loaded.iter().all(|f| !is_jump(base, f)), "none of the loaded textures' is touched");
+            assert!((0..OWN.len()).all(|i| own(i).is_none()));
+
+            written(m, base);
+            install_with(base, 1, m, true).expect("all placed");
+            assert!(is_jump(base, &m.residency_update) && loaded.iter().all(|f| is_jump(base, f)));
+            assert!((0..OWN.len()).all(|i| own(i).is_some()));
+            assert!(!is_jump(base, &m.release), "the release is the title's");
+
+            let call = |f: &Function, a: usize| {
+                let f: extern "system" fn(u64, u64) -> u64 = std::mem::transmute(base + f.rva);
+                f(a as u64, 0)
+            };
+            // A texture with no resource object, whose bytes stay the console's.
+            let texture = Box::leak(Box::new([0u64; 32])).as_ptr() as usize;
+            put::<u64>(texture + 0x18, 0x1234_5000);
+            let entry = Box::leak(Box::new([0u64; 32])).as_ptr() as usize;
+            put::<u64>(entry + 0xD0, texture as u64);
+            for (f, a) in [(&m.init_loaded, texture), (&m.bc_level0, texture), (&m.wind_levels, entry)] {
+                assert_eq!(call(f, a), (a + usize::from(MARK)) as u64);
+            }
+            // An object of no archetype: nothing to read, and the title's own function says so.
+            call(&m.rows_from_memory, entry);
+            // The first fill's texture is a global; the view's address stays the title's to give.
+            let winmac_game::mips::ViewTexture::Global(global) = m.fills[0].texture else { panic!("a global") };
+            put::<u64>(base + global, texture as u64);
+            call(&m.fills[0].function, 0);
+            assert_eq!(get::<u64>(base + m.fills[0].view + 8), 0);
+            // With the view filled its test, which was moved with its operand, is the title's still.
+            put::<u64>(base + m.fills[0].view + 8, 1);
+            call(&m.fills[0].function, 0);
+        }
+    }
 
     #[test]
     #[ignore = "stage two of the port (the loaded textures' handles) has no layer yet: winmac_gpu::mips, Loaded handles"]

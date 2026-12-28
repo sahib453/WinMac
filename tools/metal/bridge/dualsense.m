@@ -756,7 +756,7 @@ static void suspend_pad(void)
 static unsigned update_speaker(uint64_t connection, unsigned level, unsigned scanner, double now)
 {
     static double retry_after;
-    if (!level || !connection || !usb_io || usb_blocked) {
+    if (!level || !connection || !output_open() || usb_blocked) {
         if (speaker_pad) speaker_close();
         retry_after = 0;
         return level ? 2 : 1;
@@ -844,8 +844,8 @@ static void run_usb(void)
     handoff(r.standard, CACurrentMediaTime());
 #endif
     UsbReply reply = {
-        .status = usb_status(r.audio, r.gain, r.pads, usb_io != NULL, usb_sending),
-        .owns = usb_io && usb_owns_grips,
+        .status = usb_status(r.audio, r.gain, r.pads, output_open(), usb_sending),
+        .owns = output_open() && usb_owns_grips,
         .time = CACurrentMediaTime(),
     };
 #if defined(WM_USB_SPEAKER) && !defined(WM_SPEAKER_FIXTURE)

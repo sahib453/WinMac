@@ -27,6 +27,9 @@ WinMac for Apple Silicon • First launch
    4 GB. Building it from source instead takes about an hour and 15 GB.
 
 5. Choose the folder of your own game, outside the WinMac folder.
+   It holds the .exe with appdata0.rpf, shaders.rpf and the other main .rpf
+   files right beside it, not one folder up, or the game stops while loading.
+   Leave the pack folder and its subfolders as they are.
    Start with Series S. Use No rays for the highest expected frame rate,
    or Hardware rays for fast ray tracing on supported Macs. This mode
    automatically enables the replacement shaders.

@@ -37,6 +37,26 @@ static void pace_residency(id<MTLResidencySet> set)
     if (start) pace_note(&pace_rc, now_ns()-start);
 }
 
+// WINMAC_METAL_CPU_TIMES=1: adds one finished command buffer to the GPU's busy and idle time (seconds, host clock).
+static void gap_note(double commit, double start, double end)
+{
+    os_unfair_lock_lock(&gap_lock);
+    double prev = gap_last_end;
+    if (end > prev) gap_last_end = end;
+    os_unfair_lock_unlock(&gap_lock);
+    double gap = start - prev;
+    if (end > prev) atomic_fetch_add(&gap_busy_ns, (u64)((end - fmax(start, prev)) * 1e9));
+    atomic_fetch_add(&gap_cbs, 1);
+    if (prev > 0 && gap > 0 && gap < 1.0) {
+        atomic_fetch_add(&gap_idle_ns, (u64)(gap * 1e9));
+        if (commit > prev) atomic_fetch_add(&gap_late_ns, (u64)((fmin(commit, start) - prev) * 1e9));
+        if (gap > 0.001) {
+            atomic_fetch_add(&gap_big_ns, (u64)(gap * 1e9));
+            atomic_fetch_add(&gap_big_n, 1);
+        }
+    }
+}
+
 static void commit_timed(id<MTLCommandBuffer> cb)
 {
     int pace = pace_on(), trace = ct_on();
@@ -48,21 +68,7 @@ static void commit_timed(id<MTLCommandBuffer> cb)
             if (!trace || done.status != MTLCommandBufferStatusCompleted) return;
             double start = done.GPUStartTime, end = done.GPUEndTime;
             if (!(start > 0 && end > start)) return;
-            os_unfair_lock_lock(&gap_lock);
-            double prev = gap_last_end;
-            if (end > prev) gap_last_end = end;
-            os_unfair_lock_unlock(&gap_lock);
-            double gap = start - prev;
-            if (end > prev) atomic_fetch_add(&gap_busy_ns, (u64)((end - fmax(start, prev)) * 1e9));
-            atomic_fetch_add(&gap_cbs, 1);
-            if (prev > 0 && gap > 0 && gap < 1.0) {
-                atomic_fetch_add(&gap_idle_ns, (u64)(gap * 1e9));
-                if (commit > prev) atomic_fetch_add(&gap_late_ns, (u64)((fmin(commit, start) - prev) * 1e9));
-                if (gap > 0.001) {
-                    atomic_fetch_add(&gap_big_ns, (u64)(gap * 1e9));
-                    atomic_fetch_add(&gap_big_n, 1);
-                }
-            }
+            gap_note(commit, start, end);
         }];
     }
     u64 start = pace ? now_ns() : 0;
