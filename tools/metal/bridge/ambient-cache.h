@@ -5,6 +5,7 @@
 static id<MTLBuffer> ambient_depth;
 static id<MTLComputePipelineState> cached_gather, cached_raise, cached_hold, cached_hold_f;
 static MTLSize cached_raise_threads;
+static BOOL ambient_bh_enabled;
 // Guarded by `submit_lock`.
 static struct { u64 tex; uint32_t w, h, near_z_bits, tan_y_bits; } ambient_depth_key;
 

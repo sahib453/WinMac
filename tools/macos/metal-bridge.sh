@@ -5214,7 +5214,17 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
     static id<MTLComputePipelineState> made[8];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        ambient_cells = [device newBufferWithLength:(2 * 2304 + 2 + 2 * 144) * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        // WINMAC_METAL_AMBIENT_BH: exact-centroid Barnes-Hut multipole gather (4x4 cell blocks).
+        // WINMAC_METAL_AMBIENT_HOLD_EARLY: exact lower-bound early-exit in ambient_hold (cloth) and ambient_hold_f.
+        // Enabled by default on Apple family 9 (measured on Apple M3 Pro only); preserve previous behavior on
+        // other GPU families until validated.
+        const char *bh = getenv("WINMAC_METAL_AMBIENT_BH");
+        int bhMode = (bh && bh[0]) ? atoi(bh) : (gpu_family == 1009 ? 1 : 0);
+        ambient_bh_enabled = (bhMode > 0);
+        int bhInvTheta2 = (bhMode >= 2) ? 16 : 9;
+        const char *holdEarly = getenv("WINMAC_METAL_AMBIENT_HOLD_EARLY");
+        BOOL useHoldEarly = (holdEarly && holdEarly[0]) ? (strcmp(holdEarly, "0") != 0) : (gpu_family == 1009);
+        ambient_cells = [device newBufferWithLength:(2 * 2304 + 2 + (ambient_bh_enabled ? 4 : 2) * 144) * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
         ambient_points = [device newBufferWithLength:160 * 90 * 48 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
         if (ambient_cells) { memset(ambient_cells.contents, 0, ambient_cells.length); make_resident(ambient_cells); }
         if (ambient_points) { memset(ambient_points.contents, 0, ambient_points.length); make_resident(ambient_points); }
@@ -5236,7 +5246,12 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
         co.preprocessorMacros = @{@"AMBIENT_RECIP": @(useRecip ? 1 : 0), @"AMBIENT_SHADE": @(useShade ? 1 : 0),
                                   @"AMBIENT_UNROLL_AO": @(ambient_unroll_ao),
                                   @"AMBIENT_FAST_TRIG": @(useFastTrig ? 1 : 0),
-                                  @"AMBIENT_UNROLL": @(useUnroll ? 1 : 0)};
+                                  @"AMBIENT_UNROLL": @(useUnroll ? 1 : 0),
+                                  @"AMBIENT_BH": @(ambient_bh_enabled ? 1 : 0),
+                                  @"AMBIENT_BH_INV_THETA2": @(bhInvTheta2),
+                                  @"AMBIENT_HOLD_EARLY": @(useHoldEarly ? 1 : 0)};
+        if (ambient_bh_enabled)
+            fprintf(stderr, "winmac_metal: ambient Barnes-Hut multipole enabled (WINMAC_METAL_AMBIENT_BH=%d, inv_theta2=%d)\n", bhMode >= 2 ? 2 : 1, bhInvTheta2);
         if (useFastTrig)
             fprintf(stderr, "winmac_metal: ambient fast trig and coarse recip enabled (WINMAC_METAL_AMBIENT_FAST_TRIG=1)\n");
         if (useUnroll)
@@ -8011,7 +8026,11 @@ static NTSTATUS submit(void *p)
                 // ambient_raise bounds-checks the last partial row and column.
                 MTLSize groups = MTLSizeMake(o[4], o[5], o[6]);
                 MTLSize threads = tgs[o[0]];
-                if (use_depth && cached_raise_threads.width) {
+                if (o[0] == 3 && ambient_bh_enabled && o[4] == 20 && o[5] == 45 && o[6] == 1 && ap.maxTotalThreadsPerThreadgroup >= 64) {
+                    // 8x8 threadgroups (two 8x4 spatial SIMD groups) maximize simd_any() coherence for Barnes-Hut.
+                    groups = MTLSizeMake(20, 12, 1);
+                    threads = MTLSizeMake(8, 8, 1);
+                } else if (use_depth && cached_raise_threads.width) {
                     threads = cached_raise_threads;
                     groups.width = (groups.width * 8 + threads.width - 1) / threads.width;
                     groups.height = (groups.height * 8 + threads.height - 1) / threads.height;

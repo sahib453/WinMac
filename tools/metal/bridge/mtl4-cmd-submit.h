@@ -2177,7 +2177,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 };
                 MTLSize groups = MTLSizeMake((NSUInteger)o[4], (NSUInteger)o[5], (NSUInteger)o[6]);
                 MTLSize threads = tgs[o[0]];
-                if (use_depth && cached_raise_threads.width) {
+                if (o[0] == 3 && ambient_bh_enabled && o[4] == 20 && o[5] == 45 && o[6] == 1 && ap.maxTotalThreadsPerThreadgroup >= 64) {
+                    // 8x8 threadgroups (two 8x4 spatial SIMD groups) maximize simd_any() coherence for Barnes-Hut.
+                    groups = MTLSizeMake(20, 12, 1);
+                    threads = MTLSizeMake(8, 8, 1);
+                } else if (use_depth && cached_raise_threads.width) {
                     threads = cached_raise_threads;
                     groups.width = (groups.width * 8 + threads.width - 1) / threads.width;
                     groups.height = (groups.height * 8 + threads.height - 1) / threads.height;
