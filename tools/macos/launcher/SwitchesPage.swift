@@ -184,7 +184,7 @@ private struct ChoicePicker: View {
     var body: some View {
         Picker(info.name, selection: Binding(
             get: { s.settings.extra[info.key] }, set: { s.settings.extra[info.key] = $0; changed() })) {
-            Text(info.label(info.defaultValue(family: MacHardware.familyNumber)) + " (default)").tag(nil as String?)
+            Text(info.label(info.defaultValue(family: MacHardware.familyNumber, chip: MacHardware.chipName)) + " (default)").tag(nil as String?)
             ForEach(info.choices ?? [], id: \.self) { Text(info.label($0)).tag(Optional($0)) }
             if let own = s.settings.extra[info.key], info.choices?.contains(own) != true { Text(info.label(own)).tag(Optional(own)) }
         }.labelsHidden()
@@ -227,7 +227,7 @@ private struct SwitchControl: View {
     @ObservedObject var s: Session
     let info: SwitchInfo
 
-    private var standard: String { info.label(info.defaultValue(family: MacHardware.familyNumber)) }
+    private var standard: String { info.label(info.defaultValue(family: MacHardware.familyNumber, chip: MacHardware.chipName)) }
     private var mine: String? { s.settings.chosen(info.key) }
     private var option: Option? { PadOptions.byKey[info.key] ?? allOptions.first { $0.id == info.key } }
 

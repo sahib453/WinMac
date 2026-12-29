@@ -16,6 +16,8 @@ struct SwitchInfo: Codable, Identifiable, Equatable {
     var `default`: String
     /// Apple GPU family -> its default, where that differs.
     var families: [String: String]?
+    /// Chip name -> its default, where one chip differs from the rest of its family.
+    var chips: [String: String]?
     /// Apple GPU family -> "measured" (a number is on record) or "played".
     var tested: [String: String]?
     /// The measured result, with the Mac it was measured on.
@@ -65,7 +67,11 @@ struct SwitchInfo: Codable, Identifiable, Equatable {
         return value.isEmpty ? "Empty" : value
     }
 
-    func defaultValue(family: Int?) -> String { family.flatMap { families?[String($0)] } ?? self.default }
+    func defaultValue(family: Int?, chip: String? = nil) -> String {
+        // The launch script sets neither where it cannot tell the family.
+        guard let family else { return self.default }
+        return chip.flatMap { chips?[$0] } ?? families?[String(family)] ?? self.default
+    }
 
     func matches(_ text: String) -> Bool {
         let words = text.split(separator: " ")

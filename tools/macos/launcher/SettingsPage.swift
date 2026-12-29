@@ -178,7 +178,7 @@ struct OptionPicker: View {
     /// "Default" says nothing; the catalogue knows the value behind it.
     private var defaultLabel: String {
         guard option.defaultLabel == "Default", let info = Catalogue.app[option.id] else { return option.defaultLabel }
-        let value = info.defaultValue(family: MacHardware.familyNumber)
+        let value = info.defaultValue(family: MacHardware.familyNumber, chip: MacHardware.chipName)
         guard !["unset", "unknown"].contains(value) else { return "Default" }
         let label = option.choices.first { $0.0 == value || (Double($0.0) != nil && Double($0.0) == Double(value)) }?.1 ?? info.label(value)
         return "\(label) (default)"
@@ -265,7 +265,7 @@ struct SwitchFacts: View {
     var body: some View {
         let mine = MacHardware.familyNumber
         VStack(alignment: .leading, spacing: 9) {
-            Fact("Default", info.label(info.defaultValue(family: mine)))
+            Fact("Default", info.label(info.defaultValue(family: mine, chip: MacHardware.chipName)))
             if let needs = info.needs { Fact("Needs", needs) }
             Fact("Status", info.status.label)
             if let others { Fact("Others use", others) }

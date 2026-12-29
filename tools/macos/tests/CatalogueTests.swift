@@ -172,6 +172,7 @@ struct CatalogueTests {
             precondition(!s.summary.isEmpty && s.summary.count <= 240, "\(s.key): summary")
             precondition(Catalogue.groups.contains(s.group), "\(s.key): group \(s.group)")
             precondition(Set((s.families ?? [:]).keys).union((s.tested ?? [:]).keys).isSubset(of: families), "\(s.key): family")
+            precondition(Set((s.chips ?? [:]).keys).isSubset(of: Set(c.chips.chips.map(\.name))), "\(s.key): chip")
             precondition((s.tested ?? [:]).values.allSatisfy { ["measured", "played"].contains($0) }, "\(s.key): tested")
         }
         // Every option of the launcher is explained, the DualSense dialog's included.
@@ -182,6 +183,9 @@ struct CatalogueTests {
         precondition(cones.matches("contact shadows") && cones.matches("CONES") && !cones.matches("contact zebra"))
         let filter = c["WINMAC_METAL_PRESENT_FILTER"]!
         precondition(filter.defaultValue(family: 10) == "metalfx" && filter.defaultValue(family: 7) == "linear" && filter.defaultValue(family: nil) == "linear")
+        let atomics = c["WINMAC_NATIVE_ATOMICS"]!
+        precondition(atomics.defaultValue(family: 9, chip: "M3 Max") == "1" && atomics.defaultValue(family: 9, chip: "M3 Pro") == "0"
+            && atomics.defaultValue(family: 9) == "0" && atomics.defaultValue(family: nil, chip: "M3 Max") == "0" && atomics.defaultValue(family: 10, chip: "M5") == "1")
         let toggle = c["WINMAC_METALFX_FG"]!
         precondition(toggle.isToggle && toggle.label("1") == "On" && toggle.label("0") == "Off" && toggle.label("unset") == "Not set")
         precondition(c["WINMAC_METAL_BUDGET_GB"]!.choices == nil)

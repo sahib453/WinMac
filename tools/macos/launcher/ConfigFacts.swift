@@ -17,7 +17,7 @@ enum ConfigFacts {
     /// A saved value in the words of its menu.
     static func words(_ value: String?, for key: String, in catalogue: Catalogue) -> String {
         guard let value else {
-            let usual = catalogue[key]?.defaultValue(family: MacHardware.familyNumber) ?? "unknown"
+            let usual = catalogue[key]?.defaultValue(family: MacHardware.familyNumber, chip: MacHardware.chipName) ?? "unknown"
             return ["unset", "unknown"].contains(usual) ? standard : words(usual, for: key, in: catalogue) + " (default)"
         }
         if key == upscaler.id || allOptions.contains(where: { $0.id == key }),
@@ -37,7 +37,7 @@ enum ConfigFacts {
         // A value spelled out that equals the default changes nothing.
         func meaning(_ value: String?, _ key: String) -> String? {
             guard let value, let info = catalogue[key] else { return value }
-            let usual = info.defaultValue(family: MacHardware.familyNumber)
+            let usual = info.defaultValue(family: MacHardware.familyNumber, chip: MacHardware.chipName)
             return value == usual || (Double(value) != nil && Double(value) == Double(usual)) ? nil : value
         }
         return Set(old.keys).union(new.keys)
@@ -205,7 +205,7 @@ enum F10 {
             if choice.yields && own != nil { return nil }
             // A pad's default depends on its other options: only a choice of the player's own is said to lose.
             let usual = PadOptions.keys.contains(choice.target) ? nil
-                : catalogue[choice.target]?.defaultValue(family: MacHardware.familyNumber)
+                : catalogue[choice.target]?.defaultValue(family: MacHardware.familyNumber, chip: MacHardware.chipName)
             guard let asked = own ?? usual, !["unset", "auto", "unknown"].contains(asked), asked != picked.value,
                   !equal(asked, picked.value) else { return nil }
             // The menu may spell a number another way: 1.0, shown as 100%.
