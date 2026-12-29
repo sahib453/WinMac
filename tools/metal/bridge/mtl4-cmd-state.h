@@ -36,6 +36,15 @@ static id<MTLFence> mtl4_rfence;
 static int mtl4_rfence_armed = 0;
 static int mtl4_last_was_render = 0;
 
+// WINMAC_METAL_RT_ASIDE: structure commands that read only WinMac's own memory (OP_ASIDE in the header) run in an encoder
+// of their own. Only what reads their result waits for it: a program that traces, a copy of a compacted size
+// (OP_NEEDS_ASIDE in the header) or a structure command without the mark. `armed`: such an encoder has ended and no
+// compute encoder has waited for it yet. `due`: the next encoder waits.
+static id<MTLFence> mtl4_aside_fence;
+static int mtl4_aside_armed = 0, mtl4_aside_due = 0;
+// Encoders of such builds, waits for a trace, waits for another structure command.
+static u64 mtl4_aside_n[3];
+
 static __strong id mtl4_alloc[MTL4_CMD_RING];
 static __strong id mtl4_cb[MTL4_CMD_RING];
 static dispatch_semaphore_t mtl4_sem[MTL4_CMD_RING];
@@ -227,6 +236,157 @@ static long mtl4_iogpu_err_code(NSError *err, int depth)
     return 0;
 }
 
+static void mtl4_bootstrap_fence(id<MTL4CommandQueue> q, id<MTLFence> f) API_AVAILABLE(macos(26.0));
+static int mtl4_set(const char *name)
+{
+    const char *e = getenv(name);
+    return e && !strcmp(e, "1");
+}
+
+// WINMAC_METAL_EVENT_RELAY=1: a queue of its own signals the submission's shared event, after a plain event of the
+// command queue. Signalled on the command queue itself, a shared event can hold back every later fragment stage until
+// all work before it is done, and with it whatever is meant to run beside the drawing. Measured on an M3 Max only.
+static id mtl4_relay_q;
+static id<MTLEvent> mtl4_relay_ev;
+// With a new command queue: a relay that waits for the old one could wait for ever.
+static void mtl4_relay_make(void) API_AVAILABLE(macos(26.0))
+{
+    if (!mtl4_set("WINMAC_METAL_EVENT_RELAY")) return;
+    mtl4_relay_ev = [device newEvent];
+    mtl4_relay_q = mtl4_relay_ev ? [device newMTL4CommandQueue] : nil;
+    fprintf(stderr, "winmac_metal: event relay %s\n", mtl4_relay_q ? "on" : "failed");
+}
+
+// WINMAC_METAL_RT_LANE=1 (needs the relay and WINMAC_METAL_RT_ASIDE=1): the commands marked OP_ASIDE run on a queue of
+// their own, after all work recorded before them. The first command that needs their result waits for them. On one queue
+// a third compute encoder waits for the end of the first even with no fence between them (measured on an M3 Max only).
+static id mtl4_lane_q;
+static id<MTLFence> mtl4_lane_fence, mtl4_lane_rfence;
+static id<MTLEvent> mtl4_lane_in, mtl4_lane_out;
+// The last run of such commands, the one nothing has waited for yet, and counts: runs, waits, submissions with a run.
+static u64 mtl4_lane_v, mtl4_lane_pending, mtl4_lane_n[3];
+static void mtl4_lane_make(void) API_AVAILABLE(macos(26.0))
+{
+    mtl4_lane_q = nil; mtl4_lane_pending = 0;
+    if (!mtl4_set("WINMAC_METAL_RT_LANE") || !mtl4_relay_q) return;
+    mtl4_lane_in = [device newEvent]; mtl4_lane_out = [device newEvent];
+    mtl4_lane_fence = [device newFence]; mtl4_lane_rfence = [device newFence];
+    id<MTL4CommandQueue> q = [device newMTL4CommandQueue];
+    if (!q || !mtl4_lane_in || !mtl4_lane_out || !mtl4_lane_fence || !mtl4_lane_rfence) return;
+    if (residency && !detach_on()) [q addResidencySet:residency];
+    mtl4_bootstrap_fence(q, mtl4_lane_fence);
+    mtl4_lane_q = q;
+    fprintf(stderr, "winmac_metal: ray structure queue on\n");
+}
+
+// WINMAC_METAL_FRAME_OVERLAP=1 (needs the lane): the first submissions of a frame (the head) run on a queue of their own,
+// beside what the last frame still has to do after its upscale (the tail). `overlap_guard.rs` compares what both read and
+// write and marks the submissions that can go there; the first one without the mark waits for both.
+static id mtl4_head_q;
+static id<MTLFence> mtl4_head_fence, mtl4_head_rfence;
+static id<MTLEvent> mtl4_head_ev, mtl4_head_relay_ev;
+static id<MTLSharedEvent> mtl4_head_xev; // for a thread that waits for the head
+// One event per frame, in turn: a wait queued after a signal of the same event that has not run yet waits for that signal,
+// even when its own value has passed (measured on an M3 Max only). `tail`: all of a frame; `up`: its upscale.
+static id<MTLEvent> mtl4_tail_evs[4], mtl4_up_evs[4];
+#define mtl4_tail_ev(v) mtl4_tail_evs[(v) & 3]
+#define mtl4_up_ev(v) mtl4_up_evs[(v) & 3]
+static u64 mtl4_head_v, mtl4_head_xval, mtl4_tail_v;
+static u64 mtl4_overlap_n[3]; // frames with a head, submissions of heads, all others
+static int mtl4_head_open;     // a head runs and nothing has waited for it yet
+static int mtl4_overlap_start; // a present came: the next submission starts a frame
+static int mtl4_up_pending;    // the upscale is encoded and not yet signalled
+enum { M4_ORDER_N = 9 };
+static int mtl4_head_state[M4_ORDER_N]; // M4_ORDER_GET of the head's queue
+// The depth target of the last upscale, which the tail still reads, and a spare one that the head draws into meanwhile.
+// The spare one is copied over it once the tail is done (`owed`: not yet). `swap`: this submission draws into the spare.
+static id<MTLTexture> mtl4_depth_live, mtl4_depth_spare;
+static int mtl4_depth_swap, mtl4_depth_owed;
+static id<MTLTexture> mtl4_depth_target(id<MTLTexture> t)
+{
+    return mtl4_depth_swap && t && (t.parentTexture ?: t) == mtl4_depth_live ? mtl4_depth_spare : t;
+}
+// The view of the spare depth target that is to it as `of` is to the live one.
+static id<MTLTexture> mtl4_depth_spare_view(id<MTLTexture> of)
+{
+    static id<MTLTexture> spare, view;
+    static MTLTextureType type;
+    static MTLTextureSwizzleChannels sw;
+    if (!of || !mtl4_depth_spare || (of.parentTexture ?: of) != mtl4_depth_live
+        || of.pixelFormat != mtl4_depth_spare.pixelFormat || of.mipmapLevelCount != 1 || of.arrayLength != 1) return nil;
+    const MTLTextureSwizzleChannels s = of.swizzle;
+    if (view && spare == mtl4_depth_spare && type == of.textureType && !memcmp(&s, &sw, sizeof(s))) return view;
+    spare = mtl4_depth_spare; type = of.textureType; sw = s;
+    view = [spare newTextureViewWithPixelFormat:of.pixelFormat textureType:type levels:NSMakeRange(0, 1)
+                                         slices:NSMakeRange(0, 1) swizzle:s];
+    return view;
+}
+static int mtl4_depth_spare_make(void)
+{
+    id<MTLTexture> t = mtl4_depth_live;
+    if (!t || t.textureType != MTLTextureType2D || t.mipmapLevelCount != 1 || t.sampleCount != 1) return 0;
+    if (mtl4_depth_spare && mtl4_depth_spare.width == t.width && mtl4_depth_spare.height == t.height
+        && mtl4_depth_spare.pixelFormat == t.pixelFormat) return 1;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:t.pixelFormat
+                                                                                 width:t.width height:t.height mipmapped:NO];
+    d.storageMode = MTLStorageModePrivate;
+    d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+    id<MTLTexture> n = [device newTextureWithDescriptor:d];
+    if (!n) return 0;
+    n.label = @"winmac spare depth";
+    make_resident(n);
+    if (mtl4_depth_spare) defer_unresident(mtl4_depth_spare); // a copy of it may still be on its way
+    mtl4_depth_spare = n;
+    return 1;
+}
+static void mtl4_head_make(void) API_AVAILABLE(macos(26.0))
+{
+    mtl4_head_q = nil; mtl4_head_open = 0; mtl4_up_pending = 0;
+    mtl4_depth_swap = 0; // (`mtl4_depth_owed` stays: m4q_restart_main)
+    if (!mtl4_set("WINMAC_METAL_FRAME_OVERLAP") || !mtl4_lane_q) return;
+    int made = 1;
+    for (int i = 0; i < 4; i++) {
+        mtl4_tail_evs[i] = [device newEvent]; mtl4_up_evs[i] = [device newEvent];
+        made &= mtl4_tail_evs[i] && mtl4_up_evs[i];
+    }
+    mtl4_head_ev = [device newEvent]; mtl4_head_relay_ev = [device newEvent]; mtl4_head_xev = [device newSharedEvent];
+    mtl4_head_fence = [device newFence]; mtl4_head_rfence = [device newFence];
+    mtl4_head_v = mtl4_head_xval = 0;
+    mtl4_tail_v = 1; // the frame under way, if a queue was replaced: the next one's head waits for its upscale too
+    memset(mtl4_head_state, 0, sizeof(mtl4_head_state));
+    id<MTL4CommandQueue> q = [device newMTL4CommandQueue];
+    if (!made || !q || !mtl4_head_ev || !mtl4_head_relay_ev || !mtl4_head_xev || !mtl4_head_fence || !mtl4_head_rfence) return;
+    if (residency && !detach_on()) [q addResidencySet:residency];
+    mtl4_bootstrap_fence(q, mtl4_head_fence);
+    mtl4_head_q = q;
+    fprintf(stderr, "winmac_metal: frame overlap on\n");
+}
+// What `q` runs from here on waits for the head, if one is open.
+static void mtl4_head_join(id<MTL4CommandQueue> q) API_AVAILABLE(macos(26.0))
+{
+    if (!mtl4_head_open) return;
+    [(id<MTL4CommandQueue>)mtl4_head_q signalEvent:mtl4_head_ev value:++mtl4_head_v];
+    [q waitForEvent:mtl4_head_ev value:mtl4_head_v];
+    mtl4_head_open = 0;
+}
+
+static void mtl4_signal_serial(id<MTL4CommandQueue> q, u64 serial) API_AVAILABLE(macos(26.0))
+{
+    if (!mtl4_relay_q) { [q signalEvent:event value:serial]; return; }
+    id<MTLEvent> ev = mtl4_head_q && q == mtl4_head_q ? mtl4_head_relay_ev : mtl4_relay_ev;
+    [q signalEvent:ev value:serial];
+    [(id<MTL4CommandQueue>)mtl4_relay_q waitForEvent:ev value:serial];
+    [(id<MTL4CommandQueue>)mtl4_relay_q signalEvent:event value:serial];
+}
+// One of a submission's command buffers is done: the submission is when all are.
+static void mtl4_part_done(_Atomic int *left, u64 serial)
+{
+    if (atomic_fetch_sub(left, 1) != 1) return;
+    mtl4_comp_mark(serial);
+    free(left);
+}
+
 static void (*mtl4_detach_disp_residency_fn)(void) = NULL;
 static _Atomic int mtl4_residency_released = 0;
 
@@ -240,6 +400,8 @@ static void mtl4_release_residency_on_halt(void)
     if (residency) {
         if (@available(macOS 26.0, *)) {
             if (mtl4_queue && !detach_on()) [(id<MTL4CommandQueue>)mtl4_queue removeResidencySet:residency];
+            if (mtl4_lane_q && !detach_on()) [(id<MTL4CommandQueue>)mtl4_lane_q removeResidencySet:residency];
+            if (mtl4_head_q && !detach_on()) [(id<MTL4CommandQueue>)mtl4_head_q removeResidencySet:residency];
         }
         if (mtl4_detach_disp_residency_fn) mtl4_detach_disp_residency_fn();
         if (@available(macOS 15.0, *)) {
@@ -258,6 +420,7 @@ static void mtl4_wake_all_waiters(void)
     u64 xval = atomic_load_explicit(&mtl4_xval, memory_order_acquire);
     if (event && serial > event.signaledValue) event.signaledValue = serial;
     if (mtl4_xev && xval > mtl4_xev.signaledValue) mtl4_xev.signaledValue = xval;
+    if (mtl4_head_xev && mtl4_head_xval > mtl4_head_xev.signaledValue) mtl4_head_xev.signaledValue = mtl4_head_xval;
     u64 shown = atomic_load_explicit(&mtl4_disp_val, memory_order_acquire);
     if (mtl4_disp_ev && shown > mtl4_disp_ev.signaledValue) mtl4_disp_ev.signaledValue = shown;
     if (completion_word && serial > 0) {
@@ -473,6 +636,7 @@ static void mtl4_sync_to_m3(id<MTLCommandBuffer> m3_cb)
         if (!mtl4_last_on_m3) {
             id<MTL4CommandQueue> q4 = (id<MTL4CommandQueue>)mtl4_queue;
             u64 v = ++mtl4_xval;
+            mtl4_head_join(q4);
             [q4 signalEvent:mtl4_xev value:v];
             [m3_cb encodeWaitForEvent:mtl4_xev value:v];
             mtl4_last_on_m3 = 1;
@@ -1013,8 +1177,12 @@ static void mtl4_cmd_init(void)
 
         mtl4_queue = q4;
         mtl4_xev = xev;
+        mtl4_relay_make();
+        mtl4_lane_make();
+        mtl4_head_make();
         mtl4_fence = f4;
         mtl4_rfence = rf4;
+        mtl4_aside_fence = [device newFence];
         mtl4_bootstrap_fence(q4, f4);
         m4q_start();
         mtl4_fx_init();

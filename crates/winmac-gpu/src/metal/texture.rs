@@ -1474,6 +1474,13 @@ fn pack_lpt_buckets(weights: &[u64], workers: usize) -> Vec<Vec<usize>> {
     buckets
 }
 
+/// `WINMAC_METAL_FRAME_OVERLAP`: the textures about to be uploaded.
+fn tell_overlap(work: &[DirtyWork]) {
+    if crate::overlap_guard::on() {
+        work.iter().for_each(|dw| crate::overlap_guard::upload(dw.tex.title_range()));
+    }
+}
+
 fn detile_work_lpt(work: Vec<DirtyWork>, stream: &mut Stream) -> Vec<Staging> {
     if work.is_empty() {
         return Vec::new();
@@ -1573,6 +1580,7 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     if work.is_empty() {
         return Vec::new();
     }
+    tell_overlap(&work);
     if upload_assist_untried_on() {
         return detile_work_lpt(work, stream);
     }
@@ -1780,6 +1788,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     }
     // Phase 2 (parallel): read memory, hash/detile dirty subresources/rows with
     // zero `watch` locks held.
+    tell_overlap(&work);
     detile_work_lpt(work, stream)
 }
 
@@ -3993,6 +4002,16 @@ impl MetalTexture {
         Some(v)
     }
 
+    /// The texture or the view of it with `resource_id`.
+    pub(crate) fn view_named(&self, resource_id: u64) -> Option<Handle> {
+        if resource_id == self.resource_id {
+            return Some(self.handle);
+        }
+        // (A view for heap entries alone may be a place in a pool: its handle is no texture.)
+        let views = self.views.read().unwrap_or_else(|e| e.into_inner());
+        views.iter().find(|((_, id_only), v)| !id_only && v.resource_id == resource_id).map(|(_, v)| v.handle)
+    }
+
     /// mac (`WINMAC_METAL_SMALL_ATOMICS`): the title's 8 or 16-bit format,
     /// as Metal has it, of a texture kept as R32Uint (`super::wide_small`).
     pub(crate) fn small_format(&self) -> Option<u64> {
@@ -4154,6 +4173,13 @@ impl MetalTexture {
 
     pub(crate) fn twin_newer(&self) -> Option<&AtomicU8> {
         self.twin.get().and_then(Option::as_ref).map(|t| &t.newer)
+    }
+
+    /// The title memory of all of it, as `crate::resource::byte_range` tells it for the title's resource
+    /// (`crate::overlap_guard` compares the two).
+    pub(crate) fn title_range(&self) -> (u64, u64) {
+        let texels = [self.width, self.height, self.depth_or_layers, self.samples].iter().map(|&n| u64::from(n.max(1))).product::<u64>();
+        (self.memory as u64, self.memory as u64 + texels * 32 + (1 << 16))
     }
 
     /// Records compute conversions between this depth/stencil texture and its

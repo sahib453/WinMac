@@ -945,6 +945,8 @@ static BOOL present_mtl4_body_impl(
     }
 
     id<MTL4CommandQueue> q4 = (id<MTL4CommandQueue>)mtl4_queue;
+    mtl4_overlap_start = 1;
+    mtl4_head_join(q4);
     id<MTL4CommandQueue> dq4 = (id<MTL4CommandQueue>)mtl4_disp_queue;
     id<MTL4ArgumentTable> at_v = (id<MTL4ArgumentTable>)mtl4_at_pres_v;
     id<MTL4ArgumentTable> at_f = (id<MTL4ArgumentTable>)mtl4_at_pres_f;

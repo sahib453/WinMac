@@ -1303,6 +1303,7 @@ pub(crate) fn copy_into(m: &Metal, stream: &mut Stream, dest: u64, source: u64, 
         return Vec::new();
     };
     stream.rt_copy(object.handle, from.object.handle, compacting);
+    stream.aside();
     STAGE3[2].fetch_add(1, Ordering::Relaxed);
     if compacting {
         STAGE3[3].fetch_add(1, Ordering::Relaxed);
@@ -1364,7 +1365,7 @@ fn stand_in(m: &Metal) -> Option<&'static StandIn> {
         let object = Object::new(m, desc[0].size)?;
         let mut s = Stream::default();
         s.build_bottom(object.handle, 0, desc[0].scratch, 0, &[words]);
-        if let Err(at) = m.submit(&mut s) {
+        if let Err((at, _)) = m.submit(&mut s) {
             tracing::warn!(at, "metal rt: the stand-in bottom level's build was refused; no Metal structure is built");
             return None;
         }
@@ -1761,12 +1762,37 @@ pub(crate) fn ask_of_another_type(kind: u32) {
     }
 }
 
+/// `WINMAC_METAL_RT_LANE`: the title memory last written by copies on the structures' own queue.
+static ANSWERED: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn answered_aside(at: u64, len: u64) {
+    let mut last = ANSWERED.lock().unwrap_or_else(|e| e.into_inner());
+    // The title answers into the same places again and again.
+    last.retain(|&(from, to)| from < at || to > at + len);
+    if last.len() == 1024 {
+        // Too many to keep apart: one range over them all. Copies from between them wait too.
+        let all = last.iter().fold((at, at + len), |all, &(from, to)| (all.0.min(from), all.1.max(to)));
+        last.clear();
+        last.push(all);
+        return;
+    }
+    last.push((at, at + len));
+}
+
+/// Whether a copy from `at` may read what one of those copies writes.
+pub(crate) fn reads_answer(at: u64, len: u64) -> bool {
+    ANSWERED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(from, to)| at < to && from < at + len)
+}
+
 /// Answers the title's asks for a compacted size. The
 /// qword is set to 0 on the CPU now; for a structure this call built, its compacted size (which
 /// the library writes into the layer's sizes buffer once the build has run, [`Stream::rt_size`])
 /// is then copied over its low dword on the list: the sizes first, then the copies, after the
 /// call's builds. What the commands name, and the title addresses the GPU writes into `written`.
+///
+/// With `WINMAC_METAL_RT_LANE` the copies go with the builds, and a copy of an answer follows them ([`reads_answer`]).
 fn answer(stream: &mut Stream, asks: &[(u64, u64)], written: &mut Vec<u64>) -> Vec<Kept> {
+    let lane = crate::mac_switches::metal_rt_lane();
     let mut kept = Vec::new();
     let Some(sizes) = sizes().filter(|_| !asks.is_empty()) else { return kept };
     let mut copies = Vec::new();
@@ -1803,6 +1829,12 @@ fn answer(stream: &mut Stream, asks: &[(u64, u64)], written: &mut Vec<u64>) -> V
     }
     for (slot, place, ask) in copies {
         stream.copy((sizes.buffer.handle(), slot), (place.handle, place.offset), 4);
+        if lane {
+            stream.aside();
+            answered_aside(ask, 8);
+        } else {
+            stream.needs_aside();
+        }
         stream.fix_place(2, 3, ask, 4);
         written.push(ask);
     }
@@ -2096,6 +2128,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             if !job.top {
                 for (handle, slot) in pending_sizes.drain(..) {
                     stream.rt_size(handle, slot);
+                    stream.aside();
                 }
             }
             publish_batch(&mut pending);
@@ -2221,6 +2254,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             }
             let (how, scratch) = if refits.is_some() { (RT_REFIT, desc.refit_scratch.max(256)) } else { (0, desc.scratch) };
             stream.build_top(object.handle, desc.usage | how, scratch, (data.handle, records_at(n as usize) as u64), (data.handle, COUNT_AT as u64), n.max(1));
+            stream.aside();
             count(C_TOPS, 1);
             let built = Arc::new(Built {
                 object, top: true, empty: false, shared: false, usage: desc.usage,
@@ -2238,6 +2272,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             if pending_sizes.iter().any(|(h, _)| *h == object.handle) {
                 for (handle, slot) in pending_sizes.drain(..) {
                     stream.rt_size(handle, slot);
+                    stream.aside();
                 }
             }
             if refit {
@@ -2246,6 +2281,10 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
                 stream.build_bottom(object.handle, desc.usage, desc.scratch, unmapped, &words);
             }
             object.bump_epoch();
+            // Not one that reads the title's own vertices or indices: the title may write them again after it.
+            if fixes.is_empty() {
+                stream.aside();
+            }
             for (operand, at, len) in fixes {
                 stream.fix_place(operand, operand + 1, at, len);
             }
@@ -2269,9 +2308,14 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
     }
     for (handle, slot) in pending_sizes {
         stream.rt_size(handle, slot);
+        stream.aside();
     }
+    let lane = crate::mac_switches::metal_rt_lane();
     for (src, dst, bytes) in pending_side_copies {
         stream.copy(src, dst, bytes);
+        if lane {
+            stream.aside();
+        }
     }
     publish_batch(&mut pending);
     kept
@@ -2563,7 +2607,7 @@ fn empty(m: &Metal) -> Option<&'static Empty> {
         data.write(records, &[Record { transform: [0; 12], options: 0, mask: 0, table: 0, user: 0, bottom: stand.object.id }]);
         let mut s = Stream::default();
         s.build_top(object.handle, 0, desc[0].scratch, (data.handle, records as u64), (data.handle, COUNT_AT as u64), 1);
-        if let Err(at) = m.submit(&mut s) {
+        if let Err((at, _)) = m.submit(&mut s) {
             tracing::warn!(at, "metal rt: the empty top level's build was refused");
             return None;
         }

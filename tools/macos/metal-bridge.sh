@@ -4475,11 +4475,23 @@ enum {
     K_RESOLVE = 43,  // ResolveSubresource: multisample texture, slice, level, single-sample texture, slice, level
     K_CLEAR_RECT = 44, // target, first slice, level, slices, type (0 float, 1 unsigned, 2 signed), x|y, w|h, v0|v1, v2|v3
     K_WIRE_RESOLVE = 45, // WINMAC_WIRE_OVERLAY (wire-overlay.h)
+    K_OVERLAP = 46, // WINMAC_METAL_FRAME_OVERLAP: M4_OV_* flags, and with M4_OV_SPARE the heap, the depth target's view and
+                    // the slots the next dispatch reads, that view's first
     K_RAIN_RESOLVE = 48, // WINMAC_RAIN_LAYER (wire-overlay.h)
     K_SMOOTH_CONES = 49, // cones-smooth.h
     K_CHARACTER_GRAPH = 51, // character-graph.h
  // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
 };
+// Marks in a command's header, above its length (WINMAC_METAL_RT_ASIDE, Metal 4 only; the recorder's `Stream::mark`):
+// a structure command nothing of the title's can depend on but a trace, and a command that reads what such ones wrote.
+#define OP_NEEDS_ASIDE (1ull << 32)
+#define OP_ASIDE (1ull << 33)
+// K_OVERLAP, first in a submission: it may run beside the last frame's end (and it writes the depth target).
+#define M4_OV_BESIDE 1ull
+#define M4_OV_DEPTH 2ull
+// Before a dispatch: it reads the depth target (and it can read the spare one instead).
+#define M4_OV_NEEDS 4ull
+#define M4_OV_SPARE 8ull
 
 #include "fg-ui-split.h"
 
@@ -8285,6 +8297,9 @@ static NTSTATUS submit(void *p)
                 }
                 break;
             }
+            case K_OVERLAP: // the Metal 3 path has one queue
+                if (len < 2) ok = 0;
+                break;
             default:
                 ok = 0;
             }

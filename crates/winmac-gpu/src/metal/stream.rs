@@ -92,6 +92,8 @@ pub(crate) enum Kind {
     ClearRect = 44,
     /// `WINMAC_WIRE_OVERLAY`: darkens an upscaled output by a wire coverage target ([`Stream::wire_resolve`]).
     WireResolve = 45,
+    /// `WINMAC_METAL_FRAME_OVERLAP`: what of a submission may run beside the last frame ([`Stream::overlap_beside`]).
+    Overlap = 46,
     /// `WINMAC_RAIN_LAYER`: puts the layer of the raindrops over an upscaled output ([`Stream::rain_resolve`]).
     RainResolve = 48,
     /// `WINMAC_CONES_SMOOTH`: smooths the contact darkening right after its pass ([`Stream::smooth_cones`]).
@@ -336,6 +338,38 @@ impl Stream {
         self.commands += 1;
     }
 
+    /// `WINMAC_METAL_RT_ASIDE`: the structure command just recorded reads nothing of the title's memory, so the bridge
+    /// may run it beside everything that does not read what it writes ([`Stream::needs_aside`]).
+    pub(crate) fn aside(&mut self) {
+        self.mark(1 << 33);
+    }
+
+    /// The command just recorded, or one recorded next, may read what structure commands put aside write.
+    pub(crate) fn needs_aside(&mut self) {
+        self.mark(1 << 32);
+    }
+
+    /// Commands alone that wait for what structure commands put aside write.
+    pub(crate) fn wait_aside() -> Self {
+        let mut s = Self::default();
+        s.barrier();
+        s.needs_aside();
+        s
+    }
+
+    /// Sets `bit` in the header of the last command (the bridge's `OP_ASIDE` and `OP_NEEDS_ASIDE`).
+    fn mark(&mut self, bit: u64) {
+        if crate::mac_switches::metal_rt_aside() {
+            self.mark_header(bit);
+        }
+    }
+
+    fn mark_header(&mut self, bit: u64) {
+        if let Some(header) = self.last_op.checked_sub(1).and_then(|at| self.words.get_mut(at)) {
+            *header |= bit;
+        }
+    }
+
     pub(crate) fn spatial_upscale(&mut self, src: Handle, dst: Handle, input: [u32; 2], output: [u32; 2]) {
         self.push(Kind::SpatialUpscale, &[src, dst, input[0].into(), input[1].into(), output[0].into(), output[1].into()]);
     }
@@ -548,6 +582,70 @@ impl Stream {
         self.words.push(flags);
         self.commands += 1;
         self.held = Some(at);
+    }
+
+    /// `WINMAC_METAL_FRAME_OVERLAP`, the first word of a submission: it may run beside the last frame's end. `depth`: it
+    /// writes the depth target.
+    pub(crate) fn overlap_beside(&mut self, depth: bool) {
+        self.overlap(&[1 | u64::from(depth) << 1]);
+    }
+
+    /// The next dispatch reads the depth target the commands before it wrote.
+    pub(crate) fn overlap_needs_depth(&mut self) {
+        self.overlap(&[4]);
+    }
+
+    /// The same, and it can read the spare target instead: `slots` are all it reads of `heap`, and the first holds the
+    /// depth target's view `view`.
+    pub(crate) fn overlap_reads_spare(&mut self, heap: Handle, view: Handle, slots: &[u64]) {
+        let mut words = vec![4 | 8, heap, view];
+        words.extend_from_slice(slots);
+        self.overlap(&words);
+    }
+
+    /// (Not [`Stream::push`]: it does nothing on the GPU, so what is known of the dispatches before it still holds.)
+    fn overlap(&mut self, words: &[u64]) {
+        self.held = None;
+        self.last_barrier = false;
+        self.words.push(Kind::Overlap as u64 | (words.len() as u64 + 1) << 16);
+        self.words.extend_from_slice(words);
+    }
+
+    /// What `crate::overlap_guard` has to know of this stream beside its entries. Every kind the recorder makes no entry
+    /// for is untold, a new one too.
+    pub(crate) fn unrecorded(&self) -> crate::overlap_guard::Told {
+        const OVERLAP: u64 = Kind::Overlap as u64;
+        const BARRIER: u64 = Kind::Barrier as u64;
+        // (`crate::overlap_guard::twin` tells of a `SyncDepth` that a submission adds.)
+        const TOLD: [Kind; 29] = [
+            Kind::Dispatch, Kind::Copy, Kind::Fill, Kind::Pass, Kind::EndPass, Kind::RenderPipeline, Kind::Raster,
+            Kind::Viewports, Kind::Scissors, Kind::BlendColor, Kind::StencilRef, Kind::Args, Kind::Draw, Kind::DrawIndexed,
+            Kind::DrawMesh, Kind::Upload, Kind::Download, Kind::DrawGeometry, Kind::CopyTexture, Kind::Indirect,
+            Kind::VertexBuffers, Kind::SyncDepth, Kind::ClearUav, Kind::ExpandRectsIndirect, Kind::TemporalUpscale,
+            Kind::Drain, Kind::Resolve, Kind::ClearRect, Kind::Barrier,
+        ];
+        let mut told = crate::overlap_guard::Told::default();
+        let mut in_head = None;
+        let mut at = 0;
+        while let Some(&header) = self.words.get(at) {
+            let (kind, len) = (header & 0xffff, (header >> 16 & 0xffff) as usize);
+            if len == 0 {
+                break;
+            }
+            if kind == OVERLAP {
+                if self.words[at + 1] & (4 | 8) == 4 {
+                    in_head = in_head.or(Some(told.untold));
+                }
+            } else {
+                told.commands |= kind != BARRIER;
+                if !TOLD.iter().any(|&k| k as u64 == kind) {
+                    told.untold = told.untold.or(Some(kind));
+                }
+            }
+            at += len;
+        }
+        told.untold_in_head = in_head.unwrap_or(told.untold);
+        told
     }
 
     fn run_clear(&mut self) {
@@ -1402,6 +1500,21 @@ mod tests {
         // SAFETY: the sealed address points at the stream's own bytes.
         let copied = unsafe { std::slice::from_raw_parts(w[9] as *const u8, 20) };
         assert_eq!(copied, &[1u8; 20]);
+    }
+
+    #[test]
+    fn a_mark_goes_in_the_header_of_the_last_command_alone() {
+        let mut s = Stream::default();
+        s.mark_header(1 << 33); // nothing recorded: nothing to mark
+        s.rt_size(40, (50, 8));
+        s.mark_header(1 << 33);
+        s.dispatch(9, [8, 8, 1], (3, 4), &[1u8; 20], [2, 1, 1]);
+        s.mark_header(1 << 32);
+        let w = s.words();
+        assert_eq!(w[0], 35 | 4 << 16 | 1 << 33);
+        assert_eq!(&w[1..4], &[40, 50, 8]);
+        assert_eq!(w[4], 1 | 12 << 16 | 1 << 32);
+        assert_eq!(w[5], 9);
     }
 
     #[test]

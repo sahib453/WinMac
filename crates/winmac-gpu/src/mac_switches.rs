@@ -1270,6 +1270,34 @@ pub(crate) fn metal_rt_ordered() -> bool {
     metal_rt_and(&ON, "WINMAC_METAL_RT_ORDERED", "a top level's contributions and instance array are written on the list beside its build")
 }
 
+/// mac, `WINMAC_METAL_RT_ASIDE=1` (off unless set; needs [`metal_rt`]): structure commands that
+/// read only WinMac's own memory run beside the rest of the frame; only what traces waits for them.
+pub(crate) fn metal_rt_aside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    metal_rt_and(
+        &ON,
+        "WINMAC_METAL_RT_ASIDE",
+        "ray-structure builds run beside other GPU work, and only what traces waits for them",
+    )
+}
+
+/// mac, `WINMAC_METAL_RT_LANE=1` (off unless set; needs [`metal_rt_aside`] and the bridge's `WINMAC_METAL_EVENT_RELAY=1`):
+/// those commands run on a Metal queue of their own, with the answers to the title's asks for compacted sizes.
+pub(crate) fn metal_rt_lane() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let set = |name: &str| std::env::var(name).is_ok_and(|v| v.trim() == "1");
+        set("WINMAC_METAL_RT_LANE") && set("WINMAC_METAL_EVENT_RELAY") && metal_rt_aside()
+    })
+}
+
+/// mac, `WINMAC_METAL_FRAME_OVERLAP=1` (off unless set; needs [`metal_rt_lane`]): a frame's start runs beside the last
+/// frame's work after its upscale (`crate::overlap_guard`).
+pub(crate) fn metal_frame_overlap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WINMAC_METAL_FRAME_OVERLAP").is_ok_and(|v| v.trim() == "1") && metal_rt_lane())
+}
+
 /// mac, `WINMAC_METAL_RT_SKIP_STATIC_TLAS=1` (off unless set; needs [`metal_rt`]): skips
 /// rebuilding a top-level acceleration structure when its usage, instance descriptions,
 /// resolved bottom-level handles/epochs, and positions-pool offsets are identical to the

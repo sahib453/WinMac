@@ -408,7 +408,31 @@ static void m4q_forget_timeouts(void)
 // The main queue's part: `mtl4_queue` and the fences are the new ones already.
 static void m4q_restart_main(int abandon) API_AVAILABLE(macos(26.0))
 {
+    // The queues beside the old one go with it. Where nothing is given up they may still hold work that the old main queue
+    // never waited for: each signals an event of its own after it, and the new main queue and the new relay (so no serial
+    // counts as done before those of the old relay) wait for all of them.
+    NSMutableArray *old = [NSMutableArray new];
+    for (id q in @[ mtl4_lane_q ?: NSNull.null, mtl4_head_q ?: NSNull.null, mtl4_relay_q ?: NSNull.null ])
+        if (q != NSNull.null) [old addObject:q];
+    NSMutableArray<id<MTLSharedEvent>> *after = [NSMutableArray new];
+    for (id<MTL4CommandQueue> q in abandon ? @[] : old) {
+        id<MTLSharedEvent> ev = [device newSharedEvent];
+        if (!ev) { fprintf(stderr, "winmac_metal: mtl4 queue replaced without waiting for one beside it\n"); continue; }
+        [q signalEvent:ev value:1];
+        [after addObject:ev];
+    }
+    [m4q_kept addObjectsFromArray:old];
+    [m4q_kept addObjectsFromArray:after];
+    for (id<MTLSharedEvent> ev in after) [(id<MTL4CommandQueue>)mtl4_queue waitForEvent:ev value:1];
     mtl4_bootstrap_fence((id<MTL4CommandQueue>)mtl4_queue, mtl4_fence);
+    mtl4_relay_make();
+    for (id<MTLSharedEvent> ev in after) if (mtl4_relay_q) [(id<MTL4CommandQueue>)mtl4_relay_q waitForEvent:ev value:1];
+    mtl4_lane_make();
+    mtl4_head_make();
+    if (abandon) mtl4_depth_owed = 0; // else the new queue copies the spare depth target home, after the head that drew it
+    // Without one the builds are encoded with the rest (`mtl4_need_queue_bar` below orders what came before).
+    mtl4_aside_fence = [device newFence];
+    mtl4_aside_armed = 0; mtl4_aside_due = 0;
     mtl4_rfence_armed = 0;
     mtl4_last_was_render = 0;
     mtl4_last_on_m3 = 0;     // the next Metal 3 work waits for the new queue

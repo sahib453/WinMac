@@ -115,6 +115,8 @@ enum SubmitJob {
         stream: super::Stream,
         staging: Vec<super::texture::Staging>,
         coalesce_hint: bool,
+        /// `WINMAC_METAL_FRAME_OVERLAP`: as [`Packet::beside`].
+        beside: Option<bool>,
     },
     Signal {
         fence: usize,
@@ -292,6 +294,7 @@ pub(crate) fn present(
     };
     if !m.has_layer() || frame.is_multiple_of(super::REFIT) {
         flush_submits();
+        crate::overlap_guard::presented();
         note_present_on_submit(frame);
         capture_photo_if_pending(m, texture.as_deref(), pq);
         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
@@ -315,6 +318,7 @@ pub(crate) fn present(
         }
         *pending += 1;
     }
+    crate::overlap_guard::presented();
     enqueue_submit(SubmitJob::Present { frame, size, texture, pq, overlay });
 }
 
@@ -548,7 +552,7 @@ fn pump(s: &mut State) -> u32 {
     }
     let State { held, .. } = s;
     let fence = |f: usize| pending_fence_value(f);
-    let submit_chunk = |items: Vec<(Arc<Segment>, bool)>| {
+    let submit_chunk = |items: Vec<(Arc<Segment>, bool)>, mut beside: Option<bool>| {
         static REUSE: OnceLock<bool> = OnceLock::new();
         let reuse = *REUSE.get_or_init(|| crate::switch::on("WINMAC_PACKET_REUSE"));
         let first_words = items.first().map_or(0, |(segment, _)| segment.stream.words().len());
@@ -581,10 +585,20 @@ fn pump(s: &mut State) -> u32 {
                         crate::list::metal::twin_submitted(u.first, u.late, u.last, newer.load(Ordering::Relaxed));
                     newer.store(after, Ordering::Relaxed);
                     if let Some(to_depth) = to_depth {
-                        u.depth.record_twin_sync(to_depth, &mut prelude);
+                        if u.depth.record_twin_sync(to_depth, &mut prelude) {
+                            crate::overlap_guard::twin(u.depth.title_range());
+                        }
                     }
                 }
+                // `WINMAC_METAL_RT_LANE`: a copy recorded before the answer it reads was.
+                if segment.copied.iter().any(|&(at, len)| super::rt::reads_answer(at, len)) {
+                    batch_words.stream(super::Stream::wait_aside());
+                }
                 if !prelude.is_empty() {
+                    // It reads or writes a depth target that no entry tells of.
+                    if beside.take().is_some() {
+                        crate::overlap_guard::end("a depth twin");
+                    }
                     batch_words.stream(prelude);
                 }
                 // `WINMAC_WIRE_OVERLAY`: the frame's first wire coverage starts from none, and its wires are moved
@@ -666,9 +680,19 @@ fn pump(s: &mut State) -> u32 {
                 o.staging.extend(super::pages::take_gpu_patches(&mut patch_stream));
             }
             if !patch_stream.is_empty() {
+                crate::overlap_guard::patched();
+                if beside.take().is_some() {
+                    crate::overlap_guard::end("patches");
+                }
                 batch_words = batch_words.prepend(patch_stream);
             }
         }
+        if let Some(depth) = beside {
+            let mut mark = super::Stream::default();
+            mark.overlap_beside(depth);
+            batch_words = batch_words.prepend(mark);
+        }
+        batch_words.beside = beside;
         enqueue_submit(SubmitJob::Batch { seq: 0, words: batch_words, keep_bytes, owed: o });
     };
     // Stream large batches as reasonably-sized command buffers: first chunk
@@ -683,15 +707,35 @@ fn pump(s: &mut State) -> u32 {
         let mut non_empty = 0usize;
         let mut words = 0usize;
         let mut first = true;
+        let guard = crate::overlap_guard::on();
+        let mut beside: Option<bool> = None;
         for (seg, barrier) in items {
             let w = seg.stream.words().len();
+            let mut next = None;
+            if guard {
+                next = crate::overlap_guard::piece(&seg.touched, seg.stream.unrecorded(), seg.wire_cover.is_some());
+                // A submission is wholly beside the last frame or not at all.
+                if !crate::overlap_guard::one_submission(beside, next) && non_empty > 0 {
+                    submit_chunk(std::mem::take(&mut chunk), beside);
+                    non_empty = 0;
+                    words = 0;
+                    first = false;
+                    beside = None;
+                }
+            }
             let (max_segs, max_words) = if first { (FIRST_MAX_SEGS, FIRST_MAX_WORDS) } else { (NEXT_MAX_SEGS, NEXT_MAX_WORDS) };
             if w > 0 && non_empty > 0 && (non_empty >= max_segs || words + w > max_words) {
-                submit_chunk(std::mem::take(&mut chunk));
+                submit_chunk(std::mem::take(&mut chunk), beside);
                 non_empty = 0;
                 words = 0;
                 first = false;
+                beside = None;
             }
+            // (After the split: a mark belongs to the submission its work goes into.)
+            beside = match (beside, next) {
+                (Some(a), Some(b)) => Some(a || b),
+                (_, next) => next,
+            };
             if w > 0 {
                 non_empty += 1;
                 words += w;
@@ -699,7 +743,7 @@ fn pump(s: &mut State) -> u32 {
             chunk.push((seg, barrier));
         }
         if !chunk.is_empty() {
-            submit_chunk(chunk);
+            submit_chunk(chunk, beside);
         }
     };
     let mut run = |_queue: usize, segments: Vec<Arc<Segment>>| {
@@ -932,7 +976,11 @@ fn upload_viewed() {
     // slots an exchange writes again take their entries late, below.
     let _mips = crate::mips::on().then(|| MIP_WORK.lock().unwrap_or_else(|e| e.into_inner()));
     if crate::mips::on() {
+        let before = uploads.words().len();
         staging.extend(super::mipcard::drain(&mut uploads));
+        if uploads.words().len() != before {
+            crate::overlap_guard::upload_untold("mip");
+        }
     }
     queue_uploads(uploads, staging);
     let elapsed = started.elapsed().as_nanos() as u64;
@@ -955,10 +1003,20 @@ pub(crate) fn queue_uploads(mut uploads: super::Stream, mut staging: Vec<super::
     let late_staging = crate::descriptor::metal::take_late(&mut uploads);
     let page_staging = super::pages::take_gpu_patches(&mut uploads);
     let coalesce_hint = late_staging.is_some() || page_staging.is_some() || crate::descriptor::metal::late_entries();
+    if late_staging.is_some() {
+        crate::overlap_guard::upload_untold("descriptor");
+    }
+    if page_staging.is_some() {
+        crate::overlap_guard::upload_untold("page table");
+    }
     staging.extend(late_staging);
     staging.extend(page_staging);
     if !uploads.is_empty() {
-        enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging, coalesce_hint });
+        let beside = crate::overlap_guard::uploaded().then_some(false);
+        if beside.is_some() {
+            uploads.overlap_beside(false);
+        }
+        enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging, coalesce_hint, beside });
     }
 }
 
@@ -1074,8 +1132,10 @@ fn workers() {
                     // and coalesce back-to-back queued non-empty Batches within the window so
                     // steady-state CB count stays low while an idle queue still commits immediately.
                     let mut job = match first {
-                        SubmitJob::Uploads { seq: up_seq, stream, staging, .. }
-                            if matches!(q.front(), Some(SubmitJob::Batch { words, .. }) if !words.is_empty()) =>
+                        // (Uploads draw into no depth target: only beside or not has to be the same.)
+                        SubmitJob::Uploads { seq: up_seq, stream, staging, beside, .. }
+                            if matches!(q.front(), Some(SubmitJob::Batch { words, .. })
+                                if !words.is_empty() && words.beside.is_some() == beside.is_some()) =>
                         {
                             let Some(SubmitJob::Batch { seq: b_seq, words, keep_bytes, mut owed }) = q.pop_front() else {
                                 unreachable!()
@@ -1093,6 +1153,7 @@ fn workers() {
                             q.front(),
                             Some(SubmitJob::Batch { words: next, .. })
                                 if !next.is_empty() && words.len() + next.len() <= limit
+                                    && crate::overlap_guard::one_submission(words.beside, next.beside)
                         ) {
                             let Some(SubmitJob::Batch { seq: next_seq, words: next_words, keep_bytes: next_keep, owed: next_owed }) =
                                 q.pop_front()
@@ -1149,11 +1210,12 @@ fn workers() {
                                 }
                                 Some(serial)
                             }
-                            Err(bad) => {
+                            Err((bad, part)) => {
                                 if STREAM_ERRORS.fetch_add(1, Ordering::Relaxed) == 0 {
                                     tracing::error!(word = bad, "metal: a recorded stream did not decode");
                                 }
-                                None
+                                // What was committed of it may still run: its memory is kept until that is done.
+                                (part != 0).then_some(part)
                             }
                         };
                         let mut owed = owed;
@@ -1184,7 +1246,14 @@ fn workers() {
                                     OWING.notify_one();
                                     serial
                                 }
-                                Err(_) => c.last,
+                                Err((_, part)) => {
+                                    if part != 0 {
+                                        c.last = c.last.max(part);
+                                        owe(&mut c.owed, part, Owed { staging, ..Default::default() });
+                                        OWING.notify_one();
+                                    }
+                                    c.last
+                                }
                             }
                         };
                         record_committed_token(seq, s);

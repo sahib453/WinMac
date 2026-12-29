@@ -1815,6 +1815,37 @@ pub(crate) fn view_ranges([tag, i, generation]: [u32; 3]) -> Option<([(u64, u64)
     views.list.get(i as usize).filter(|(_, current)| *current == generation).and_then(|(v, _)| of(v))
 }
 
+/// Whether nothing can be read or written through a descriptor slot's words: a view of no resource, or one whose record is
+/// no longer current.
+#[cfg(windows)]
+pub(crate) fn view_of_nothing([tag, i, generation]: [u32; 3]) -> bool {
+    let of = |view: &View| matches!(view, View::Shader(0, _) | View::Unordered(0, 0, _));
+    tag == VIEW_TAG
+        && if inline::kind(generation) != 0 {
+            inline::view_of(i, generation).is_none_or(|v| of(&v))
+        } else {
+            views_read().list.get(i as usize).is_none_or(|(v, current)| *current != generation || of(v))
+        }
+}
+
+/// Whether a descriptor slot's words name a view of a texture.
+#[cfg(windows)]
+pub(crate) fn view_of_texture([tag, i, generation]: [u32; 3]) -> bool {
+    let of = |view: &View| match view {
+        View::Shader(r, _) => crate::resource::buffer_bytes(*r as This).is_none(),
+        View::Unordered(r, _, _) => crate::resource::buffer_bytes(*r as This).is_none(),
+        View::Placed(_, resource, _) => resource[0] != 1,
+        _ => false,
+    };
+    if tag != VIEW_TAG {
+        return false;
+    }
+    if inline::kind(generation) != 0 {
+        return inline::view_of(i, generation).is_some_and(|v| of(&v));
+    }
+    views_read().list.get(i as usize).is_some_and(|(v, current)| *current == generation && of(v))
+}
+
 /// The view recorded at `handle`, if one is (and its resource is alive),
 /// pinned until the returned value is dropped.
 #[cfg(any(windows, test))]

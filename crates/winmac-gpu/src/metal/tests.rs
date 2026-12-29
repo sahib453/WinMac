@@ -363,7 +363,7 @@ fn check_triangle(name: &str, mesh: bool, fragment: &[u8], want: [u8; 4]) {
         s.draw(TRIANGLE, 0, 3, 1, 0);
     }
     s.end_pass();
-    let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+    let serial = m.submit(&mut s).unwrap_or_else(|(bad, _)| panic!("the stream stopped at word {bad}"));
     assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
     assert_eq!(m.errors(), 0, "a command buffer ended in an error");
     let mut pixels = vec![0u8; 64 * 64 * 4];
@@ -409,7 +409,7 @@ fn a_rectangle_clear_of_a_target_with_no_shader_write_keeps_the_texels_outside()
         // One that reaches past the target is cut to it; one outside it clears nothing.
         s.clear_rect(target.handle, (0, 0, 1), kind, [60, 60, 100, 100], words);
         s.clear_rect(target.handle, (0, 0, 1), kind, [64, 0, 8, 8], words);
-        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("format {format}: the stream stopped at word {bad}"));
+        let serial = m.submit(&mut s).unwrap_or_else(|(bad, _)| panic!("format {format}: the stream stopped at word {bad}"));
         assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
         assert_eq!(m.errors(), 0, "a command buffer ended in an error");
         let mut pixels = vec![0u8; 64 * 64 * 4];
@@ -522,7 +522,7 @@ fn a_dual_source_blend_reads_the_pixel_programs_second_target() {
     s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
     s.draw(3, 0, 3, 1, 0);
     s.end_pass();
-    let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+    let serial = m.submit(&mut s).unwrap_or_else(|(bad, _)| panic!("the stream stopped at word {bad}"));
     assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
     assert_eq!(m.errors(), 0, "a command buffer ended in an error");
     let mut pixels = vec![0u8; 64 * 64 * 4];
@@ -611,7 +611,7 @@ fn the_rain_layer_goes_over_the_upscaled_picture() {
         let u = rain_layer::Upscale { input: [64, 64], output: [128, 128], jitter, depth_resource_id: seen, near: 7.5 };
         rain_layer::resolve(&mut s, layer, t, &u, edge, [1.0; 2]);
     }
-    let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+    let serial = m.submit(&mut s).unwrap_or_else(|(bad, _)| panic!("the stream stopped at word {bad}"));
     assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
     assert_eq!(m.errors(), 0, "a command buffer ended in an error");
     let through = [0.95f32, 0.98, 1.0, 0.2];
@@ -706,7 +706,7 @@ fn an_input_layout_reads_vertex_buffers_through_metals_vertex_fetch() {
     s.vertex_buffers(&[(0, w.handle, 0, 12)]);
     s.draw(3, 0, 6, 1, 0);
     s.end_pass();
-    let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+    let serial = m.submit(&mut s).unwrap_or_else(|(bad, _)| panic!("the stream stopped at word {bad}"));
     assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
     assert_eq!(m.errors(), 0, "a command buffer ended in an error");
     let mut pixels = vec![0u8; 64 * 64 * 4];
@@ -794,7 +794,7 @@ fn rectangle_lists_draw_through_the_geometry_emulation() {
             s.draw_geometry(pipeline.threads, None, 24, 2, 0, 0, 0);
         }
         s.end_pass();
-        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        let serial = m.submit(&mut s).unwrap_or_else(|(bad, _)| panic!("the stream stopped at word {bad}"));
         assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
         assert_eq!(m.errors(), 0, "a command buffer ended in an error");
         let mut pixels = vec![0u8; 64 * 64 * 4];
@@ -950,7 +950,7 @@ fn indirect_dispatches_run_their_clamped_records_up_to_the_count() {
         let mut s = Stream::default();
         let what = stream::Indirect::Dispatch { pipeline: pipeline.handle, threads: pipeline.threads, heaps: (0, 0), arguments: &counter };
         s.indirect(what, (w.handle, 0), 16, 4, count.map(|_| (w.handle, 0x100)), 1 << 20);
-        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        let serial = m.submit(&mut s).unwrap_or_else(|(bad, _)| panic!("the stream stopped at word {bad}"));
         assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
         assert_eq!(m.errors(), 0, "a command buffer ended in an error");
         memory.words()[0x200 / 4]
@@ -1017,7 +1017,7 @@ fn gpu_written_arguments_drive_indirect_dispatch_in_one_submission() {
         list.barrier();
         let what = stream::Indirect::Dispatch { pipeline: consumer.handle, threads: consumer.threads, heaps: (0, 0), arguments: &output };
         list.indirect(what, (wrapped.handle, 0), 16, 4, Some((wrapped.handle, 0x100)), 1 << 20);
-        let serial = m.submit(&mut list).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        let serial = m.submit(&mut list).unwrap_or_else(|(bad, _)| panic!("the stream stopped at word {bad}"));
         assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
         assert_eq!(m.errors(), before, "a command buffer ended in an error");
         let mut expected = vec![SENTINEL; memory.len / 4];
@@ -1066,7 +1066,7 @@ fn gpu_written_single_record_uncounted_indirect_dispatch_in_one_submission() {
             }
             list.barrier();
         }
-        let serial = m.submit(&mut list).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        let serial = m.submit(&mut list).unwrap_or_else(|(bad, _)| panic!("the stream stopped at word {bad}"));
         assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish in round {round}");
         assert_eq!(m.errors(), before, "a command buffer ended in an error in round {round}");
         assert_eq!(memory.words()[0x200 / 4], 12, "round {round}: 3 + 4 + 5 groups from arguments the GPU wrote");
@@ -1219,7 +1219,7 @@ fn indirect_draws_run_their_records_up_to_the_count() {
             s.indirect(stream::Indirect::Draw { primitive: TRIANGLE }, (w.handle, 0), 16, 4, Some((w.handle, 0x300)), 1 << 20);
         }
         s.end_pass();
-        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        let serial = m.submit(&mut s).unwrap_or_else(|(bad, _)| panic!("the stream stopped at word {bad}"));
         assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
         assert_eq!(m.errors(), 0, "a command buffer ended in an error");
         let mut pixels = vec![0u8; 64 * 64 * 4];
@@ -4250,7 +4250,7 @@ fn the_dispatch_behind_a_drain_keeps_its_clamped_copy() {
                 s.indirect(what, (wr.handle, 0), 16, 1, None, 1 << 20);
                 s.barrier();
             }
-            let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+            let serial = m.submit(&mut s).unwrap_or_else(|(bad, _)| panic!("the stream stopped at word {bad}"));
             assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
             assert_eq!(m.errors(), 0);
             assert_eq!(count.words()[0], want, "mode {mode}, drains {drains:?}, round {round}");

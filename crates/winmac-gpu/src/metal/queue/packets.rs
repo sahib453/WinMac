@@ -23,6 +23,9 @@ pub(super) struct Packet {
     flat: Vec<u64>,
     parts: Option<Vec<Part>>,
     size: usize,
+    /// `WINMAC_METAL_FRAME_OVERLAP`: whether it runs beside the last frame, and then whether it draws into the spare depth
+    /// target (`crate::overlap_guard::piece`).
+    pub(super) beside: Option<bool>,
 }
 
 impl Packet {
@@ -35,6 +38,7 @@ impl Packet {
             flat: Vec::new(),
             parts: deferred.then(Vec::new),
             size: 0,
+            beside: None,
         }
     }
 

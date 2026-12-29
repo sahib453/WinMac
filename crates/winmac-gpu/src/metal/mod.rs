@@ -816,8 +816,8 @@ impl Metal {
 
     /// Encodes `stream` into one command buffer and commits it; the serial
     /// [`Metal::completed`] reaches when the GPU has finished it, or the
-    /// word where decoding stopped.
-    pub(crate) fn submit(&self, stream: &mut Stream) -> Result<u64, u64> {
+    /// word where decoding stopped and, if part of it was committed before that, the serial that part ends at (else 0).
+    pub(crate) fn submit(&self, stream: &mut Stream) -> Result<u64, (u64, u64)> {
         let words = stream.sealed();
         let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, ..Default::default() };
         // SAFETY: the entry's struct; the stream and its argument bytes
@@ -825,19 +825,19 @@ impl Metal {
         let began = Instant::now();
         unsafe { self.bridge.call(Call::Submit, &mut a) };
         SUBMIT_ALL_NS.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        if a.ok == 0 { Err(a.bad) } else { Ok(a.serial) }
+        if a.ok == 0 { Err((a.bad, a.serial)) } else { Ok(a.serial) }
     }
 
     /// [`Metal::submit`] of a stream sealed already ([`Stream::sealed`]),
     /// which nothing recorded into since.
-    pub(crate) fn submit_words(&self, words: &[u64]) -> Result<u64, u64> {
+    pub(crate) fn submit_words(&self, words: &[u64]) -> Result<u64, (u64, u64)> {
         let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, ..Default::default() };
         // SAFETY: the entry's struct; the words and the argument bytes they
         // point at outlive the call.
         let began = Instant::now();
         unsafe { self.bridge.call(Call::Submit, &mut a) };
         SUBMIT_ALL_NS.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        if a.ok == 0 { Err(a.bad) } else { Ok(a.serial) }
+        if a.ok == 0 { Err((a.bad, a.serial)) } else { Ok(a.serial) }
     }
 
     /// The last serial the GPU finished (one atomic load).

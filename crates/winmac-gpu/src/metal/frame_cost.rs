@@ -442,7 +442,7 @@ fn busy_frames(m: &Metal, sealed: &[Vec<&[u64]>], asks: Asks, frames: u64) -> [V
                     let from = Instant::now();
                     work(more / SUBMITS);
                     for scene in &scenes {
-                        last = m.submit_words(scene[part]).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+                        last = m.submit_words(scene[part]).unwrap_or_else(|(bad, _)| panic!("the stream stopped at word {bad}"));
                     }
                     took += from.elapsed();
                 }
