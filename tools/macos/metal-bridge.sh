@@ -1133,6 +1133,28 @@ static void install_mouse_monitor_main(void)
 }
 @end
 
+// WINMAC_METAL_FULLSCREEN_DIRECT=1: the title below leaves the title bar while
+// the window is in full screen. With it there macOS composes the window with the
+// desktop, though it is out of sight; without it the picture can be shown directly.
+static void title_out_of_full_screen(NSWindow *window, NSTitlebarAccessoryViewController *accessory)
+{
+    const char *e = getenv("WINMAC_METAL_FULLSCREEN_DIRECT");
+    if (!e || strcmp(e, "1")) return;
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    __weak NSWindow *weak = window;
+    [center addObserverForName:NSWindowWillEnterFullScreenNotification object:window queue:nil usingBlock:^(NSNotification *note) {
+        (void)note;
+        [accessory removeFromParentViewController];
+        weak.titleVisibility = NSWindowTitleVisible;
+    }];
+    [center addObserverForName:NSWindowDidExitFullScreenNotification object:window queue:nil usingBlock:^(NSNotification *note) {
+        (void)note;
+        if (![weak.titlebarAccessoryViewControllers containsObject:accessory]) [weak addTitlebarAccessoryViewController:accessory];
+        weak.titleVisibility = NSWindowTitleHidden;
+        [(WinMacTitleView *)accessory.view resizeForWindow:nil];
+    }];
+}
+
 // Keep Wine's window title for the Window menu and accessibility. Display it
 // beside the traffic lights, including any subsequent frame statistics.
 static void install_left_title(NSWindow *window)
@@ -1159,6 +1181,7 @@ static void install_left_title(NSWindow *window)
     [NSNotificationCenter.defaultCenter addObserver:container selector:@selector(resizeForWindow:)
         name:NSWindowDidResizeNotification object:window];
     [container resizeForWindow:nil];
+    title_out_of_full_screen(window, accessory);
 }
 
 #include "hdr.h"
