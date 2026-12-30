@@ -374,7 +374,7 @@ Take the switch out again once you have updated.
 
 **Applies to:** Apple family 9 (reported on M3 Max and M4 Max). On family 10 (M5 Pro) the fix lowers the frame rate.
 
-On some Macs (reported on M3 Max and M4 Max), far trees, forests and buildings vanish or appear for a single frame, about once a second, also when the camera is still. The fix is off by default because it lowers the frame rate on other Macs. Turn it on in one of these ways:
+On some Macs (reported on M3 Max and M4 Max), far trees, forests and buildings vanish or appear for a single frame, about once a second, also when the camera is still. On M3 and M4 a lighter fix, `WINMAC_MTL4_ALIAS_BEFORE=1`, is on by default after v0.1.22. If you still see it, or on an older version, turn on the full fix, which can lower the frame rate, in one of these ways:
 
 - **WinMac.app:** **World detail → Scenery flicker fix → On**.
 - **Command line:** put `WINMAC_WAIT_FOR_CULL=1` in front of the launcher:
@@ -384,7 +384,7 @@ On some Macs (reported on M3 Max and M4 Max), far trees, forests and buildings v
   ```
 
 - **v0.1.8 and older**, which do not have that switch: use `WINMAC_DRAIN_BEFORE=4fb41636` in the same place. It does the same thing.
-- **To try instead, without the wait for the GPU:** `WINMAC_MTL4_ALIAS_VISIBILITY=0 WINMAC_MTL4_ALIAS_BEFORE=1` in the same place. Measured on one M3 and one M5 Max only ([what it does](docs/tuning.md)).
+- **To try first on v0.1.22, without the wait for the GPU:** `WINMAC_MTL4_ALIAS_VISIBILITY=0 WINMAC_MTL4_ALIAS_BEFORE=1` in the same place. Measured on one M3, one M4 Pro and one M5 Max only ([what it does](docs/tuning.md)).
 
 What it costs: nothing measurable on an M3 Max (24.1 fps with it, 21 to 26 fps without). On a 24 GB M5 Pro with hardware rays, FSR 4 and frame generation at 1920x1080, it took the game from 25.1 fps to between 20.7 and 22.1 fps. If you do not see the blinking, leave it off.
 

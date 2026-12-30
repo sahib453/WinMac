@@ -8,7 +8,7 @@ mkdir -p "$root/tools/macos"
 cp tools/macos/play-main-mac.sh "$root/tools/macos/"
 cat > "$root/tools/macos/winmac.sh" <<'STUB'
 #!/bin/sh
-printf '%s\n' "${WINMAC_METAL_BUF_HEAP_MB-unset}${SHOW_ALIAS:+ ${WINMAC_MTL4_ALIAS_VISIBILITY-unset}}"
+printf '%s\n' "${WINMAC_METAL_BUF_HEAP_MB-unset}${SHOW_ALIAS:+ ${WINMAC_MTL4_ALIAS_VISIBILITY-unset} ${WINMAC_MTL4_ALIAS_BEFORE-unset}}"
 STUB
 chmod +x "$root/tools/macos/winmac.sh"
 check() {
@@ -26,8 +26,11 @@ mkdir -p "$root/target/metal"
 for family in 1007 1008 1009 1010; do
     printf '#!/bin/sh\necho %s\n' "$family" > "$root/target/metal/gpu-family"
     chmod +x "$root/target/metal/gpu-family"
-    if [ "$family" = 1009 ]; then check '256 0' SHOW_ALIAS=1; else check '32 unset' SHOW_ALIAS=1; fi
-    check '32 1' SHOW_ALIAS=1 WINMAC_METAL_BUF_HEAP_MB=32 WINMAC_MTL4_ALIAS_VISIBILITY=1
+    if [ "$family" = 1009 ]; then
+        check '256 0 1' SHOW_ALIAS=1
+        check '256 0 0' SHOW_ALIAS=1 WINMAC_MTL4_ALIAS_BEFORE=0
+    else check '32 unset unset' SHOW_ALIAS=1; fi
+    check '32 1 unset' SHOW_ALIAS=1 WINMAC_METAL_BUF_HEAP_MB=32 WINMAC_MTL4_ALIAS_VISIBILITY=1
     check 64 WINMAC_SET=16gb
 done
 # The 16 GB set says the same, for a start without the launcher.
