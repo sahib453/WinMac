@@ -867,6 +867,9 @@ static double mouse_dx, mouse_dy, mouse_scroll_y;
 static uint32_t mouse_held, mouse_pressed;
 static int mouse_captured, mouse_cursor_hidden, mouse_monitor_installed;
 static __weak NSWindow *mouse_window;
+// A mod's menu or page wants the pointer (`panel`, op 3): a click takes no capture then, and one there was is
+// given back when the mod is done. Main thread only.
+static int mods_want_pointer, mods_took_mouse;
 // The click held now: its last pressure (0..1), stage, and whether a pressure event came since its mouse down.
 // `press_capable`: the click's mouse down came from a pressure device (its associatedEventsMask has
 // NSEventMaskPressure; a plain mouse's has not).
@@ -949,6 +952,21 @@ static void set_mouse_captured_main(int on)
         press_capable = 0;
         os_unfair_lock_unlock(&mouse_lock);
     }
+}
+
+static void mods_pointer(int want)
+{
+    dispatch_async(dispatch_get_main_queue(), ^{
+        mods_want_pointer = want;
+        if (want && mouse_captured) {
+            mods_took_mouse = 1;
+            set_mouse_captured_main(0);
+        } else if (!want && mods_took_mouse) {
+            NSWindow *gw = mouse_window;
+            mods_took_mouse = 0;
+            if (gw && gw.isKeyWindow && NSApp.isActive) set_mouse_captured_main(1);
+        }
+    });
 }
 
 // A captured click's mouse down: a new press unless the other trigger's button is held already.
@@ -1070,7 +1088,7 @@ static void install_mouse_monitor_main(void)
             if (mouse_captured) {
                 if (pressure) [pressure_config() set];
                 press_down(event, 1u, pressure);
-            } else if (gw && event.window == gw && gw.isKeyWindow && NSApp.isActive) {
+            } else if (!mods_want_pointer && gw && event.window == gw && gw.isKeyWindow && NSApp.isActive) {
                 NSView *cv = gw.contentView;
                 NSPoint pt = cv ? [cv convertPoint:event.locationInWindow fromView:nil] : NSZeroPoint;
                 if (cv && NSPointInRect(pt, cv.bounds)) {
@@ -1664,10 +1682,13 @@ static id<MTLFXFrameInterpolator> mfx_get_frame_interpolator(
 //         1: the frame-rate counter (0 off, 1 on, 2 as WINMAC_METAL_FPS_OVERLAY says);
 //         2: the present filter (0 nearest, 1 linear, 2 MetalFX spatial, 3 as WINMAC_METAL_PRESENT_FILTER says);
 //         3: frame interpolation's mended motion vectors and real camera (0 off, 1 on, 2 as WINMAC_METALFX_FG_CLEAN says).
-#define PANELS 3
+//   Place 3 is the mods' overlay (crates/winmac-gpu/src/overlay/mods.rs): its texels have premultiplied alpha and are blended;
+//   `inset` is where it lies (x, y in the low and high half) in a frame of `value` (width, height) stretched over the picture.
+//   op 3: whether the mods want the pointer (`value`): the mouse look lets go of it meanwhile.
+#define PANELS 4
 static os_unfair_lock panel_lock = OS_UNFAIR_LOCK_INIT;
 static id<MTLTexture> panel_tex[PANELS];
-static u64 panel_place[PANELS], panel_inset[PANELS];
+static u64 panel_place[PANELS], panel_inset[PANELS], panel_frame[PANELS];
 static int panels_shown;
 // WINMAC_METAL_RT_VIEW: the map the structure view traces (K_RT_VIEW), drawn in the top left corner; nil until a view ran.
 static id<MTLTexture> rt_view_tex;
@@ -1695,6 +1716,7 @@ static NTSTATUS panel(void *p)
             panel_tex[a->slot] = t;
             panel_place[a->slot] = a->place;
             panel_inset[a->slot] = a->inset;
+            panel_frame[a->slot] = a->value;
             os_unfair_lock_unlock(&panel_lock);
             if (old_panel) defer_unresident(old_panel);
             a->ok = 1;
@@ -1706,6 +1728,9 @@ static NTSTATUS panel(void *p)
             panel_tex[a->slot] = nil;
             os_unfair_lock_unlock(&panel_lock);
             if (old_panel) defer_unresident(old_panel);
+            a->ok = 1;
+        } else if (a->op == 3) {
+            mods_pointer(a->value != 0);
             a->ok = 1;
         } else if (a->op == 2 && a->slot == 0) {
             mfx_fg_init();
@@ -1750,7 +1775,7 @@ static void draw_panels(id<MTLRenderCommandEncoder> encoder, MTLViewport viewpor
 {
     if (!panel_pipeline) return;
     id<MTLTexture> snap[PANELS];
-    u64 pplace[PANELS], pinset[PANELS];
+    u64 pplace[PANELS], pinset[PANELS], pframe[PANELS];
     int shown = 0;
     os_unfair_lock_lock(&panel_lock);
     shown = panels_shown;
@@ -1759,6 +1784,7 @@ static void draw_panels(id<MTLRenderCommandEncoder> encoder, MTLViewport viewpor
             snap[i] = panel_tex[i];
             pplace[i] = panel_place[i];
             pinset[i] = panel_inset[i];
+            pframe[i] = panel_frame[i];
         }
     }
     os_unfair_lock_unlock(&panel_lock);
@@ -1778,7 +1804,16 @@ static void draw_panels(id<MTLRenderCommandEncoder> encoder, MTLViewport viewpor
         u.rect[3] = h;
         u.inv_target[0] = tw > 0.0f ? 1.0f / tw : 0.0f;
         u.inv_target[1] = th > 0.0f ? 1.0f / th : 0.0f;
-        [encoder setRenderPipelineState:panel_pipeline];
+        id<MTLRenderPipelineState> mods = place == 3 ? mod_pipeline_now() : nil;
+        if (place == 3) {
+            float fw = (float)(uint32_t)pframe[i], fh = (float)(uint32_t)(pframe[i] >> 32);
+            if (!mods || fw <= 0.0f || fh <= 0.0f) continue;
+            u.rect[0] = (float)(uint32_t)pinset[i];
+            u.rect[1] = (float)(uint32_t)(pinset[i] >> 32);
+            u.inv_target[0] = 1.0f / fw;
+            u.inv_target[1] = 1.0f / fh;
+        }
+        [encoder setRenderPipelineState:mods ?: panel_pipeline];
         [encoder setVertexBytes:&u length:sizeof u atIndex:0];
         [encoder setFragmentTexture:t atIndex:0];
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];

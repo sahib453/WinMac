@@ -1130,6 +1130,32 @@ impl Metal {
         }
     }
 
+    /// The mods' overlay as it is now, blended over every picture from the next present on.
+    fn mods_picture(&self) {
+        const SLOT: u64 = 3;
+        let Some(change) = crate::overlay::mods::take() else { return };
+        let mut args = match &change {
+            Some(p) => PanelArgs {
+                op: 0,
+                slot: SLOT,
+                width: u64::from(p.width),
+                height: u64::from(p.height),
+                pitch: u64::from(p.width) * 4,
+                pixels: p.pixels.as_ptr() as u64,
+                place: SLOT,
+                inset: u64::from(p.x) | u64::from(p.y) << 32,
+                value: u64::from(p.frame.0) | u64::from(p.frame.1) << 32,
+                ..Default::default()
+            },
+            None => PanelArgs { op: 1, slot: SLOT, ..Default::default() },
+        };
+        // SAFETY: the entry's struct; the bridge copies the pixels before the call returns.
+        unsafe { self.bridge.call(Call::Panel, &mut args) };
+        if args.ok == 0 {
+            crate::overlay::mods::put_back(change);
+        }
+    }
+
     pub(crate) fn pad_audio(&self, block: &mut crate::dualsense::PadAudio) {
         // SAFETY: entry 25 op 8 or 11 consumes the entire value-only block synchronously.
         unsafe { self.bridge.call(Call::DualSense, block) };
@@ -1274,6 +1300,16 @@ impl Metal {
         // The settings menu's panel and what it changed, ahead of the present that shows them.
         if crate::overlay::mac::wanted() || crate::live::pending() || crate::hdr::pending() {
             self.panels(p.size);
+        }
+        // What the mods draw (`crate::overlay::mods`).
+        crate::overlay::mods::presented(p.size, p.window.unwrap_or(0));
+        if crate::overlay::mods::wanted() {
+            self.mods_picture();
+        }
+        if let Some(want) = crate::overlay::mods::pointer_change() {
+            let mut args = PanelArgs { op: 3, value: u64::from(want), ..Default::default() };
+            // SAFETY: the entry's struct, plain numbers.
+            unsafe { self.bridge.call(Call::Panel, &mut args) };
         }
         // `WINMAC_METAL_RT`: its counters' line, once a second.
         rt::tick();

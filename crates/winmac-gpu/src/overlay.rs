@@ -11,6 +11,7 @@
 //! flags and nothing else is done; nothing runs on the recording threads.
 
 mod font;
+pub mod mods;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

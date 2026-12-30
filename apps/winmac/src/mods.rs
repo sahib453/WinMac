@@ -5,7 +5,9 @@
 //! executable) or `WINMAC_MODS_DIR=<path>`.
 //!
 //! Note: script and gameplay mods work under Wine, while mods that hook
-//! Windows D3D12 APIs directly will not work on the native Metal backend.
+//! Windows D3D12 APIs directly will not work on the native Metal backend. A mod
+//! can draw through the overlay named in `WINMAC_MOD_OVERLAY` there instead
+//! (`winmac_gpu::overlay::mods`).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -135,6 +137,9 @@ pub fn load_mods() {
     if dirs.is_empty() {
         return;
     }
+    // Where a mod finds the overlay it can draw into (`winmac_gpu::overlay::mods`).
+    // SAFETY: at the start, before the title runs and before any mod reads it.
+    unsafe { std::env::set_var("WINMAC_MOD_OVERLAY", winmac_gpu::overlay::mods::table()) };
     let folders: Vec<Vec<PathBuf>> = dirs.iter().filter_map(|dir| discover_dir(dir)).collect();
     load_folders(folders, load_library, |ev| match ev {
         ModEvent::Loaded(path) => {
