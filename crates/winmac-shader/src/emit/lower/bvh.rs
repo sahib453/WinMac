@@ -76,6 +76,17 @@ struct Lookup {
     lo: V,
 }
 
+/// Key for per-IR-block caching of the resolved triangle-vertex pool byte
+/// offset (`Options::ray_query_opt`).
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct TriVertexKey {
+    pub block: usize,
+    pub guard: Option<V>,
+    pub candidate: bool,
+    pub queries: Vec<(usize, u32)>,
+    pub pointer: Option<crate::ir::Value>,
+}
+
 /// A ray: extent, origin, direction, inverse direction (f32).
 struct Ray {
     extent: V,
@@ -282,17 +293,23 @@ impl Lower<'_> {
         }
     }
 
+    /// Allocates an `allocateRayQuery` handle for `q` and records `(q.query.at, rq)`
+    /// for step/commit/field lookups.
+    fn query_handle_for(&mut self, q: &crate::emit::queries::Planned) -> V {
+        use crate::emit::bitcode::Attr;
+        let flags = self.s.m.i32(q.static_flags);
+        let top = self.s.entry;
+        let rq = self.s.op(top, "allocateRayQuery", Attr::NoUnwind, self.s.t.i32, 178, &[flags]);
+        self.query_handles.push((q.query.at, rq));
+        rq
+    }
+
     fn query(&mut self, inst: &Inst, q: &crate::emit::queries::Planned, b: usize, i: usize) -> Result<(), Why> {
         use crate::emit::bitcode::Attr;
-        use crate::ir::sites::{Cull, Opaque, Role, TMin};
-        const FORCE_OPAQUE: u32 = 0x01;
-        const ACCEPT_FIRST_HIT: u32 = 0x04;
-        const CULL_BACK: u32 = 0x10;
-        const CULL_FRONT: u32 = 0x20;
-        const CULL_NON_OPAQUE: u32 = 0x80;
-        const SKIP_PROCEDURAL: u32 = 0x200;
+        use crate::ir::sites::{Opaque, Role, TMin};
         /// `COMMITTED_TRIANGLE_HIT`.
         const TRIANGLE_HIT: u32 = 1;
+        self.tri_vertex_cache.clear();
         let guard = self.guard(b, i)?;
         let mut ray = Vec::new();
         for v in q.query.ray {
@@ -316,32 +333,8 @@ impl Lower<'_> {
         // The host is told which of the title's views the structure is: a
         // table slot (user-data dword it does not fill) or a heap index.
         let structure = self.query_structure(q.structure)?;
-        // Occlusion-only walks that read no distance, barycentrics, facing, or
-        // committed hit fields can end BVH traversal on the first opaque hit.
-        let accept_first = q.query.fields.is_empty()
-            && q.query.results.iter().all(|o| {
-                matches!(
-                    o.role,
-                    Role::Pointer(_) | Role::Count | Role::Exec | Role::Kept | Role::Fixed(_)
-                )
-            });
-        let flags = match q.query.opaque {
-            Opaque::Force => FORCE_OPAQUE,
-            Opaque::Only => CULL_NON_OPAQUE,
-            Opaque::Found => 0,
-            Opaque::ForceNon => 0x02,
-        } | SKIP_PROCEDURAL
-            | if accept_first { ACCEPT_FIRST_HIT } else { 0 }
-            | match q.query.cull {
-                Cull::None => 0,
-                Cull::Back => CULL_BACK,
-                Cull::Front => CULL_FRONT,
-            };
-        let flags = self.s.m.i32(flags);
         let (i32t, f32t, i1t, void) = (self.s.t.i32, self.s.t.f32, self.s.t.i1, self.s.t.void);
-        let top = self.s.entry;
-        let rq = self.s.op(top, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
-        self.query_handles.push((q.query.at, rq));
+        let rq = self.query_handle_for(q);
         // Only a ray the host can be given is traced; another is a miss.
         let dyn_flags = match q.query.flags {
             None => self.s.m.i32(0),
@@ -367,11 +360,23 @@ impl Lower<'_> {
             179,
             &[rq, structure, dyn_flags, mask, ray[1], ray[2], ray[3], t_min, ray[4], ray[5], ray[6], ray[0]],
         );
-        let (step, done) = (self.s.m.new_block(), self.s.m.new_block());
-        self.s.m.terminate(c, Term::Br(step));
-        let more = self.s.op(step, "rayQuery_Proceed.i1", Attr::NoUnwind, i1t, 180, &[rq]);
-        self.s.m.terminate(step, Term::CondBr(more, step, done));
-        self.cur = done;
+        // With `Options::ray_query_opt`, a statically opaque query with
+        // `SKIP_PROCEDURAL` and no dynamic flags cannot yield candidates:
+        // a single `Proceed()` finishes traversal without a loop back-edge.
+        let one_shot = self.x.mac.ray_query_opt
+            && matches!(q.query.opaque, Opaque::Force | Opaque::Only)
+            && q.query.flags.is_none();
+        let done = if one_shot {
+            let _ = self.s.op(c, "rayQuery_Proceed.i1", Attr::NoUnwind, i1t, 180, &[rq]);
+            c
+        } else {
+            let (step, done) = (self.s.m.new_block(), self.s.m.new_block());
+            self.s.m.terminate(c, Term::Br(step));
+            let more = self.s.op(step, "rayQuery_Proceed.i1", Attr::NoUnwind, i1t, 180, &[rq]);
+            self.s.m.terminate(step, Term::CondBr(more, step, done));
+            self.cur = done;
+            done
+        };
         let status = self.s.op(done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
         let committed = self.s.m.i32(TRIANGLE_HIT);
         let hit = self.s.m.cmp(done, pred::EQ, status, committed);
@@ -454,7 +459,8 @@ impl Lower<'_> {
         i: usize,
     ) -> Result<(), Why> {
         use crate::emit::bitcode::Attr;
-        use crate::ir::sites::{Cull, Mask, Opaque};
+        use crate::ir::sites::Mask;
+        self.tri_vertex_cache.clear();
         let guard = self.guard(b, i)?;
         let read = |l: &mut Self, reg: Reg| -> Result<V, Why> {
             let v = inst.read(reg).ok_or("a query's register that is not read")?;
@@ -489,25 +495,8 @@ impl Lower<'_> {
             }
         };
         let structure = self.query_structure(q.structure)?;
-        let flags = match q.query.opaque {
-            Opaque::Force => 0x01,
-            Opaque::Only => 0x80,
-            Opaque::Found => 0,
-            Opaque::ForceNon => 0x02,
-        } | 0x200
-            // A walk that ends a lane at its first commit: the host's
-            // search ends there too (accept the first hit).
-            | if c.state_kept { 0x04 } else { 0 }
-            | match q.query.cull {
-                Cull::None => 0,
-                Cull::Back => 0x10,
-                Cull::Front => 0x20,
-            };
-        let flags = self.s.m.i32(flags);
-        let (i32t, void) = (self.s.t.i32, self.s.t.void);
-        let top = self.s.entry;
-        let rq = self.s.op(top, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
-        self.query_handles.push((q.query.at, rq));
+        let void = self.s.t.void;
+        let rq = self.query_handle_for(q);
         // Only a ray the host can be given is traced, and only a traced
         // query is stepped: the stepping instruction reads which in the
         // pass's register.
@@ -568,7 +557,8 @@ impl Lower<'_> {
         i: usize,
     ) -> Result<(), Why> {
         use crate::emit::bitcode::Attr;
-        use crate::ir::sites::{Fed, SCRATCH};
+        use crate::ir::sites::{Fed, Opaque, SCRATCH};
+        self.tri_vertex_cache.clear();
         let Some(&(_, rq)) = self.query_handles.iter().find(|h| h.0 == q.query.at) else {
             return Err("a ray query stepped before it is traced");
         };
@@ -587,37 +577,107 @@ impl Lower<'_> {
             Some(g) => self.s.m.bin(self.cur, Bin::And, g, live),
             None => live,
         };
+        let opt = self.x.mac.ray_query_opt;
+        let force_non_only = opt && q.query.opaque == Opaque::ForceNon && c.flags.is_none();
+        let needs_t = !opt || c.fed.iter().any(|f| matches!(f.1, Fed::Dword(0)));
+        let needs_u = !opt || c.fed.iter().any(|f| matches!(f.1, Fed::Dword(2)));
+        let needs_v = !opt || c.fed.iter().any(|f| matches!(f.1, Fed::Dword(3)));
+        let needs_front = !opt || needs_t || needs_u || needs_v || c.fed.iter().any(|f| matches!(f.1, Fed::Dword(1)));
+        let needs_inst = !opt || c.fed.iter().any(|f| matches!(f.1, Fed::Instance));
+        let needs_geom = !opt || c.fed.iter().any(|f| matches!(f.1, Fed::Node(0)));
+        let needs_prim = !opt || c.fed.iter().any(|f| matches!(f.1, Fed::Node(1 | 2)));
         let at = self.begin_guarded(Some(stepped));
         let c0 = self.cur;
         let more = self.s.op(c0, "rayQuery_Proceed.i1", Attr::NoUnwind, i1t, 180, &[rq]);
+        let (zero, one, seven) = (self.s.m.i32(0), self.s.m.i32(1), self.s.m.i32(7));
+        let (x0, x1) = (self.s.m.i8(0), self.s.m.i8(1));
+        let fzero = self.s.m.f32(0);
+        let bfalse = self.s.m.bool(false);
+        if force_non_only {
+            // Under `RAY_FLAG_FORCE_NON_OPAQUE | SKIP_PROCEDURAL` with no
+            // dynamic flags, hardware never auto-commits an opaque triangle,
+            // so `!Proceed()` always finishes the walk (`pass = 0`) without
+            // emitting the dead committed-state reads.
+            let at_cand = self.begin_guarded(Some(more));
+            let cb = self.cur;
+            let t_c = if needs_t { self.s.op(cb, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 199, &[rq]) } else { fzero };
+            let front_c = if needs_front { self.s.op(cb, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1t, 191, &[rq]) } else { bfalse };
+            let u_c = if needs_u { self.s.op(cb, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 193, &[rq, x0]) } else { fzero };
+            let v_c = if needs_v { self.s.op(cb, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 193, &[rq, x1]) } else { fzero };
+            let n_c = if needs_inst { self.instance_word(cb, rq, 214) } else { zero };
+            let g_c = if needs_geom { self.s.op(cb, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 203, &[rq]) } else { zero };
+            let p_c = if needs_prim { self.s.op(cb, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 204, &[rq]) } else { zero };
+            let (plus, minus, sign) = (self.s.m.i32(0x3F80_0000), self.s.m.i32(0xBF80_0000), self.s.m.i32(0x8000_0000));
+            let flip = if needs_t || needs_u || needs_v { self.s.m.select(cb, front_c, zero, sign) } else { zero };
+            let den = if needs_front { self.s.m.select(cb, front_c, plus, minus) } else { zero };
+            let dwords = [
+                if needs_t { let x = self.as_int(t_c); self.s.m.bin(cb, Bin::Xor, x, flip) } else { zero },
+                den,
+                if needs_u { let x = self.as_int(u_c); self.s.m.bin(cb, Bin::Xor, x, flip) } else { zero },
+                if needs_v { let x = self.as_int(v_c); self.s.m.bin(cb, Bin::Xor, x, flip) } else { zero },
+            ];
+            let eight = self.s.m.i32(8);
+            let word = if needs_geom { self.s.m.bin(cb, Bin::Shl, g_c, eight) } else { zero };
+            let order = self.s.m.i32(crate::ir::sites::TRIANGLE_ORDER);
+            let pointer = self.s.m.i32(crate::emit::queries::pointer(q.id));
+            let instance = if needs_inst {
+                let low = self.s.m.i32(0x00FF_FFFF);
+                let n = self.s.m.bin(cb, Bin::And, n_c, low);
+                self.s.m.bin(cb, Bin::Shl, n, seven)
+            } else {
+                zero
+            };
+            let mut inner_pairs: Vec<(V, V)> = Vec::with_capacity(c.fed.len() + 1);
+            let mut miss_vals: Vec<V> = Vec::with_capacity(c.fed.len() + 1);
+            for &(_, fed) in &c.fed {
+                let (val, miss) = match fed {
+                    Fed::Dword(k) => (dwords[usize::from(k)], zero),
+                    Fed::Kind => (zero, seven),
+                    Fed::Pointer => (pointer, zero),
+                    Fed::Node(0) => (word, zero),
+                    Fed::Node(1 | 2) => (p_c, zero),
+                    Fed::Node(_) => (order, zero),
+                    Fed::Instance => (instance, zero),
+                };
+                inner_pairs.push((val, miss));
+                miss_vals.push(miss);
+            }
+            inner_pairs.push((one, zero));
+            miss_vals.push(zero);
+            let inner = self.end_guarded(at_cand, &inner_pairs);
+            let outer_pairs: Vec<(V, V)> = inner.into_iter().zip(miss_vals).collect();
+            let values = self.end_guarded(at, &outer_pairs);
+            for (&reg, &x) in c.fed.iter().map(|f| &f.0).chain([&SCRATCH]).zip(&values) {
+                self.write(inst, reg, x, None);
+            }
+            return Ok(());
+        }
         let (cand, last, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c0, Term::CondBr(more, cand, last));
-        let (x0, x1) = (self.s.m.i8(0), self.s.m.i8(1));
         // The candidate: t, the facing, the barycentrics, the instance's
         // contribution.
-        let t_c = self.s.op(cand, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 199, &[rq]);
-        let front_c = self.s.op(cand, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1t, 191, &[rq]);
-        let u_c = self.s.op(cand, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 193, &[rq, x0]);
-        let v_c = self.s.op(cand, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 193, &[rq, x1]);
-        let n_c = self.instance_word(cand, rq, 214);
-        let g_c = self.s.op(cand, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 203, &[rq]);
-        let p_c = self.s.op(cand, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 204, &[rq]);
+        let t_c = if needs_t { self.s.op(cand, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 199, &[rq]) } else { fzero };
+        let front_c = if needs_front { self.s.op(cand, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1t, 191, &[rq]) } else { bfalse };
+        let u_c = if needs_u { self.s.op(cand, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 193, &[rq, x0]) } else { fzero };
+        let v_c = if needs_v { self.s.op(cand, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 193, &[rq, x1]) } else { fzero };
+        let n_c = if needs_inst { self.instance_word(cand, rq, 214) } else { zero };
+        let g_c = if needs_geom { self.s.op(cand, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 203, &[rq]) } else { zero };
+        let p_c = if needs_prim { self.s.op(cand, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 204, &[rq]) } else { zero };
         self.s.m.terminate(cand, Term::Br(join));
         // No candidate: the committed hit, where it is nearer than the
         // walk's extent (an opaque triangle the host committed itself).
         let status = self.s.op(last, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
-        let one = self.s.m.i32(1);
         let hit = self.s.m.cmp(last, pred::EQ, status, one);
         let t_l = self.s.op(last, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
-        let front_l = self.s.op(last, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1t, 192, &[rq]);
-        let u_l = self.s.op(last, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 194, &[rq, x0]);
-        let v_l = self.s.op(last, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 194, &[rq, x1]);
-        let n_l = self.instance_word(last, rq, 215);
-        let g_l = self.s.op(last, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
-        let p_l = self.s.op(last, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 210, &[rq]);
+        let front_l = if needs_front { self.s.op(last, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1t, 192, &[rq]) } else { bfalse };
+        let u_l = if needs_u { self.s.op(last, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 194, &[rq, x0]) } else { fzero };
+        let v_l = if needs_v { self.s.op(last, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 194, &[rq, x1]) } else { fzero };
+        let n_l = if needs_inst { self.instance_word(last, rq, 215) } else { zero };
+        let g_l = if needs_geom { self.s.op(last, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]) } else { zero };
+        let p_l = if needs_prim { self.s.op(last, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 210, &[rq]) } else { zero };
         let nearer = self.s.m.cmp(last, pred::OLT, t_l, extent);
         let unseen = self.s.m.bin(last, Bin::And, hit, nearer);
-        let (zero, two) = (self.s.m.i32(0), self.s.m.i32(2));
+        let two = self.s.m.i32(2);
         let pass_l = self.s.m.select(last, unseen, two, zero);
         self.s.m.terminate(last, Term::Br(join));
         self.cur = join;
@@ -626,27 +686,31 @@ impl Lower<'_> {
             l.s.m.set_phi(phi, vec![(a, cand), (b2, last)]);
             phi
         };
-        let t = joined(self, f32t, t_c, t_l);
-        let front = joined(self, i1t, front_c, front_l);
-        let u = joined(self, f32t, u_c, u_l);
-        let v = joined(self, f32t, v_c, v_l);
-        let n = joined(self, i32t, n_c, n_l);
-        let geometry = joined(self, i32t, g_c, g_l);
-        let primitive = joined(self, i32t, p_c, p_l);
+        let t = if needs_t { joined(self, f32t, t_c, t_l) } else { fzero };
+        let front = if needs_front { joined(self, i1t, front_c, front_l) } else { bfalse };
+        let u = if needs_u { joined(self, f32t, u_c, u_l) } else { fzero };
+        let v = if needs_v { joined(self, f32t, v_c, v_l) } else { fzero };
+        let n = if needs_inst { joined(self, i32t, n_c, n_l) } else { zero };
+        let geometry = if needs_geom { joined(self, i32t, g_c, g_l) } else { zero };
+        let primitive = if needs_prim { joined(self, i32t, p_c, p_l) } else { zero };
         let pass = joined(self, i32t, one, pass_l);
         // The node test's dwords: the sign 1.0 for a front face and -1.0
         // for a back face, and the others times it, so the walk's own
         // division by it gives them back exactly.
         let (plus, minus, sign) = (self.s.m.i32(0x3F80_0000), self.s.m.i32(0xBF80_0000), self.s.m.i32(0x8000_0000));
-        let flip = self.s.m.select(join, front, zero, sign);
-        let den = self.s.m.select(join, front, plus, minus);
+        let flip = if needs_t || needs_u || needs_v { self.s.m.select(join, front, zero, sign) } else { zero };
+        let den = if needs_front { self.s.m.select(join, front, plus, minus) } else { zero };
         let signed = |l: &mut Self, f: V| {
             let x = l.as_int(f);
             l.s.m.bin(l.cur, Bin::Xor, x, flip)
         };
-        let dwords = [signed(self, t), den, signed(self, u), signed(self, v)];
+        let dwords = [
+            if needs_t { signed(self, t) } else { zero },
+            den,
+            if needs_u { signed(self, u) } else { zero },
+            if needs_v { signed(self, v) } else { zero },
+        ];
         let none = self.s.m.cmp(join, pred::EQ, pass, zero);
-        let seven = self.s.m.i32(7);
         let kind = self.s.m.select(join, none, seven, zero);
         let is_last = self.s.m.cmp(join, pred::EQ, pass, two);
         let opaque = self.s.m.select(join, is_last, one, zero);
@@ -655,16 +719,24 @@ impl Lower<'_> {
         // (twice: a node holds two triangles), and the order of the
         // vertices, each triangle's as stored.
         let eight = self.s.m.i32(8);
-        let word = self.s.m.bin(join, Bin::Shl, geometry, eight);
-        let word = self.s.m.bin(join, Bin::Or, word, opaque);
+        let word = if needs_geom {
+            let w = self.s.m.bin(join, Bin::Shl, geometry, eight);
+            self.s.m.bin(join, Bin::Or, w, opaque)
+        } else {
+            zero
+        };
         let order = self.s.m.i32(crate::ir::sites::TRIANGLE_ORDER);
         // A node pointer: 1 while there is a triangle, 0 when the walk is
         // over (it ends at the top level, in no instance).
         let pointer = self.s.m.i32(crate::emit::queries::pointer(q.id));
         let pointer = self.s.m.select(join, none, zero, pointer);
-        let low = self.s.m.i32(0x00FF_FFFF);
-        let n = self.s.m.bin(join, Bin::And, n, low);
-        let instance = self.s.m.bin(join, Bin::Shl, n, seven);
+        let instance = if needs_inst {
+            let low = self.s.m.i32(0x00FF_FFFF);
+            let n = self.s.m.bin(join, Bin::And, n, low);
+            self.s.m.bin(join, Bin::Shl, n, seven)
+        } else {
+            zero
+        };
         let mut values: Vec<(V, V)> = Vec::new();
         for &(_, fed) in &c.fed {
             values.push(match fed {
@@ -698,6 +770,7 @@ impl Lower<'_> {
     ) -> Result<(), Why> {
         use crate::emit::bitcode::Attr;
         use crate::ir::sites::SCRATCH;
+        self.tri_vertex_cache.clear();
         let Some(&(_, rq)) = self.query_handles.iter().find(|h| h.0 == q.query.at) else {
             return Err("a ray query committed before it is traced");
         };
@@ -821,6 +894,21 @@ impl Lower<'_> {
             return Err("a global load result");
         };
         let guard = self.guard(b, i)?;
+        // With `Options::ray_query_opt`, constant hit fields write directly
+        // without guard blocks or empty `pass` / query-id diamonds.
+        if self.x.mac.ray_query_opt {
+            let constant = match field {
+                Field::InstanceBase => Some(0),
+                Field::TriangleOrder => Some(crate::ir::sites::TRIANGLE_ORDER),
+                Field::BottomFrame => Some(crate::ir::sites::BOTTOM_FRAME),
+                _ => None,
+            };
+            if let Some(k) = constant {
+                let x = self.s.m.i32(k);
+                self.write(inst, Reg::V(reg), x, guard);
+                return Ok(());
+            }
+        }
         // A vertex: the slot's bytes in the node are the low bits of the
         // address (a node is 64 bytes, at a multiple of 64 from its
         // structure's address, which is 0).
@@ -835,11 +923,156 @@ impl Lower<'_> {
         } else {
             None
         };
+        // The structure view of each query (`None` for a heap-indexed view).
+        let view = |at: usize| -> Option<u8> {
+            crate::emit::queries::current().and_then(|plan| {
+                plan.queries.iter().find(|q| q.query.at == at).and_then(|q| match q.structure {
+                    crate::emit::queries::Structure::Table { k, .. } => Some(k),
+                    crate::emit::queries::Structure::Heap { .. } => None,
+                })
+            })
+        };
+        let views: Vec<Option<u8>> = queries.iter().map(|q| view(q.0)).collect();
+        if field == Field::TriangleVertex && views.iter().any(Option::is_none) {
+            return Err("triangle vertices from a heap structure");
+        }
+        let force_non_only = self.x.mac.ray_query_opt
+            && candidate
+            && crate::emit::queries::current().is_some_and(|plan| {
+                plan.queries.iter().any(|q| {
+                    q.query.at == queries[0].0
+                        && q.query.opaque == crate::ir::sites::Opaque::ForceNon
+                        && q.query.candidates.as_ref().is_some_and(|c| c.flags.is_none())
+                })
+            });
+        let i32t = self.s.t.i32;
+        let f32t = self.s.t.f32;
+        let zeros = |l: &mut Self, xs: &[V]| -> Vec<(V, V)> {
+            let zero = l.s.m.i32(0);
+            xs.iter().map(|&x| (x, zero)).collect()
+        };
+        // With `Options::ray_query_opt`, cache the resolved pool byte offset of
+        // the hit triangle (`NO_COPY` when invalid) across consecutive vertex
+        // loads in the same IR block (`V0`, `V1`, `V2` share one 3-level pool
+        // lookup instead of repeating it 3x).
+        if self.x.mac.ray_query_opt && field == Field::TriangleVertex {
+            use crate::emit::queries::{NO_COPY, SLOT_INSTANCES, SLOT_POOL};
+            let slot = vertex.expect("made above");
+            let key = TriVertexKey { block: b, guard, candidate, queries: queries.to_vec(), pointer };
+            let tri_base = if let Some(&(_, cached)) = self.tri_vertex_cache.iter().find(|(k, _)| *k == key) {
+                cached
+            } else {
+                let resolve = |l: &mut Self, cand: bool, rq: V, k: Option<u8>| -> V {
+                    let k = k.expect("triangle vertices require a table structure");
+                    let instances = l.s.root_uav_handle(SLOT_INSTANCES + k, false);
+                    let pool = l.s.root_uav_handle(SLOT_POOL, false);
+                    let state = |l: &mut Self, opcode: u32| {
+                        l.s.op(l.cur, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, opcode, &[rq])
+                    };
+                    let instance = state(l, if cand { 201 } else { 207 });
+                    let geometry = state(l, if cand { 203 } else { 209 });
+                    let primitive = state(l, if cand { 204 } else { 210 });
+                    let (four, none) = (l.s.m.i32(4), l.s.m.i32(NO_COPY));
+                    let at = l.s.m.bin(l.cur, Bin::Mul, instance, four);
+                    let copy = l.raw_dword(instances, at);
+                    let has = l.s.m.cmp(l.cur, pred::NE, copy, none);
+                    let with_copy = l.begin_guarded(Some(has));
+                    let geometries = l.raw_dword(pool, copy);
+                    let in_copy = l.s.m.cmp(l.cur, pred::IULT, geometry, geometries);
+                    let with_geometry = l.begin_guarded(Some(in_copy));
+                    let c = l.cur;
+                    let g4 = l.s.m.bin(c, Bin::Mul, geometry, four);
+                    let g4 = l.s.m.bin(c, Bin::Add, g4, four);
+                    let firsts = l.s.m.bin(c, Bin::Add, copy, g4);
+                    let (first, next) = l.raw_pair(pool, firsts);
+                    let count = l.s.m.bin(c, Bin::Sub, next, first);
+                    let in_geometry = l.s.m.cmp(c, pred::IULT, primitive, count);
+                    let with_triangle = l.begin_guarded(Some(in_geometry));
+                    let c = l.cur;
+                    let (two, b36) = (l.s.m.i32(2), l.s.m.i32(36));
+                    let header = l.s.m.bin(c, Bin::Add, geometries, two);
+                    let header = l.s.m.bin(c, Bin::Mul, header, four);
+                    let n = l.s.m.bin(c, Bin::Add, first, primitive);
+                    let n = l.s.m.bin(c, Bin::Mul, n, b36);
+                    let base = l.s.m.bin(c, Bin::Add, copy, header);
+                    let mut base = l.s.m.bin(c, Bin::Add, base, n);
+                    for g in [with_triangle, with_geometry, with_copy] {
+                        base = l.end_guarded(g, &[(base, none)])[0];
+                    }
+                    base
+                };
+                let guarded = self.begin_guarded(guard);
+                let none = self.s.m.i32(NO_COPY);
+                let base = if candidate {
+                    let pass = inst.read(crate::ir::sites::SCRATCH).ok_or("a candidate's field read with no pass")?;
+                    let pass = self.i32_of(pass)?;
+                    let one = self.s.m.i32(1);
+                    let stepping = self.s.m.cmp(self.cur, pred::EQ, pass, one);
+                    if force_non_only {
+                        let at_cand = self.begin_guarded(Some(stepping));
+                        let b_c = resolve(self, true, rq, views[0]);
+                        self.end_guarded(at_cand, &[(b_c, none)])[0]
+                    } else {
+                        let two = self.s.m.i32(2);
+                        let last = self.s.m.cmp(self.cur, pred::EQ, pass, two);
+                        let at_last = self.begin_guarded(Some(last));
+                        let b_l = resolve(self, false, rq, views[0]);
+                        let b_l = self.end_guarded(at_last, &[(b_l, none)])[0];
+                        let at_cand = self.begin_guarded(Some(stepping));
+                        let b_c = resolve(self, true, rq, views[0]);
+                        let b_c = self.end_guarded(at_cand, &[(b_c, none)])[0];
+                        self.s.m.select(self.cur, last, b_l, b_c)
+                    }
+                } else if let (Some(pointer), true) = (pointer, handles.len() > 1) {
+                    let pointer = self.i32_of(pointer)?;
+                    let three = self.s.m.i32(3);
+                    let number = self.s.m.bin(self.cur, Bin::LShr, pointer, three);
+                    let mut base = none;
+                    for (n, &(rq, id)) in handles.iter().enumerate() {
+                        let id = self.s.m.i32(id);
+                        let this = self.s.m.cmp(self.cur, pred::EQ, number, id);
+                        let at = self.begin_guarded(Some(this));
+                        let y = resolve(self, false, rq, views[n]);
+                        let y = self.end_guarded(at, &[(y, none)])[0];
+                        base = self.s.m.select(self.cur, this, y, base);
+                    }
+                    base
+                } else {
+                    resolve(self, false, rq, views[0])
+                };
+                let base = self.end_guarded(guarded, &[(base, none)])[0];
+                self.tri_vertex_cache.push((key, base));
+                base
+            };
+            let none = self.s.m.i32(NO_COPY);
+            let ok = self.s.m.cmp(self.cur, pred::NE, tri_base, none);
+            let at_ok = self.begin_guarded(Some(ok));
+            let c = self.cur;
+            let (zero, four) = (self.s.m.i32(0), self.s.m.i32(4));
+            let (b12, b24, b36) = (self.s.m.i32(12), self.s.m.i32(24), self.s.m.i32(36));
+            let is0 = self.s.m.cmp(c, pred::EQ, slot, b12);
+            let is1 = self.s.m.cmp(c, pred::EQ, slot, b36);
+            let v = self.s.m.select(c, is1, b12, b24);
+            let v = self.s.m.select(c, is0, zero, v);
+            let at = self.s.m.bin(c, Bin::Add, tri_base, v);
+            let pool = self.s.root_uav_handle(SLOT_POOL, false);
+            let (u, mask, al) = (self.s.m.undef(i32t), self.s.m.i8(7), four);
+            let r = self.raw_buffer_load(c, &[pool, at, u, mask, al]);
+            let mut xyz = Vec::new();
+            for d in 0..3 {
+                let x = self.s.m.extract(c, r, d);
+                xyz.push(self.as_int(x));
+            }
+            let pairs = zeros(self, &xyz);
+            let xyz = self.end_guarded(at_ok, &pairs);
+            for (d, &x) in xyz.iter().enumerate() {
+                self.write(inst, Reg::V(reg + d as u8), x, guard);
+            }
+            return Ok(());
+        }
         // Only in the lanes the load ran in: a query that was not traced,
         // or committed nothing, has no field to read.
         let guarded = self.begin_guarded(guard);
-        let i32t = self.s.t.i32;
-        let f32t = self.s.t.f32;
         // The dwords of the field of the committed hit (`false`) or of the
         // candidate, of the query `rq` whose structure is view `k`.
         let of = |l: &mut Self, candidate: bool, rq: V, k: Option<u8>| -> Vec<V> {
@@ -952,43 +1185,35 @@ impl Lower<'_> {
                 }
             }
         };
-        // The structure view of each query (`None` for a heap-indexed view).
-        let view = |at: usize| -> Option<u8> {
-            crate::emit::queries::current().and_then(|plan| {
-                plan.queries.iter().find(|q| q.query.at == at).and_then(|q| match q.structure {
-                    crate::emit::queries::Structure::Table { k, .. } => Some(k),
-                    crate::emit::queries::Structure::Heap { .. } => None,
-                })
-            })
-        };
-        let views: Vec<Option<u8>> = queries.iter().map(|q| view(q.0)).collect();
-        if field == Field::TriangleVertex && views.iter().any(Option::is_none) {
-            return Err("triangle vertices from a heap structure");
-        }
-        let zeros = |l: &mut Self, xs: &[V]| -> Vec<(V, V)> {
-            let zero = l.s.m.i32(0);
-            xs.iter().map(|&x| (x, zero)).collect()
-        };
         let x = if candidate {
             // Inside the loop of a walk whose candidate code stays: the
             // candidate's, but in the last pass, which feeds the committed
             // hit (the query has no candidate then), the committed hit's.
             let pass = inst.read(crate::ir::sites::SCRATCH).ok_or("a candidate's field read with no pass")?;
             let pass = self.i32_of(pass)?;
-            // (0 before 2, as the constants were first numbered.)
-            let (_, two) = (self.s.m.i32(0), self.s.m.i32(2));
-            let last = self.s.m.cmp(self.cur, pred::EQ, pass, two);
-            let one = self.s.m.i32(1);
-            let stepping = self.s.m.cmp(self.cur, pred::EQ, pass, one);
-            let at_last = self.begin_guarded(Some(last));
-            let committed = of(self, false, rq, views[0]);
-            let pairs = zeros(self, &committed);
-            let committed = self.end_guarded(at_last, &pairs);
-            let at_candidate = self.begin_guarded(Some(stepping));
-            let candidate = of(self, true, rq, views[0]);
-            let pairs = zeros(self, &candidate);
-            let candidate = self.end_guarded(at_candidate, &pairs);
-            committed.iter().zip(&candidate).map(|(&a, &b)| self.s.m.select(self.cur, last, a, b)).collect()
+            if force_non_only {
+                let one = self.s.m.i32(1);
+                let stepping = self.s.m.cmp(self.cur, pred::EQ, pass, one);
+                let at_candidate = self.begin_guarded(Some(stepping));
+                let candidate = of(self, true, rq, views[0]);
+                let pairs = zeros(self, &candidate);
+                self.end_guarded(at_candidate, &pairs)
+            } else {
+                // (0 before 2, as the constants were first numbered.)
+                let (_, two) = (self.s.m.i32(0), self.s.m.i32(2));
+                let last = self.s.m.cmp(self.cur, pred::EQ, pass, two);
+                let one = self.s.m.i32(1);
+                let stepping = self.s.m.cmp(self.cur, pred::EQ, pass, one);
+                let at_last = self.begin_guarded(Some(last));
+                let committed = of(self, false, rq, views[0]);
+                let pairs = zeros(self, &committed);
+                let committed = self.end_guarded(at_last, &pairs);
+                let at_candidate = self.begin_guarded(Some(stepping));
+                let candidate = of(self, true, rq, views[0]);
+                let pairs = zeros(self, &candidate);
+                let candidate = self.end_guarded(at_candidate, &pairs);
+                committed.iter().zip(&candidate).map(|(&a, &b)| self.s.m.select(self.cur, last, a, b)).collect()
+            }
         } else if let (Some(pointer), true) = (pointer, handles.len() > 1) {
             // Of the query whose number the lane's node pointer holds.
             let pointer = self.i32_of(pointer)?;

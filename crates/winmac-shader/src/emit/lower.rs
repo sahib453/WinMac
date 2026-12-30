@@ -446,6 +446,10 @@ struct Lower<'a> {
     /// offset of the instruction that stands for it (`lower::bvh`): the
     /// loads of its committed hit's fields read it.
     query_handles: Vec<(usize, V)>,
+    /// Mac (`Options::ray_query_opt`): per-IR-block cached triangle-vertex
+    /// pool byte offset (`NO_COPY` when invalid) to avoid repeating the
+    /// 3-level pool header lookup across the 3 vertices of the same hit.
+    tri_vertex_cache: Vec<(bvh::TriVertexKey, V)>,
     /// Mac (prep115, with `Mac::host_read_marks`): the read marks written
     /// last, by heap index, and the block the code went on in after each
     /// ([`Lower::mark_view_read`]): a read of the same index while the code
@@ -1124,6 +1128,7 @@ impl<'a> Lower<'a> {
             read_marked: Vec::new(),
             user_reads: BTreeMap::new(),
             query_handles: Vec::new(),
+            tri_vertex_cache: Vec::new(),
             root_views: Map::default(),
             root_srv_reads: BTreeMap::new(),
             samplers: Vec::new(),

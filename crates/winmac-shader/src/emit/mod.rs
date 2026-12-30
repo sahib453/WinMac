@@ -966,6 +966,13 @@ pub struct Options {
     /// nothing of the title's structure (`queries::own_lanes`;
     /// `WINMAC_RAY_OWN_LANES=1`). The shader cache keys on it. Mac.
     pub ray_own_lanes: bool,
+    /// With [`Options::ray_queries`]: bit-exact ray-query lowering
+    /// optimisations (`lower::bvh`, `WINMAC_RAY_QUERY_OPT=1`): dead
+    /// committed-branch elimination on `Opaque::ForceNon` candidate loops,
+    /// unused `Fed` pruning in `query_step`, one-shot `rayQuery_Proceed` on
+    /// statically opaque queries, direct constant hit fields, and per-block
+    /// triangle-vertex pool lookup caching. The shader cache keys on it. Mac.
+    pub ray_query_opt: bool,
     /// The BVH node test by node kind (`lower::bvh`, `Mac::bvh_branch`,
     /// `WINMAC_BVH_BRANCH`): 0 as before, 1 a branch per kind, 2 that
     /// and the box bounds decoded per layout. Mode 3 also simplifies
@@ -1915,6 +1922,7 @@ fn emit_form_with(
             uniform_first: options.uniform_first,
             atomic_native: options.atomic_native,
             ray_strict: options.ray_strict,
+            ray_query_opt: options.ray_query_opt,
             nan_bits: options.nan_bits,
             halves_order: options.halves_order,
             fast_math: options.fast_math,

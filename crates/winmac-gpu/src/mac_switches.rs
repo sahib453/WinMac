@@ -981,6 +981,22 @@ pub(crate) fn ray_own_lanes() -> bool {
     })
 }
 
+/// With [`ray_queries`]: bit-exact ray-query lowering optimisations
+/// (`winmac_shader::emit::Options::ray_query_opt`, `emit::lower::bvh`): dead committed-branch
+/// removal on `Opaque::ForceNon` candidate loops, unused `Fed` pruning, one-shot `rayQuery_Proceed`
+/// on statically opaque queries, direct constant hit fields, and per-block triangle-vertex pool
+/// lookup caching. Opt-in with `WINMAC_RAY_QUERY_OPT=1`.
+pub(crate) fn ray_query_opt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_RAY_QUERY_OPT").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_RAY_QUERY_OPT=1: bit-exact ray-query lowering optimisations enabled");
+        }
+        on
+    })
+}
+
 /// [`ray_queries`] for the program in `container`. A program `WINMAC_SHADER_REPLACE` names takes its
 /// replacement, which fits the translation that walks, not the one that traces: it is not one.
 pub(crate) fn ray_queries_for(container: &[u8]) -> bool {

@@ -556,6 +556,10 @@ pub(crate) fn translation_build(options: winmac_shader::emit::Options) -> &'stat
         if options.ray_own_lanes {
             h.update(b"own lanes 1");
         }
+        // (`WINMAC_RAY_QUERY_OPT=1`; off, nothing.)
+        if options.ray_query_opt {
+            h.update(b"ray query opt 2");
+        }
         *h.finalize().as_bytes()
     } else {
         key
@@ -924,6 +928,7 @@ pub(crate) fn runtime_options() -> winmac_shader::emit::Options {
         bvh_miss: crate::mac_switches::bvh_miss(),
         ray_queries: crate::mac_switches::ray_queries(),
         ray_own_lanes: crate::mac_switches::ray_own_lanes(),
+        ray_query_opt: crate::mac_switches::ray_query_opt(),
         bvh_branch: crate::mac_switches::bvh_branch(),
         lds_rounds: crate::mac_switches::lds_rounds(),
         lds_waits: crate::mac_switches::lds_waits(),
@@ -1810,6 +1815,16 @@ mod tests {
         assert_eq!(translation_build(off), translation_build(own));
         let queries = winmac_shader::emit::Options { ray_queries: true, ..off };
         assert_ne!(translation_build(queries), translation_build(winmac_shader::emit::Options { ray_queries: true, ..own }));
+    }
+
+    /// `WINMAC_RAY_QUERY_OPT` changes only programs whose walks are ray queries.
+    #[test]
+    fn the_cache_keys_on_ray_query_opt() {
+        let off = winmac_shader::emit::Options::default();
+        let opt = winmac_shader::emit::Options { ray_query_opt: true, ..off };
+        assert_eq!(translation_build(off), translation_build(opt));
+        let queries = winmac_shader::emit::Options { ray_queries: true, ..off };
+        assert_ne!(translation_build(queries), translation_build(winmac_shader::emit::Options { ray_queries: true, ..opt }));
     }
 
     #[test]

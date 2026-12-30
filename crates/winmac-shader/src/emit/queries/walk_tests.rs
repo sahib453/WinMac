@@ -313,3 +313,57 @@ fn a_root_pointer_that_each_lane_loads_is_not_read_from_memory() {
     assert_ne!(walk(0x8816_B416, LOAD, true), walk(0x8816_B416, ONE, true));
     assert_eq!(walk(0x8816_B416, LOAD, true), walk(0x8816_B416, LOAD, false));
 }
+
+/// With `Options::ray_query_opt`:
+/// - a statically opaque walk (`WALK`) emits one-shot `rayQuery_Proceed` without
+///   a loop back-edge, shrinking the emitted DXIL;
+/// - a candidate walk (`RULED`) skips unused `Fed` state intrinsics in
+///   `query_step`, shrinking the emitted DXIL.
+#[test]
+fn ray_query_opt_shrinks_opaque_and_candidate_walks() {
+    for clean in [0, crate::emit::clean::ALL] {
+        for words in [WALK, RULED] {
+            let off = translated(words, Options { ray_queries: true, ray_query_opt: false, shader_clean: clean, ..Options::default() });
+            assert!(last_taken(), "{:?}", last_why());
+            let on = translated(words, Options { ray_queries: true, ray_query_opt: true, shader_clean: clean, ..Options::default() });
+            assert!(last_taken(), "{:?}", last_why());
+            assert_ne!(off.dxil, on.dxil);
+            assert!(
+                on.dxil.len() < off.dxil.len(),
+                "expected smaller DXIL (clean={clean}): off={} on={}",
+                off.dxil.len(),
+                on.dxil.len()
+            );
+        }
+    }
+}
+
+/// `static_flags` matches the DXIL `allocateRayQuery` flag encoding for opaque,
+/// force-non-opaque, accept-first-hit, and cull combinations.
+#[test]
+fn static_flags_encode_opaque_accept_first_and_cull() {
+    use crate::ir::Value;
+    use crate::ir::sites::{Cull, Field, Opaque, Query, TMin};
+
+    let make = |opaque: Opaque, cull: Cull, has_field: bool| Query {
+        at: 0,
+        view: None,
+        view_also: Vec::new(),
+        root: None,
+        ray: [Value(0); 7],
+        mask: 0xFF,
+        cull,
+        t_min: TMin::Zero,
+        opaque,
+        flags: None,
+        results: Vec::new(),
+        fields: if has_field { vec![(4, Field::TriangleGeometry)] } else { Vec::new() },
+        behind: Vec::new(),
+        replaced: Vec::new(),
+        candidates: None,
+    };
+    assert_eq!(static_flags(&make(Opaque::Force, Cull::None, false)), 0x205);
+    assert_eq!(static_flags(&make(Opaque::Force, Cull::Back, true)), 0x211);
+    assert_eq!(static_flags(&make(Opaque::Only, Cull::Front, true)), 0x2A0);
+    assert_eq!(static_flags(&make(Opaque::ForceNon, Cull::None, true)), 0x202);
+}
