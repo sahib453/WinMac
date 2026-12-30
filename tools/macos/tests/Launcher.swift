@@ -365,6 +365,12 @@ struct LauncherTests {
         precondition(Settings.validCustomKey("WINMAC_OVERRIDE_2"))
         precondition(!Settings.validCustomKey("WINMAC_BAD; echo"))
         precondition(!Settings.validCustomKey("PATH"))
+        precondition(Settings.suggestedSet(chip: "M5", model: "MacBook Air (13-inch)", ramGB: 16) == "air-m5-16gb")
+        precondition(Settings.suggestedSet(chip: "M5", model: "MacBook Pro (14-inch)", ramGB: 16) == nil)
+        precondition(Settings.suggestedSet(chip: "M4", model: "MacBook Air (13-inch)", ramGB: 16) == nil)
+        precondition(Settings.suggestedSet(chip: "M5", model: "MacBook Air (13-inch)", ramGB: 24) == nil)
+        precondition(Settings.resolvedSet(saved: "16gb", environment: "air-m5-16gb") == "air-m5-16gb")
+        precondition(Settings.resolvedSet(saved: "16gb", environment: nil) == "16gb")
         let fm = FileManager.default
         let temp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let repo = temp.appendingPathComponent("Test repo")

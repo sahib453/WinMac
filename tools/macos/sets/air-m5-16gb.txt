@@ -1,0 +1,66 @@
+# Switches for the 16 GB M5 MacBook Air, based on the tested 16 GB set:
+# earlier texture eviction, shader spill, and D3DMetal UAV texture eviction.
+# This combination has not been benchmarked as a whole; 50% is grid-tested,
+# but its performance and image quality need an on-device run.
+# Aliasing of title buffers is already off and loose windows already small
+# on these Macs, so they are not set here.
+#
+# Use it with WINMAC_SET=air-m5-16gb tools/macos/winmac.sh run ... A variable
+# already set in the environment wins over its line here. One NAME=value a
+# line; lines starting with # are skipped.
+
+# Store rewriting and fault tracking, which world runs on main need (README).
+WINMAC_PATCH_MASKED=all
+WINMAC_FAULT_TRACKING=1
+# World loads from a 16 GB Mac outlast the title's hang watchdog.
+WINMAC_NO_HANG_WATCHDOG=1
+# The D3DMetal host only (nothing reads these three with WINMAC_GPU=metal, the launchers' backend): give host
+# textures up below 15 % free memory, until 20 % is free, and those viewed for unordered access until a shader
+# writes them.
+WINMAC_RAM_LOW=0.15
+WINMAC_RAM_FREE=0.20
+WINMAC_EVICT_HEAP_UAV=1
+# Native Metal's counterpart: past fifteen sixteenths of the working set macOS recommends for the device (11.10 of
+# 11.84 GiB on these Macs) the textures no heap slot shows go after 30 frames, and empty heaps are given back at
+# once. A 16 GB M5 Air in the world stands past that target all the time, so it holds for the whole session. Two
+# sessions of six minutes there with hardware rays, one each and on different routes (issue #201): unused textures
+# 0 MiB against 221-244 (16,000 of them), texture heaps 1.73 against 1.84 GiB, the device 11.2-11.7 against
+# 11.7-12.0 GiB of 11.8; uploads took 9-16 ms of a frame against 3-7, the routes not matched. Past the target the
+# settings menu also refuses a change that makes the title reset its frame (old and new render targets together
+# need 1.5 GiB). WINMAC_METAL_GOVERNOR=0 turns it off.
+WINMAC_METAL_GOVERNOR=1
+# Smaller shared buffer heaps (64 MiB instead of 256 MiB): each holds two 32 MiB pager steps or eight 8 MiB
+# staging chunks cleanly, so reaped steps and trimmed staging pools empty heaps back to macOS 4x sooner. The launcher
+# has 32 on other Macs; on a 16 GB M5 Air that was slower (15.6 against 18.2 fps, two rounds).
+WINMAC_METAL_BUF_HEAP_MB=64
+# Both backends.
+WINMAC_SPILL_SHADERS=1
+# Streamed mip levels kept on the card after their texture goes, for the next stream-in of the same levels. The
+# ceiling is 128 MiB while the governor reports no target, and a twenty-fourth of its target (473 MiB here) once
+# it does; this line holds either way. Measured with the governor off: walking the city on a 16 GB M5 that kept 22-38 % of
+# them, dropping ~500 MiB every 600 frames to stay under it, so textures streamed in again (popped in) after a look
+# away. At 320 MiB 53-71 % were found, at the same frame rate (interleaved runs: 14.1 / 15.1 against 14.8 / 13.7
+# fps) and the same peak device memory (11.5 GiB).
+WINMAC_KEPT_MIPS_MB=320
+# Past the first 300 frames, a use waits up to 250 ms for a pipeline that is still being made, in place of the
+# launchers' WINMAC_LIVE_BUDGET (12-20 ms in a burst of new pipelines, 80-100 ms otherwise), past which the use is
+# left out of the frame. On a 16 GB M5 Air (Rosetta, slower pipeline workers) a burst of new pipelines while
+# driving left out thousands of draws per 5 s frame line for several seconds: torn, coloured garbage on screen.
+# Three play sessions with live budget: `skipped` per frame line median 0-1,341, 90th percentile 769-11,625.
+# Five sessions with 250 ms: median 0, 90th percentile 0-67, at most 154. The cost is a short hitch where a
+# burst lands; no frame-rate loss was seen (sessions not route-matched).
+WINMAC_GRAPHICS_BUDGET_MS=250
+WINMAC_COMPUTE_BUDGET_MS=250
+# Fixed 50% render scale (Performance). The title rounds each dimension to
+# its 16-pixel grid: 1080 * 50% = 540, rounded up to 544. That is 960x544,
+# not 960x540; keep the grid and the existing temporal-upscaler input size.
+# The aspect difference from 16:9 is under 0.8%. The caller or F10 can choose
+# another scale.
+WINMAC_UPSCALER_MODE=50%
+# Full sun shadows add GPU work and are not needed for this fanless profile.
+# Keep them opt-in on the Air; ventilated family 10 Macs keep their launcher default.
+WINMAC_FULL_SUN_SHADOWS=0
+# Shader prewarm remains the launcher's automatic mode and worker count; the
+# 16 GB budgets above already extend early draw waits. Frame generation,
+# settle, HDR scene separation and family-specific pacing stay at the
+# launcher's tested defaults, rather than forcing them over saved settings.

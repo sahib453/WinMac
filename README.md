@@ -79,6 +79,13 @@ Once setup finishes, open **Play** and choose how the game should run. One of th
    ```bash
    WINMAC_GAME_EXE="/path/to/<title executable>.exe" tools/macos/play-logged.sh mysession
    ```
+
+   On a 16 GB M5 MacBook Air, use the Air profile to keep the 16 GB memory settings, use a fixed 50% render scale and leave full-detail sun shadows off:
+   ```bash
+   WINMAC_SET=air-m5-16gb tools/macos/repro-native.sh "/path/to/<title executable>.exe"
+   ```
+   Lighting defaults to the stand-in unless `WINMAC_SHADERS_DIR` or `WINMAC_SHADER_REPLACE_DIR` names a folder. Either selects hardware rays when `RAYS` is unset. Set `RAYS=0` to force the stand-in.
+   The preset combination has not been benchmarked as a whole on an M5 Air; the 50% render size is grid-tested, but its frame rate and image quality need an on-device run.
 5. **Wait for shader preparation.** On the first native Metal launch, WinMac translates the shader pack before starting the game automatically. This can take several minutes. Subsequent launches reuse the cache. Metal builds pipelines as you play, so new effects can still cause short pauses.
 
 Using an AI agent? Point it at [AGENTS.md](AGENTS.md): it has the setup, the run command, the defaults and what to tell you about the first run.

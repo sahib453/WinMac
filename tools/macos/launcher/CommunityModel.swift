@@ -35,8 +35,23 @@ enum MacHardware {
 
     static var familyNumber: Int? { family(of: chipName) }
 
+    /// Installed memory from macOS's hardware value, with Foundation as a fallback.
+    static let memoryBytes: UInt64 = {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/sbin/sysctl")
+        process.arguments = ["-n", "hw.memsize"]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        guard (try? process.run()) != nil else { return ProcessInfo.processInfo.physicalMemory }
+        process.waitUntilExit()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        return UInt64(String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+            ?? ProcessInfo.processInfo.physicalMemory
+    }()
+
     /// Installed memory in whole gigabytes, matching what the Play page shows.
-    static var ramGB: Int { Int(ProcessInfo.processInfo.physicalMemory >> 30) }
+    static var ramGB: Int { Int(memoryBytes >> 30) }
 
     /// The Mac's own name, e.g. "MacBook Pro (14-inch, M5 Pro)", from the device tree. Empty when macOS does not say.
     static let model: String = {

@@ -14,6 +14,7 @@ struct PlayPage: View {
     @State private var apps: [OpenApp] = []
     @State private var showApps = false
     @State private var controllers = 0
+    @State private var confirmAirBenchmark = false
 
     private let ram = MacHardware.ramGB
     private var recommended: (goal: Goal, why: String) {
@@ -28,6 +29,7 @@ struct PlayPage: View {
                 Button("Cancel", role: .cancel) {}
             } message: { Text(HDRAdvice.text + "\n\n" + HDRAdvice.later) }
             if wantsHDR { hdrCard }
+            quickActions
             goals
             HStack(alignment: .top, spacing: 14) {
                 checks
@@ -105,7 +107,7 @@ struct PlayPage: View {
             Text(game).font(.system(size: 34, weight: .bold)).lineLimit(1).truncationMode(.middle).foregroundStyle(.white)
             Text(s.running ? s.status : s.needsSetup ? "Finish the setup first. It is a one-time job."
                  : s.settings.exe.isEmpty ? "WinMac plays a copy of the game that you own."
-                 : "Ready to play with \(Goal.current(s.settings).map { "the goal “\($0.name)”" } ?? "your own settings").")
+                 : "Ready to play with \(profileName) and \(Goal.current(s.settings).map { "the goal “\($0.name)”" } ?? "your own settings").")
                 .foregroundStyle(.white.opacity(0.85))
             HStack(spacing: 14) {
                 Button(action: play) {
@@ -120,6 +122,66 @@ struct PlayPage: View {
         .environment(\.colorScheme, .dark)
         .padding(24).frame(maxWidth: .infinity, minHeight: 230, alignment: .leading)
         .background(Skyline()).clipShape(RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var profileName: String {
+        switch s.effectiveSet {
+        case .some("air-m5-16gb"): "MacBook Air M5 · 16 GB profile"
+        case .some("16gb"): "16 GB profile"
+        case .some("m4max-seriesx"): "M4 Max Series X RT profile"
+        case .some(let value): "\(value) profile"
+        case .none: "default profile"
+        }
+    }
+
+    private var quickActions: some View {
+        Panel(spacing: 10) {
+            HStack(alignment: .center) {
+                Heading("Quick actions")
+                Spacer()
+                Menu {
+                    Button("Default") { s.selectSet("") }
+                    Divider()
+                    Button("16 GB Mac") { s.selectSet("16gb") }
+                    Button("MacBook Air M5 · 16 GB") { s.selectSet("air-m5-16gb") }
+                    Button("M4 Max · Series X RT") { s.selectSet("m4max-seriesx") }
+                } label: {
+                    Label("Profile: \(profileName)", systemImage: "slider.horizontal.3")
+                }
+                .disabled(s.running || s.setIsEnvironmentLocked)
+                .help(s.setIsEnvironmentLocked ? "WINMAC_SET from the environment takes priority." : "Saved in WinMac.app settings before launch.")
+            }
+            HStack(spacing: 10) {
+                Button { s.prewarmShaders() } label: { Label("Prewarm shaders", systemImage: "flame") }
+                    .disabled(s.running || s.needsSetup || s.settings.exe.isEmpty)
+                Button { s.pruneCache(); if s.running { open(.log) } } label: { Label("Prune cache", systemImage: "externaldrive.badge.minus") }
+                    .disabled(s.running || s.needsSetup)
+                    .help("Close all games first. Prune to 8 GiB. Only sessions with WINMAC_CACHE_LOCK=1 can block pruning.")
+                Menu {
+                    Button("Saves") { s.openUsefulFolder("saves") }
+                    Button("Logs") { s.openUsefulFolder("logs") }
+                    Button("Cache folder") { s.openUsefulFolder("cache") }
+                } label: { Label("Open folder…", systemImage: "folder") }
+                .disabled(s.running)
+                Spacer(minLength: 0)
+                Button { confirmAirBenchmark = true } label: { Label("Air M5 benchmark…", systemImage: "gauge.with.dots.needle.50percent") }
+                    .disabled(s.running || s.needsSetup || s.settings.exe.isEmpty || !isAirM5)
+                    .help(isAirM5 ? "Run the interleaved 16 GB Air comparison." : "Available on a 16 GB MacBook Air with M5.")
+            }
+            .buttonStyle(.bordered)
+            Text(s.setIsEnvironmentLocked ? "The launcher uses the WINMAC_SET value supplied by the environment." : "The selected profile is saved in ~/Library/Application Support/WinMac/launcher-profile.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .confirmationDialog("Run the Air M5 comparison?", isPresented: $confirmAirBenchmark, titleVisibility: .visible) {
+            Button("Start 62-minute benchmark") { s.runAirBenchmark(); if s.running { open(.log) } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This runs four 15.5-minute trials, plus short pauses. Plug in the Mac, use the same route and room conditions, and let it cool between runs. The benchmark is intended for a real 16 GB MacBook Air M5.")
+        }
+    }
+
+    private var isAirM5: Bool {
+        Settings.suggestedSet(chip: MacHardware.chipName, model: MacHardware.model, ramGB: MacHardware.ramGB) == "air-m5-16gb"
     }
 
     private var goals: some View {

@@ -183,6 +183,16 @@ enum Command {
     Replay(replay::Replay),
     /// Show the resolved configuration and check it.
     Config,
+    /// Prune old shader-cache entries while no WinMac process is using them.
+    CachePrune {
+        /// Maximum shader cache size in GiB (0 disables pruning).
+        #[arg(long, default_value_t = 8.0)]
+        max_gib: f64,
+        /// Keep an entry named relative to the shader cache root:
+        /// <16-hex translator>/<2-hex shard>/<62-hex key>. May be repeated.
+        #[arg(long = "protect", value_name = "RELATIVE_ENTRY")]
+        protected: Vec<String>,
+    },
     /// Check the host D3D12 device for mesh shaders and shader model 6.6.
     GpuCheck,
 }
@@ -359,6 +369,22 @@ fn main() -> Result<()> {
         }
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
+        Command::CachePrune { max_gib, protected } => {
+            anyhow::ensure!(max_gib.is_finite() && max_gib >= 0.0, "--max-gib must be a finite number >= 0");
+            let limit = (max_gib > 0.0).then(|| (max_gib * (1u64 << 30) as f64) as u64);
+            let cfg = winmac_core::Config::load()?;
+            let root = cfg.cache_dir.join("shaders");
+            let report = winmac_pipeline::Cache::prune_collection(root, limit, &protected)?;
+            println!(
+                "shader cache prune: examined={} removed={} reclaimed_mib={} remaining_mib={} protected={}",
+                report.examined,
+                report.removed,
+                report.bytes_removed >> 20,
+                report.bytes_remaining >> 20,
+                report.protected
+            );
+            Ok(())
+        }
         Command::GpuCheck => gpu_check(),
     }
 }

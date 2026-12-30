@@ -75,6 +75,9 @@ struct Launcher: View {
                 .navigationTitle((page ?? .play).rawValue)
                 .navigationSubtitle((page ?? .play).subtitle)
                 .toolbar {
+                    if s.airBenchmarkRunning {
+                        ToolbarItem { Button("Stop Air comparison") { s.stopAirBenchmark() } }
+                    }
                     if [.play, .settings, .controls, .switches].contains(page) {
                         ToolbarItem {
                             Button("Reset all") { reset = true }.help("Put every launch option back to its default")
@@ -87,6 +90,10 @@ struct Launcher: View {
             firstVisit = false
         }
         .disabled(updater.installing)
+        .alert("Low free space", isPresented: Binding(get: { s.preflightWarning != nil }, set: { if !$0 && s.preflightWarning != nil { s.cancelPreflightWarning() } })) {
+            Button("Cancel", role: .cancel) { s.cancelPreflightWarning() }
+            Button("Continue") { s.continueAfterSpaceWarning() }
+        } message: { Text(s.preflightWarning ?? "") }
         .alert("WinMac Updates", isPresented: Binding(get: { updater.notice != nil }, set: { if !$0 { updater.notice = nil } })) {
             Button("OK", role: .cancel) {}
         } message: { Text(updater.notice ?? "") }

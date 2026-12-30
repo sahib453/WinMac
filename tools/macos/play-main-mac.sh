@@ -372,7 +372,7 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # cause is not known: an M3 Max had no error in four runs with alias visibility alone added to v0.1.15 (#562). Without
   # it far scenery can blink, as in v0.1.15 (WINMAC_WAIT_FOR_CULL=1). Each value set by hand still wins.
   if [ "$fg_family" = 1009 ]; then d WINMAC_MTL4_ALIAS_VISIBILITY 0; fi
-  if [ "${WINMAC_SET:-}" = 16gb ]; then d WINMAC_METAL_BUF_HEAP_MB 64
+  if [ "${WINMAC_SET:-}" = 16gb ] || [ "${WINMAC_SET:-}" = air-m5-16gb ]; then d WINMAC_METAL_BUF_HEAP_MB 64
   elif [ "$fg_family" = 1009 ]; then d WINMAC_METAL_BUF_HEAP_MB 256
   else d WINMAC_METAL_BUF_HEAP_MB 32; fi
   # The translator's shorter 16-bit float roundings, the same bits as its default ones. Measured on Apple family 10

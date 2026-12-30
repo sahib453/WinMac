@@ -13,6 +13,7 @@ winmac-pe.workspace = true
 winmac-loader.workspace = true
 winmac-hle.workspace = true
 winmac-gpu.workspace = true
+winmac-pipeline.workspace = true
 winmac-shader = { workspace = true, features = ["host"] }
 winmac-game.workspace = true
 winmac-ultrawide.workspace = true

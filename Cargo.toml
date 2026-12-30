@@ -51,6 +51,7 @@ zlib-rs = { version = "0.6.9", default-features = false, features = ["std"] }
 lz4_flex = { version = "=0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
 walkdir = "2.5.1"
 tempfile = "3.27.0"
+fs2 = "0.4.3"
 rayon = "1.12"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"

@@ -116,7 +116,7 @@ let wineRuntime = Option("WINE_RUNTIME", "Wine runtime",
     "Rosetta 2 is the default. Native ARM64 removes Rosetta overhead on macOS 27+ (install under Setup → Native ARM64 Wine).")
 let memoryOptions = [
     wineRuntime,
-    Option("SET", "Performance & memory preset", "16gb:16 GB Mac|m4max-seriesx:M4 Max Series X RT", "Use 16 GB Mac on 16 GB Macs, or M4 Max Series X RT for Series X hardware ray tracing on Apple family 9 (measured on M4 Max 36 GB)."),
+    Option("SET", "Performance & memory preset", "16gb:16 GB Mac|air-m5-16gb:MacBook Air M5 · 16 GB|m4max-seriesx:M4 Max Series X RT", "Air M5 preset applies to Apple family 10 (M5) on the 16 GB MacBook Air; the combined preset still needs its matched on-device comparison. M4 Max Series X RT was measured on family 9, M4 Max 36 GB."),
     Option("METAL_TEX_MIP_DROP", "Texture levels to skip", "0|1|2|3", "Higher values save memory and soften textures."),
     Option("METAL_BUDGET_GB", "Metal budget (GB)", (4...48).map(String.init).joined(separator: "|")),
     Option("METAL_GOVERNOR", "Release unused textures"),
@@ -414,6 +414,19 @@ struct Settings: Codable {
 
     var hardwareRays: Bool { values["RAYS"] == "1" }
 
+    /// Suggest only the Air-specific preset; all other Macs keep the launcher's existing selection.
+    static func suggestedSet(chip: String, model: String, ramGB: Int) -> String? {
+        guard chip.localizedCaseInsensitiveContains("M5"),
+              model.hasPrefix("MacBook Air"),
+              ramGB == 16 else { return nil }
+        return "air-m5-16gb"
+    }
+
+    static func resolvedSet(saved: String?, environment: String?) -> String? {
+        if let environment, !environment.isEmpty { return environment }
+        return saved
+    }
+
     /// The Upscaler menu says what will run: without the optional FSR 4 component, MetalFX temporal upscales
     /// whatever FSR 4 choice is saved, so the default is named for it and the FSR 4 choices cannot be picked.
     func upscalerDefault(fsrInstalled: Bool) -> String {
@@ -644,6 +657,8 @@ struct Settings: Codable {
             result["RAYS"] = "1"
             result.removeValue(forKey: "RAYS_PLUS")
         }
+        result["WINMAC_SET"] = Self.resolvedSet(saved: result["WINMAC_SET"] ?? values["WINMAC_SET"],
+                                                environment: ProcessInfo.processInfo.environment["WINMAC_SET"])
         return result
     }
 
