@@ -4,8 +4,10 @@
 //
 // Who does what:
 // - Any thread, mostly Metal's feedback callbacks, asks for a queue to be looked after (m4q_lost). That stores one word.
-// - The thread that holds submit_lock acts on it before it encodes anything (m4q_tend, m4q_tend_screen). Nothing else
-//   replaces a queue, so whoever holds submit_lock sees a queue, its fences and its epoch that belong together.
+// - The thread that holds submit_lock acts on it before it encodes anything (m4q_tend, m4q_tend_screen), and while it
+//   waits for a slot (mtl4_wait_slot). Nothing else replaces a queue, so whoever holds submit_lock sees a queue, its
+//   fences and its epoch that belong together. After a fault a thread of its own takes the lock for that (m4q_nudge):
+//   the title may be waiting for the GPU and send nothing more.
 // - The thread that hands presents over later (present_in_turn, mtl4-fx.h) does not hold submit_lock. It holds
 //   m4q_screen_commit instead, and the display queue and its epoch change only under that lock as well.
 // Order of the locks: submit_lock, then m4q_screen_commit or residency_lock or m4q_trail_lock. None of the last three is
@@ -23,6 +25,9 @@ enum {
     M4Q_TRAIL_PIPES = 6,
 };
 static const u64 M4Q_PAUSE_NS = 10000000000ull; // after an attempt that led nowhere
+static const u64 M4Q_AGAIN_NS = 1000000000ull;  // before a new queue that gave no answer is tested again
+// How long a slot is waited for before the queue is tested. The title ends itself after about 30 s without a frame.
+static const u64 M4Q_STALL_NS = 10000000000ull;
 
 static int m4q_revive_on(void)
 {
@@ -119,6 +124,16 @@ static int m4q_lost(int which, uint32_t epoch, int gone)
     }
     m4q_request(q, now, gone);
     return 1;
+}
+
+static void (*m4q_tend_display)(void); // mtl4-fx.h, which has the display queue; NULL without one
+
+// submit_lock is held. Whether tending the queue would do something now.
+static int m4q_due(int which)
+{
+    struct m4q_life *q = &m4q_lives[which];
+    return atomic_load(&q->request) / 2 == atomic_load(&q->epoch) && now_ns() >= q->pause_until
+        && !atomic_load(&m4q_ended) && (which == M4Q_MAIN || m4q_tend_display);
 }
 
 // Takes the request for the queue in use, with its cause. One for an older queue is dropped here.
@@ -398,6 +413,8 @@ static void m4q_raise(id<MTLSharedEvent> ev, u64 value)
     if (ev && ev.signaledValue < value) ev.signaledValue = value;
 }
 
+static void m4q_nudge(u64 delay_ns);
+
 static void m4q_forget_timeouts(void)
 {
     os_unfair_lock_lock(&mtl4_fault_lock);
@@ -482,6 +499,13 @@ static int m4q_replace(int which, struct m4q_place at, enum m4q_cause cause, int
     enum m4q_answer answer = m4q_try(new_queue, &ms);
     fprintf(stderr, "winmac_metal: mtl4 %s replaced (%u so far, at most %d): %s; now epoch %u; its test %s (%.1f ms)\n",
             q->name, epoch - 1, M4Q_LIMIT, m4q_cause_text(cause), epoch, m4q_answer_text(answer), ms);
+    // A new queue that runs nothing sends no error either: ask for it here. One that follows the old queue may still wait
+    // for that.
+    if (abandon && answer != M4Q_RAN) {
+        q->pause_until = now_ns() + M4Q_AGAIN_NS;
+        m4q_request(q, epoch, 0);
+        m4q_nudge(M4Q_AGAIN_NS);
+    }
     return 1;
 }
 
@@ -571,6 +595,25 @@ static void m4q_tend_screen(__strong id *queue, id<MTLFence> __strong *fence4, i
     if (m4q_epoch(M4Q_SCREEN) == before) return;
     *fence_armed = 0;
     *done_val = 0;
+}
+
+static void m4q_tend_all(void) API_AVAILABLE(macos(26.0))
+{
+    m4q_tend();
+    if (m4q_tend_display) m4q_tend_display();
+}
+
+static void m4q_nudge(u64 delay_ns)
+{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)delay_ns), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (@available(macOS 26.0, *)) {
+            @autoreleasepool {
+                pthread_mutex_lock(&submit_lock);
+                if (m4q_due(M4Q_MAIN) || m4q_due(M4Q_SCREEN)) m4q_tend_all();
+                pthread_mutex_unlock(&submit_lock);
+            }
+        }
+    });
 }
 
 static void m4q_start(void)

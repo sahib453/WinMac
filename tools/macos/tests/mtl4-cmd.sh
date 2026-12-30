@@ -537,6 +537,95 @@ static void works(uint8_t byte)
 }
 static double seconds(void) { return (double)now_ns() / 1e9; }
 
+// Every new main queue while `gated` is up is held by an event that never comes, as one that macOS runs nothing on.
+static _Atomic int gated;
+static NSMutableArray *gates;
+static void gate_new_queues(void) API_AVAILABLE(macos(26.0))
+{
+    gates = [NSMutableArray new];
+    SEL name = @selector(newMTL4CommandQueue);
+    Method m = class_getInstanceMethod(object_getClass(device), name);
+    id<MTL4CommandQueue> (*make)(id, SEL) = (void *)method_getImplementation(m);
+    method_setImplementation(m, imp_implementationWithBlock(^id<MTL4CommandQueue>(id self) {
+        id<MTL4CommandQueue> made = make(self, name);
+        if (atomic_load(&gated) > 0) {
+            atomic_fetch_sub(&gated, 1);
+            id<MTLSharedEvent> g = [device newSharedEvent];
+            [gates addObject:g];
+            [made waitForEvent:g value:1];
+            // Metal goes on after 4 s without the event, and here the next test is to find the queue held as well.
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2500 * NSEC_PER_MSEC), dispatch_get_global_queue(0, 0), ^{ [made waitForEvent:g value:1]; });
+        }
+        return made;
+    }));
+}
+static id<MTLSharedEvent> hold_main(void) API_AVAILABLE(macos(26.0))
+{
+    id<MTLSharedEvent> g = [device newSharedEvent];
+    [(id<MTL4CommandQueue>)mtl4_queue waitForEvent:g value:1]; // for 4 s at most, then Metal goes on
+    return g;
+}
+static int soon(int (^is)(void), double limit)
+{
+    double t = seconds();
+    while (!is()) { if (seconds() - t > limit) return 0; usleep(5000); }
+    return 1;
+}
+#define STALL(x) do { if (!(x)) { printf("mtl4-lifeline: %s: line %d: %s\n", stall, __LINE__, #x); exit(1); } } while (0)
+
+// A GPU that stands still, with nobody free to look after the queue. The title ends itself after about 30 s without a frame.
+static void check_stalls(void) API_AVAILABLE(macos(26.0))
+{
+    const char *only = getenv("STALL_ONLY"), *stall;
+    uint32_t was;
+    double t;
+
+    stall = "idle"; // Lost while the title waits for the GPU and submits nothing: replaced all the same.
+    if (!only || !strcmp(only, stall)) {
+        was = m4q_epoch(M4Q_MAIN);
+        id<MTLSharedEvent> g = hold_main();
+        u64 held = fill(&hidden, 1);
+        fault("submit", held, was, MTL4CommandQueueErrorAccessRevoked);
+        STALL(ends(held, 3000) && m4q_epoch(M4Q_MAIN) == was + 1);
+        works(50);
+        g.signaledValue = 1;
+    }
+    stall = "full"; // Lost while a submission waits for a slot, holding the lock.
+    if (!only || !strcmp(only, stall)) {
+        was = m4q_epoch(M4Q_MAIN);
+        id<MTLSharedEvent> g = hold_main();
+        for (int i = 0; i < MTL4_CMD_RING; i++) fill(&hidden, 2);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), dispatch_get_global_queue(0, 0), ^{ m4q_lost(M4Q_MAIN, was, 1); });
+        t = seconds();
+        works(51);
+        STALL(seconds() - t < 3 && m4q_epoch(M4Q_MAIN) == was + 1);
+        g.signaledValue = 1;
+    }
+    stall = "silent"; // The new queue runs nothing either: another one is made, without anybody asking.
+    if (!only || !strcmp(only, stall)) {
+        was = m4q_epoch(M4Q_MAIN);
+        atomic_store(&gated, 1);
+        m4q_lost(M4Q_MAIN, was, 1);
+        u64 held = fill(&shown, 52);
+        STALL(m4q_epoch(M4Q_MAIN) == was + 1 && said("macOS revoked it", "gave no answer") == 1);
+        STALL(soon(^{ return (int)(m4q_epoch(M4Q_MAIN) == was + 2); }, 6) && ends(held, 3000));
+        works(53);
+        for (id<MTLSharedEvent> g in gates) g.signaledValue = 1;
+    }
+    stall = "unsaid"; // No slot comes back, no error comes, and the queue stands still: not halted for good.
+    if (!only || !strcmp(only, stall)) {
+        was = m4q_epoch(M4Q_MAIN);
+        for (int i = 0; i < MTL4_CMD_RING; i++) STALL(!dispatch_semaphore_wait(mtl4_sem[i], dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)));
+        __block id<MTLSharedEvent> g = nil;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{ g = hold_main(); });
+        t = seconds();
+        works(54); // WINMAC_MTL4_WAIT_SECS=6, and 2 for the test
+        STALL(seconds() - t < 10 && m4q_epoch(M4Q_MAIN) == was + 1);
+        g.signaledValue = 1;
+    }
+    for (int i = 0; i < 2 * MTL4_CMD_RING; i++) works((uint8_t)(i + 60)); // and what the old queues do now harms nothing
+}
+
 static void check_live(void) API_AVAILABLE(macos(26.0))
 {
     struct init_args ia;
@@ -549,6 +638,7 @@ static void check_live(void) API_AVAILABLE(macos(26.0))
     CHECK(!((entry)__wine_unix_call_funcs[16])(&shown) && shown.ok);
     CHECK(!((entry)__wine_unix_call_funcs[16])(&hidden) && hidden.ok);
     works(1);
+    gate_new_queues();
 
     // Revoked: replaced before the next submission, which runs.
     id first = mtl4_queue;
@@ -676,6 +766,8 @@ static void check_live(void) API_AVAILABLE(macos(26.0))
     works(46);
     CHECK(said("counts as done", "") == 2);
 
+    check_stalls();
+
     // Out of replacements with a request already taken in: halted, said once, and nobody is left waiting.
     atomic_store(&lives[M4Q_MAIN].epoch, 34);
     m4q_request(&lives[M4Q_MAIN], 34, 1);
@@ -684,7 +776,7 @@ static void check_live(void) API_AVAILABLE(macos(26.0))
     m4q_request(&lives[M4Q_SCREEN], 3, 1);
     fill(&shown, 48);
     CHECK(atomic_load(&mtl4_gpu_halted) && m4q_epoch(M4Q_MAIN) == 34);
-    CHECK(!atomic_load(&errs) && !said("mtl4", "failed"));
+    CHECK(!atomic_load(&errs) && said("mtl4", "failed") <= 1); // the made up one of check_stalls
 }
 
 int main(int argc, char **argv)
@@ -725,6 +817,6 @@ lifeline notes-on plain WINMAC_MTL4_GPU_TRAIL=1
 lifeline notes-off plain WINMAC_MTL4_GPU_TRAIL=0
 lifeline recovery-off off WINMAC_MTL4_QUEUE_RECOVERY=0
 # 6. On the GPU.
-lifeline live live WINMAC_METAL4_CMD=1 WINMAC_METAL_NO_CACHE=1
+lifeline live live WINMAC_METAL4_CMD=1 WINMAC_METAL_NO_CACHE=1 WINMAC_MTL4_WAIT_SECS=6
 
 echo "mtl4-cmd.sh: dual-arch build, WINMAC_HAVE_MTL4=0 check, live Metal 4 GPU smoke test and queue replacement passed"
