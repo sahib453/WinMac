@@ -158,6 +158,15 @@ On native Metal, a pipeline the title made for one colour format that draws into
 
 Hardware rays use `WINMAC_METAL_RT_OVERLAP=1` by default. Metal can run consecutive geometry preparation jobs together when they use the same pipeline and write disjoint ranges in the same private buffer. Set `WINMAC_METAL_RT_OVERLAP=0` to restore a barrier between jobs when comparing performance or troubleshooting rendering issues.
 
+With hardware rays and `WINMAC_METAL4_CMD=1`, set `WINMAC_METAL_RT_INDEX_BATCH=1` to check compatible
+16-bit or 32-bit index arrays in one dispatch. It needs `WINMAC_METAL_RT_CLAMP_PLAIN=1` and
+`WINMAC_METAL_RT_OVERLAP=1`. Each group of up to 64 arrays shares its input and output buffers.
+The group ends early if it would exceed 16,384 threadgroups or a long array would leave too many
+threads idle. Single arrays and unsupported layouts keep the usual path. CPU or GPU timing, encoder
+error reporting, RT splitting and capture disable batching. Unset the switch or set it to `0` to
+turn it off (the default). Synthetic tests measured on M5 Pro only (Apple family 10).
+Gameplay performance has not been measured.
+
 Hardware rays size the triangle-positions pool (`WINMAC_METAL_RT_POSITIONS_MB`) to `256` MiB on Macs with less than 24 GB of memory and `512` MiB on Macs with 24 GB or more. Set `WINMAC_METAL_RT_POSITIONS_MB=<MiB>` explicitly to override.
 
 To profile the ray passes, set `WINMAC_METAL_GPU_TIMES=2 WINMAC_METAL_GPU_TIMES_ROWS=600 WINMAC_PROGRAM_NAMES=1` for both logged launches. Use a warm cache and the same view. Pick a program that runs once per rendered frame from the output of `tools/macos/score-compute.py --details` and pass its exact name as the marker.

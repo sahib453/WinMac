@@ -7,6 +7,8 @@
 
 #if WINMAC_HAVE_MTL4
 
+#include "rt-index-batch.h"
+
 #ifndef GT_ACCEL
 #define GT_ACCEL 0xACCE10ull
 #define GT_DECODE 0xDEC0D0ull
@@ -219,6 +221,10 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         const int rt_split = mtl4_rt_split_n();
         const int gt_level = gt_env_level();
         const int gt_split = (gt_level >= 2);
+#ifdef WINMAC_HAVE_RT_DIAG
+        unsigned index_blocked = 0;
+        const int batch_indices = rt_index_batch_on() && rt_overlap && !rt_split && !gt_level && !profile_cpu;
+#endif
         const int chains = barrier_chains_on();
         if (chains && profile_cpu) barrier_chains_report(now_ns());
 
@@ -475,6 +481,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         const u64 *depth_gather = NULL;
         int adj = 0, adj_bar = 0;
         struct rt_write_run rt_run = {0};
+        u64 decode_tag = 0;
         u64 indirect_seen = 0;
         int ok = 1;
         u64 at = 0;
@@ -2556,28 +2563,56 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     (uint32_t)o[5], (uint32_t)o[6], (uint32_t)(o[2] & 15),
                     (uint32_t)(dlimit > 0x3fffffffull ? 0x3fffffffull : dlimit), (uint32_t)o[7]
                 };
-                M4_GT_OWN(GT_DECODE + o[0]);
+                u64 tag = GT_DECODE + o[0], end = o[4] + 12 * dthreads, table = 0;
+                MTLSize grid = MTLSizeMake((dthreads + 63) / 64, 1, 1);
+                NSUInteger width = 64;
+#ifdef WINMAC_HAVE_RT_DIAG
+                if (batch_indices && (o[0] == 2 || o[0] == 3) && !(index_blocked & (1u << o[0])) &&
+                    a->words - at >= 20 && w[at + 10] == header && w[at + 11] == o[0] &&
+                    o[5] <= RT_INDEX_LIMIT && w[at + 16] <= RT_INDEX_LIMIT &&
+                    w[at + 12] == o[1] && w[at + 14] == o[3] && tlab_cap >= want_tlab) {
+                    RtIndexPlan p = rt_index_prepare(w + at, a->words - at, dsrc, dout, tlab_ptr,
+                                                     tlab_gpu, tlab_cap, &tlab_used, &table, &dp, &index_blocked);
+                    if (table) {
+                        tag = GT_DECODE + 8 + o[0]; // A different pipeline even for the same pass.
+                        end = p.end;
+                        grid = MTLSizeMake(p.groups, p.jobs, 1);
+                        width = p.width;
+                        len = 10 * p.jobs;
+                    }
+                }
+#endif
+                M4_GT_OWN(tag);
                 M4_PREP_DISPATCH();
                 if (!ok) break;
-                M4_GT_OWNED(GT_DECODE + o[0]);
+                M4_GT_OWNED(tag);
+                // Changing between plain and batched kernels needs a rebind. Keep the whole
+                // unsynchronised write span for this pass across that change.
                 int independent = rt_overlap && rt_independent(&rt_run, GT_DECODE + o[0], o[3],
-                    o[4], o[4] + 12 * dthreads, o[1] == o[3]);
-                if (!independent) {
-                    if (compute_dirty) {
-                        [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
-                                     visibilityOptions:MTL4VisibilityOptionDevice];
-                    }
+                                                               o[4], end, o[1] == o[3]);
+                if (!independent && compute_dirty) {
+                    [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                                 visibilityOptions:MTL4VisibilityOptionDevice];
+                }
+                if (!independent || tag != decode_tag) {
                     [ce4 setComputePipelineState:dp];
+                    decode_tag = tag;
                     M4_RESET_C();
                 }
-                [at_c setAddress:dsrc.gpuAddress + dat atIndex:0];
-                [at_c setAddress:dout.gpuAddress + o[4] atIndex:1];
-                [at_c setAddress:M4_TLAB(&da, sizeof(da)) atIndex:2];
+                [at_c setAddress:dsrc.gpuAddress + (table ? 0 : dat) atIndex:0];
+                [at_c setAddress:dout.gpuAddress + (table ? 0 : o[4]) atIndex:1];
+                [at_c setAddress:(table ? table : M4_TLAB(&da, sizeof(da))) atIndex:2];
 #ifdef WINMAC_HAVE_RT_DIAG
                 [at_c setAddress:rdiag.gpuAddress atIndex:3];
 #endif
-                [ce4 dispatchThreadgroups:MTLSizeMake((NSUInteger)((dthreads + 63) / 64), 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [ce4 dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
+                if (table) {
+                    static dispatch_once_t first[2];
+                    dispatch_once(&first[o[0] - 2], ^{
+                        fprintf(stderr, "winmac_metal: grouped %llu plain %u-bit index decodes on Metal 4\n",
+                                len / 10, o[0] == 2 ? 16 : 32);
+                    });
+                }
                 ce4_stages_dirty |= MTLStageDispatch;
                 compute_dirty = 1;
                 break;
