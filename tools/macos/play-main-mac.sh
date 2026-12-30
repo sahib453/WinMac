@@ -346,6 +346,10 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # The sun's shadow for every pixel, by the title's own programs for it: edges in the sun lose their teeth. On Apple
   # family 10 (M5, M6), where it costs little (an M6 is not measured). On the other families it comes with WINMAC_PRO_LOOK=1. 0 turns it off.
   if [ "$fg_family" = 1010 ]; then d WINMAC_FULL_SUN_SHADOWS 1; fi
+  # A frame waits 12 ms for new graphics pipelines, not 80 ms for one that is new by itself: on a first drive those
+  # waits froze the picture again and again. Applies to: Apple family 10, measured on an M5 Pro only. A value of your
+  # own or a preset's (16gb: 250) wins, and WINMAC_LIVE_BUDGET=0 leaves it out, as it would turn that back on.
+  if [ "$fg_family" = 1010 ] && [ "$WINMAC_LIVE_BUDGET" != 0 ]; then d WINMAC_GRAPHICS_BUDGET_MS 12; fi
   # Indirect dispatches from the title's own arguments, but for the first behind a WINMAC_DRAIN_BEFORE commit (the meshlet
   # cull), which keeps the clamp (5): on for Apple family 10 (M5, M6), where far trees and buildings stayed steady in play
   # on an M5 Pro. 1 runs that one directly too and made them blink there. The other families take the clamp (0); on family 8 repro-native.sh may have set 4 before this.
