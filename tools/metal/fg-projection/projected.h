@@ -36,7 +36,8 @@ static id<MTLComputePipelineState> fg_settle_third_pso[2]; // the same two for a
 static id<MTLComputePipelineState> fg_around_pso; // its helper, there with it
 static id<MTLBuffer> fg_project_map, fg_project_camera;
 static id<MTLTexture> fg_project_depth, fg_project_motion;
-static id<MTLTexture> fg_project_second; // the second made picture of the next call, with WINMAC_METALFX_FG_FACTOR=3 (mtl4-fx.h)
+static id<MTLTexture> fg_project_second; // the second made picture of the next call, with WINMAC_METALFX_FG_FACTOR=3 or 4 (mtl4-fx.h)
+static id<MTLTexture> fg_project_third;  // the third made picture of the next call, with WINMAC_METALFX_FG_FACTOR=4 (mtl4-fx.h)
 static BOOL fg_project_failed, fg_project_ready;
 static BOOL fg_project_no_depth; // the last picture's depth was not kept: the settle step does without
 static FGProjectParams fg_project_previous;
@@ -56,7 +57,13 @@ static id<MTLTexture> fg_project_plane(id<MTLDevice> d, id<MTLTexture> src)
 static BOOL fg_project_thirds(void)
 {
     const char *e = getenv("WINMAC_METALFX_FG_FACTOR");
-    return e && !strcmp(e, "3");
+    return e && (!strcmp(e, "3") || !strcmp(e, "4"));
+}
+
+__attribute__((unused)) static BOOL fg_project_fourths(void)
+{
+    const char *e = getenv("WINMAC_METALFX_FG_FACTOR");
+    return e && !strcmp(e, "4");
 }
 // The middle picture does not need the two for other times: without them it is made alone.
 static void fg_settle_check_thirds(void)

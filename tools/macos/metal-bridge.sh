@@ -2402,7 +2402,7 @@ static NTSTATUS present(void *p)
             a->cpu_ns = now_ns() - start;
             return 0;
         }
-        id<MTLTexture> target = set3 >= 0 ? fg3_sets[set3].tex[2] : drawable.texture;
+        id<MTLTexture> target = set3 >= 0 ? fg3_sets[set3].tex[3] : drawable.texture;
         BOOL fit = picture_fit_enabled();
         id<MTLTexture> picture = a->texture ? OBJ(a->texture) : nil;
         if (picture) atomic_store_explicit(&picture_size, (u64)picture.width << 32 | picture.height, memory_order_relaxed);

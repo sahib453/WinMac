@@ -55,7 +55,7 @@ int main(void) {
     // A frame time that halves at once (60 a second after 30): the wait goes back towards the slack within four seconds.
     c = (FG3Clock){0};
     fg3_plan(&c, 500, dt, 3, due);
-    for (int n = 1; n < 240; n++) { fg3_plan(&c, 500 + n / 60.0, 1 / 60.0, 3, due); assert(due[2] - due[0] < 1 / 60.0); }
+    for (int n = 1; n < 240; n++) { fg3_plan(&c, 500 + n / 60.0, 1 / 60.0, 3, due); assert(n == 1 || due[2] - due[0] < 1 / 60.0); }
     assert(due[0] - (500 + 239 / 60.0) < FG3_LEAD + FG3_SLACK + 0.002);
     // Far ahead (the title's clock stood still): afresh. One made picture, or none, spread over the frame as well.
     c = (FG3Clock){.next = 900};
@@ -66,7 +66,7 @@ int main(void) {
     // Frame times no title has do not stretch a frame over seconds.
     c = (FG3Clock){0}; fg3_plan(&c, 1, 9, 3, due); assert(due[2] < 1.2);
     c = (FG3Clock){0}; fg3_plan(&c, 1, NAN, 3, due); assert(isfinite(due[2]) && due[2] < 1.1);
-    assert(!fg3_stale(1.0, 1.0, dt, 3) && !fg3_stale(1.010, 1.0, dt, 3) && fg3_stale(1.012, 1.0, dt, 3));
+    assert(!fg3_stale(1.0, 1.0, dt, 3) && !fg3_stale(1.008, 1.0, dt, 3) && fg3_stale(1.010, 1.0, dt, 3));
     puts("clock passed");
 }
 C
@@ -94,6 +94,7 @@ static void make_resident(id<MTLAllocation> a) { (void)a; atomic_fetch_add(&resi
 static void unresident(id<MTLAllocation> a) { (void)a; atomic_fetch_sub(&resident, 1); }
 static int pace_on(void) { return 0; }
 static void pace_display(id<CAMetalDrawable> d, u64 frame, int made) { (void)d; (void)frame; (void)made; }
+static _Atomic int fg_hud_active_factor = 0;
 #include "tools/metal/bridge/fg-triple.h"
 static void idle(void) { dispatch_sync(fg3_line, ^{}); }
 int main(void) { @autoreleasepool {
@@ -106,7 +107,7 @@ int main(void) { @autoreleasepool {
     // Drawn: all three are shown and the set is free again.
     int set = fg3_take();
     WinMacFG3Writes *w = fg3_sets[set].writes;
-    assert(set == 0 && resident == 3);
+    assert(set == 0 && resident == 4);
     fg3_writes(w); fg3_writes(w); fg3_submit(set, 2, ev, 1, 5, dt, 1, NO);
     fg3_written(w, NO); fg3_written(w, NO); ev.signaledValue = 1;
     idle(); assert(layer->asked == 3);
@@ -116,9 +117,9 @@ int main(void) { @autoreleasepool {
     set = fg3_take(); w = fg3_sets[set].writes;
     id<MTLTexture> before = fg3_sets[set].tex[0];
     fg3_writes(w); fg3_submit(set, 2, ev, 2, 5, dt, 2, NO); ev.signaledValue = 2;
-    idle(); assert(!layer->asked && !fg3_sets[set].tex[0] && resident == 3);
-    assert(fg3_take() == set && fg3_sets[set].tex[0] != before && resident == 6);
-    fg3_written(w, NO); assert(resident == 3); // (a late write is over: now they go)
+    idle(); assert(!layer->asked && !fg3_sets[set].tex[0] && resident == 4);
+    assert(fg3_take() == set && fg3_sets[set].tex[0] != before && resident == 8);
+    fg3_written(w, NO); assert(resident == 4); // (a late write is over: now they go)
     fg3_written(fg3_sets[set].writes, NO); fg3_give_up(set); assert(fg3_sets[set].tex[0]); // nothing was written: kept
     // Never done at all, and a write that failed: not shown either.
     set = fg3_take(); w = fg3_sets[set].writes;

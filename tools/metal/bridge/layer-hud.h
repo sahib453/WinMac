@@ -567,6 +567,21 @@ static int hud_read_thermal_level(void)
     return (int)[NSProcessInfo processInfo].thermalState;
 }
 
+// Live FG factor reported by fg-triple.h (2, 3, or 4); 0 means read WINMAC_METALFX_FG_FACTOR env var.
+static _Atomic int fg_hud_active_factor = 0;
+
+static int hud_fg_factor(void)
+{
+    int active = atomic_load_explicit(&fg_hud_active_factor, memory_order_relaxed);
+    if (active >= 2 && active <= 4) return active;
+    static int env_factor = 0;
+    if (!env_factor) {
+        const char *e = getenv("WINMAC_METALFX_FG_FACTOR");
+        env_factor = !e ? 2 : !strcmp(e, "4") ? 4 : !strcmp(e, "3") ? 3 : 2;
+    }
+    return env_factor;
+}
+
 // The counter of a real frame. `fg_armed`: frame generation is on and this Mac has it (whether or not it made frames).
 static void fill_fps_hud(struct fps_hud_uniform *hud, int fg_armed)
 {

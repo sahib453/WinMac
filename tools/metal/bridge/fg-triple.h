@@ -54,7 +54,7 @@ static void fg3_written(WinMacFG3Writes *w, BOOL failed)
 
 typedef struct {
     __strong WinMacFG3Writes *writes;
-    __strong id<MTLTexture> tex[3]; // one third, two thirds (or the only made one in [0]), the real one
+    __strong id<MTLTexture> tex[4]; // made frames [0..2], the real one in [3]
     int busy;
 } FG3Set;
 static FG3Set fg3_sets[FG3_SETS];
@@ -63,6 +63,7 @@ static dispatch_semaphore_t fg3_free;
 static dispatch_queue_t fg3_line;
 static id<MTLCommandQueue> fg3_queue;
 static id<MTLRenderPipelineState> fg3_copy;
+static id<MTLRenderPipelineState> fg3_copy_sharp;
 static MTLPixelFormat fg3_copy_format;
 static FG3Clock fg3_clock;    // the line's
 static int fg3_used;          // the presenting thread's
@@ -73,17 +74,85 @@ static _Atomic int fg3_showing; // drawables given to the display and not shown 
 static int fg3_now = -1;      // the set of the frame being presented, under submit_lock; -1: the ordinary way
 static BOOL fg3_sent;         // with it: the set is the line's now
 
-static int fg3_on(void)
+static int fg3_factor(void)
 {
     static dispatch_once_t once;
-    static int on;
+    static int factor;
     dispatch_once(&once, ^{
         const char *e = getenv("WINMAC_METALFX_FG_FACTOR");
-        on = e && !strcmp(e, "3");
-        if (e && e[0] && strcmp(e, "3") && strcmp(e, "2"))
-            fprintf(stderr, "winmac_metal: WINMAC_METALFX_FG_FACTOR=%s is not 2 or 3: 2\n", e);
+        factor = !e ? 2 : !strcmp(e, "4") ? 4 : !strcmp(e, "3") ? 3 : 2;
+        if (e && e[0] && strcmp(e, "4") && strcmp(e, "3") && strcmp(e, "2"))
+            fprintf(stderr, "winmac_metal: WINMAC_METALFX_FG_FACTOR=%s is not 2, 3 or 4: 2\n", e);
     });
-    return on && !fg3_bad;
+    return fg3_bad ? 2 : factor;
+}
+
+static int fg3_on(void)
+{
+    return fg3_factor() >= 3;
+}
+
+// Smooth auto-downshift (4x <-> 3x) when base frame times spike on heavy scenes.
+// Enabled by default when FG_FACTOR=4; set WINMAC_METALFX_FG_AUTO=0 to lock 4x.
+static int fg_auto_enabled(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("WINMAC_METALFX_FG_AUTO");
+        v = (e && strcmp(e, "0") == 0) ? 0 : 1;
+    }
+    return v;
+}
+
+static void fg_auto_write_event(int from_f, int to_f, double ema_ms, const char *reason)
+{
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) return;
+    char path[512];
+    snprintf(path, sizeof(path), "%s/Library/Application Support/WinMac/fg_auto_state.json", home);
+    FILE *fp = fopen(path, "w");
+    if (!fp) return;
+    fprintf(fp, "{\"from\":%d,\"to\":%d,\"ema_ms\":%.1f,\"reason\":\"%s\"}\n",
+            from_f, to_f, ema_ms, reason ? reason : "frame time spike");
+    fclose(fp);
+}
+
+static int fg_effective_factor(double ema_dt)
+{
+    int req = fg3_factor();
+    if (req < 4 || !fg_auto_enabled()) return req;
+    static int active = 4;
+    static int bad_run = 0;
+    static int good_run = 0;
+    if (active == 4) {
+        if (ema_dt > 0.068) { // < ~14.7 fps base
+            good_run = 0;
+            if (++bad_run >= 8) {
+                active = 3;
+                bad_run = 0;
+                const double ms = ema_dt * 1000.0;
+                const char *reason = (ms >= 85.0) ? "heavy lag spike" : "frame time spike";
+                fprintf(stderr, "winmac_metal: fg auto: 4x -> 3x (ema_ms=%.1f)\n", ms);
+                fg_auto_write_event(4, 3, ms, reason);
+            }
+        } else {
+            bad_run = 0;
+        }
+    } else {
+        if (ema_dt < 0.048) { // > ~20.8 fps base
+            bad_run = 0;
+            if (++good_run >= 20) {
+                active = 4;
+                good_run = 0;
+                const double ms = ema_dt * 1000.0;
+                fprintf(stderr, "winmac_metal: fg auto: 3x -> 4x (ema_ms=%.1f)\n", ms);
+                fg_auto_write_event(3, 4, ms, "steady frame times");
+            }
+        } else {
+            good_run = 0;
+        }
+    }
+    return active;
 }
 
 static void fg3_give_back(int set)
@@ -103,7 +172,7 @@ static void fg3_give_up(int set)
     const BOOL busy = w->left > 0;
     if (busy) {
         NSMutableArray<id<MTLTexture>> *old = [NSMutableArray new];
-        for (int i = 0; i < 3; i++) { if (s->tex[i]) [old addObject:s->tex[i]]; s->tex[i] = nil; }
+        for (int i = 0; i < 4; i++) { if (s->tex[i]) [old addObject:s->tex[i]]; s->tex[i] = nil; }
         w->old = old;
     }
     os_unfair_lock_unlock(&w->lock);
@@ -141,18 +210,57 @@ static BOOL fg3_init(MTLPixelFormat format)
         @"#include <metal_stdlib>\nusing namespace metal;\n"
         @"vertex float4 v(uint i [[vertex_id]]) { return float4(i == 1 ? 3.0f : -1.0f, i == 2 ? 3.0f : -1.0f, 0, 1); }\n"
         @"fragment float4 f(float4 at [[position]], texture2d<float, access::read> t [[texture(0)]]) {\n"
-        @"    return t.read(min(uint2(at.xy), uint2(t.get_width(), t.get_height()) - 1u));\n}\n" options:nil error:&e];
+        @"    return t.read(min(uint2(at.xy), uint2(t.get_width(), t.get_height()) - 1u));\n}\n"
+        @"fragment float4 f_sharp(float4 at [[position]], texture2d<float, access::read> t [[texture(0)]], constant float &strength [[buffer(0)]]) {\n"
+        @"    int2 sz = int2(t.get_width(), t.get_height()) - 1;\n"
+        @"    int2 p = clamp(int2(at.xy), int2(0), sz);\n"
+        @"    float4 c = t.read(uint2(p));\n"
+        @"    const float3 lumaW = float3(0.2126f, 0.7152f, 0.0722f);\n"
+        @"    int x0 = max(p.x - 1, 0), x1 = min(p.x + 1, sz.x);\n"
+        @"    int y0 = max(p.y - 1, 0), y1 = min(p.y + 1, sz.y);\n"
+        @"    float lC = dot(c.rgb, lumaW);\n"
+        @"    float lN = dot(t.read(uint2(p.x, y0)).rgb, lumaW);\n"
+        @"    float lS = dot(t.read(uint2(p.x, y1)).rgb, lumaW);\n"
+        @"    float lW = dot(t.read(uint2(x0, p.y)).rgb, lumaW);\n"
+        @"    float lE = dot(t.read(uint2(x1, p.y)).rgb, lumaW);\n"
+        @"    float lNW = dot(t.read(uint2(x0, y0)).rgb, lumaW);\n"
+        @"    float lNE = dot(t.read(uint2(x1, y0)).rgb, lumaW);\n"
+        @"    float lSW = dot(t.read(uint2(x0, y1)).rgb, lumaW);\n"
+        @"    float lSE = dot(t.read(uint2(x1, y1)).rgb, lumaW);\n"
+        @"    float mn = min(lC, min(min(min(lN, lS), min(lW, lE)), min(min(lNW, lNE), min(lSW, lSE))));\n"
+        @"    float mx = max(lC, max(max(max(lN, lS), max(lW, lE)), max(max(lNW, lNE), max(lSW, lSE))));\n"
+        @"    float avg = 0.15f * (lN + lS + lW + lE) + 0.10f * (lNW + lNE + lSW + lSE);\n"
+        @"    float contrast = mx - mn;\n"
+        @"    float gate = smoothstep(0.008f, 0.030f, contrast);\n"
+        @"    float hdrRoll = 1.0f / (1.0f + max(0.0f, lC - 0.85f) * 2.0f);\n"
+        @"    float rawDelta = (strength * gate * hdrRoll) * (lC - avg);\n"
+        @"    if (rawDelta < 0.0f && contrast > 0.18f) rawDelta *= 0.70f;\n"
+        @"    float maxDelta = lC * 0.25f + 0.02f;\n"
+        @"    rawDelta = clamp(rawDelta, -maxDelta, maxDelta);\n"
+        @"    float targetL = clamp(lC + rawDelta, mn, mx);\n"
+        @"    float delta = targetL - lC;\n"
+        @"    return float4(max(c.rgb + delta, float3(0.0f)), c.a);\n}\n" options:nil error:&e];
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
     d.vertexFunction = [lib newFunctionWithName:@"v"];
     d.fragmentFunction = [lib newFunctionWithName:@"f"];
     d.colorAttachments[0].pixelFormat = format;
     id<MTLRenderPipelineState> made = lib ? [device newRenderPipelineStateWithDescriptor:d error:&e] : nil;
+    id<MTLFunction> sharpFn = lib ? [lib newFunctionWithName:@"f_sharp"] : nil;
+    id<MTLRenderPipelineState> madeSharp = nil;
+    if (sharpFn) {
+        MTLRenderPipelineDescriptor *ds = [MTLRenderPipelineDescriptor new];
+        ds.vertexFunction = d.vertexFunction;
+        ds.fragmentFunction = sharpFn;
+        ds.colorAttachments[0].pixelFormat = format;
+        madeSharp = [device newRenderPipelineStateWithDescriptor:ds error:nil];
+    }
     if (!made || !fg3_queue) {
         fprintf(stderr, "winmac_metal: FG factor 3 unavailable, going on with 2: %s\n", e.localizedDescription.UTF8String ?: "no queue");
         fg3_bad = 1;
         return NO;
     }
     fg3_copy = made;
+    fg3_copy_sharp = madeSharp ?: made;
     fg3_copy_format = format;
     return YES;
 }
@@ -175,7 +283,7 @@ static int fg3_take(void)
     os_unfair_lock_unlock(&fg3_lock);
     FG3Set *s = &fg3_sets[set];
     s->writes = [WinMacFG3Writes new];
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         id<MTLTexture> t = s->tex[i];
         if (t && t.width == (NSUInteger)size.width && t.height == (NSUInteger)size.height && t.pixelFormat == format) continue;
         if (t) unresident(t); // (a free set is done on the GPU)
@@ -214,7 +322,7 @@ static void fg3_drain(void)
     while (atomic_load(&fg3_showing) > 0 && CACurrentMediaTime() < until) usleep(1000);
 }
 
-// The set's pictures are drawn once `ev` reaches `value`. `made`: 0 to 2 of them were made. Never waits.
+// The set's pictures are drawn once `ev` reaches `value`. `made`: 0 to 3 of them were made. Never waits.
 static void fg3_submit(int set, int made, id<MTLSharedEvent> ev, u64 value, int limit_s, double dt, u64 frame, BOOL fresh)
 {
     BOOL trace = pace_on();
@@ -242,7 +350,28 @@ static void fg3_submit(int set, int made, id<MTLSharedEvent> ev, u64 value, int 
                 return;
             }
             const int count = made + 1;
-            double due[3], ready = CACurrentMediaTime();
+            double ready = CACurrentMediaTime();
+            atomic_store_explicit(&fg_hud_active_factor, count, memory_order_relaxed);
+            static u64 fg4_stat_frames = 0, fg4_stat_made = 0, fg4_stat_stale = 0;
+            static double fg4_stat_last_t = 0.0;
+            fg4_stat_frames++;
+            fg4_stat_made += (u64)made;
+            if (fg4_stat_last_t <= 0.0) fg4_stat_last_t = ready;
+            else if (ready - fg4_stat_last_t >= 5.0) {
+                fprintf(stderr, "winmac_metal: fg%d telemetry: frames=%llu avg_made=%.2f stale=%llu lead_ms=%.1f\n",
+                        fg3_factor(), fg4_stat_frames,
+                        fg4_stat_frames ? (double)fg4_stat_made / (double)fg4_stat_frames : 0.0,
+                        fg4_stat_stale, FG3_LEAD * 1000.0);
+                fg4_stat_frames = 0; fg4_stat_made = 0; fg4_stat_stale = 0;
+                fg4_stat_last_t = ready;
+            }
+            double due[4];
+            static int fg4_trace;
+            const BOOL log4 = (count >= 4 && fg4_trace < 3);
+            if (log4) {
+                fg4_trace++;
+                fprintf(stderr, "winmac_metal: FG4 trace frame=%llu count=%d ready=%.3f dt=%.4f\n", frame, count, ready, dt);
+            }
             if (fresh) fg3_clock = (FG3Clock){0};
             fg3_plan(&fg3_clock, ready, dt, count, due);
             if (trace) fprintf(stderr, "pace32 triple frame=%llu made=%d ready_ns=%llu due_ns=%llu dt_us=%.0f\n",
@@ -250,9 +379,17 @@ static void fg3_submit(int set, int made, id<MTLSharedEvent> ev, u64 value, int 
             BOOL handed = NO;
             for (int i = 0; i < count; i++) @autoreleasepool {
                 BOOL real = i == count - 1;
-                if (!real && fg3_stale(CACurrentMediaTime(), due[i], dt, count)) continue;
+                if (!real && fg3_stale(CACurrentMediaTime(), due[i], dt, count)) {
+                    fg4_stat_stale++;
+                    if (log4) fprintf(stderr, "winmac_metal: FG4 trace frame=%llu skip stale i=%d\n", frame, i);
+                    continue;
+                }
+                if (log4) fprintf(stderr, "winmac_metal: FG4 trace frame=%llu nextDrawable i=%d real=%d\n", frame, i, real);
                 id<CAMetalDrawable> d = [layer nextDrawable];
-                if (!d) break; // hidden or minimised: a second has gone by
+                if (!d) {
+                    if (log4) fprintf(stderr, "winmac_metal: FG4 trace frame=%llu nextDrawable nil i=%d\n", frame, i);
+                    break; // hidden or minimised: a second has gone by
+                }
                 os_unfair_lock_lock(&fg3_hand);
                 if (atomic_load(&fg3_turn) != turn) { os_unfair_lock_unlock(&fg3_hand); break; } // the ordinary way has taken over
                 if (!real && fg3_stale(CACurrentMediaTime(), due[i], dt, count)) { os_unfair_lock_unlock(&fg3_hand); continue; } // (the wait for it was too long)
@@ -262,8 +399,19 @@ static void fg3_submit(int set, int made, id<MTLSharedEvent> ev, u64 value, int 
                 pass.colorAttachments[0].storeAction = MTLStoreActionStore;
                 id<MTLCommandBuffer> cb = [fg3_queue commandBuffer];
                 id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass];
-                [e setRenderPipelineState:fg3_copy];
-                [e setFragmentTexture:fg3_sets[set].tex[real ? 2 : i] atIndex:0];
+                const BOOL useSharp = !real && fg3_copy_sharp;
+                [e setRenderPipelineState:useSharp ? fg3_copy_sharp : fg3_copy];
+                [e setFragmentTexture:fg3_sets[set].tex[real ? 3 : i] atIndex:0];
+                if (useSharp) {
+                    // Per-factor adaptive sharpen: strongest at midpoint (1/2), lighter at 1/4, 3/4, 1/3, 2/3.
+                    // Slightly softer base on HDR10 formats (PQ) to keep bright lights clean.
+                    const BOOL isHDR = (fg3_copy_format == MTLPixelFormatBGR10A2Unorm ||
+                                        fg3_copy_format == MTLPixelFormatRGB10A2Unorm ||
+                                        fg3_copy_format == MTLPixelFormatRGBA16Float);
+                    float base = (count == 4) ? ((i == 1) ? 0.20f : 0.12f) : 0.15f;
+                    float strength = isHDR ? (base * 0.85f) : base;
+                    [e setFragmentBytes:&strength length:sizeof(strength) atIndex:0];
+                }
                 [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                 [e endEncoding];
                 if (trace) pace_display(d, frame, real ? 0 : i + 1);
@@ -277,6 +425,7 @@ static void fg3_submit(int set, int made, id<MTLSharedEvent> ev, u64 value, int 
                 [d addPresentedHandler:^(id<MTLDrawable> shown) { (void)shown; atomic_fetch_sub(&fg3_showing, 1); }];
                 [cb presentDrawable:d atTime:due[i]];
                 [cb commit];
+                if (log4) fprintf(stderr, "winmac_metal: FG4 trace frame=%llu committed i=%d due=%.3f\n", frame, i, due[i]);
                 os_unfair_lock_unlock(&fg3_hand);
                 handed = real;
             }
