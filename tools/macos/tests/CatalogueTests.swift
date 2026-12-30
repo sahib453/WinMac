@@ -1,5 +1,5 @@
 // WinMac by sahib453 and the WinMac contributors, https://github.com/sahib453/WinMac. GPL-3.0-or-later, credit required: see NOTICE.
-// swiftc tools/macos/{launcher/{Launch,CommunityModel,Catalogue,ConfigFacts},tests/CatalogueTests}.swift -o target/test-catalogue && target/test-catalogue
+// swiftc tools/macos/{launcher/{Localization,Launch,CommunityModel,Catalogue,ConfigFacts},tests/CatalogueTests}.swift -o target/test-catalogue && target/test-catalogue
 import Foundation
 
 @main

@@ -5,11 +5,11 @@ import UniformTypeIdentifiers
 let root = Bundle.main.bundleURL.deletingLastPathComponent()
 let fm = FileManager.default
 let logs = root.appendingPathComponent("bench-logs")
-let shaderAdvice = """
+let shaderAdvice = L("""
 WinMac translates shaders from the game’s shader pack before play, pre-warming Metal IR and standalone compute pipelines. The first scan can take a few minutes; later starts skip it when the pack and settings match.
 
 To avoid in-game pipeline stutters altogether, use Settings → Speed and memory → Prepare all (or select All pipelines before launch) to prebuild the full Metal pipeline archive outside the game.
-"""
+""")
 
 @MainActor
 final class Session: ObservableObject {
@@ -24,7 +24,25 @@ final class Session: ObservableObject {
     @Published var arm64Dmg: URL?
     @Published var arm64Loader: URL?
     @Published var arm64Profile: URL?
-    @Published var status = "Idle"
+    private enum State {
+        case idle, settingUp, running, setupComplete, ended, failed(Int32)
+        case benchmarkFinished, noScore, engineInstalled, engineMissing
+    }
+    @Published private var state = State.idle
+    var status: String {
+        switch state {
+        case .idle: L("Idle")
+        case .settingUp: L("Setting up")
+        case .running: L("Running")
+        case .setupComplete: L("Setup complete")
+        case .ended: L("Session ended")
+        case .failed(let code): LF("Exit code %@", String(code))
+        case .benchmarkFinished: L("Benchmark finished")
+        case .noScore: L("Benchmark without a score")
+        case .engineInstalled: L("Engine installed")
+        case .engineMissing: L("Engine not installed")
+        }
+    }
     @Published var output = ""
     @Published var error: String?
     @Published var log: URL?
@@ -77,7 +95,7 @@ final class Session: ObservableObject {
         do {
             try F10.setting(String(contentsOf: file, encoding: .utf8), values).write(to: file, atomically: true, encoding: .utf8)
         } catch {
-            self.error = "The choices saved in the game could not be changed.\n\n" + error.localizedDescription
+            self.error = L("The choices saved in the game could not be changed.\n\n") + error.localizedDescription
             return false
         }
         readF10()
@@ -102,8 +120,8 @@ final class Session: ObservableObject {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
-        panel.prompt = "Use This Folder"
-        panel.message = "Your saves, in-game settings and controls are copied here. The current folder is left as it is."
+        panel.prompt = L("Use This Folder")
+        panel.message = L("Your saves, in-game settings and controls are copied here. The current folder is left as it is.")
         guard panel.runModal() == .OK, let url = panel.url?.resolvingSymlinksInPath() else { return }
         moveSaves(["set", url.path])
     }
@@ -115,7 +133,7 @@ final class Session: ObservableObject {
 
     private func moveSaves(_ arguments: [String]) {
         if let problem = SavesFolder.run(root: root, arguments, environment: launchEnvironment) {
-            error = "Your saves stay where they were.\n\n" + problem
+            error = L("Your saves stay where they were.\n\n") + problem
         }
         savesFolder = SavesFolder.current(environment: launchEnvironment)
         f10Cleared = [:]
@@ -124,11 +142,11 @@ final class Session: ObservableObject {
 
     var checks: [(String, Bool)] {
         let list = [
-            ("WinMac source folder", "setup.sh"),
-            ("Launch scripts", "tools/macos/repro-native.sh"),
-            ("CrossOver Wine", "target/wine-cx/bin/wine"),
-            ("Game Porting Toolkit components", "target/wine-cx/lib/external/D3DMetal.framework"),
-            ("Native Metal bridge", "target/metal/x86_64-windows/winmac_metal.dll")
+            (L("WinMac source folder"), "setup.sh"),
+            (L("Launch scripts"), "tools/macos/repro-native.sh"),
+            (L("CrossOver Wine"), "target/wine-cx/bin/wine"),
+            (L("Game Porting Toolkit components"), "target/wine-cx/lib/external/D3DMetal.framework"),
+            (L("Native Metal bridge"), "target/metal/x86_64-windows/winmac_metal.dll")
         ]
         return list.map { ($0.0, fm.fileExists(atPath: root.appendingPathComponent($0.1).path)) }
     }
@@ -156,7 +174,7 @@ final class Session: ObservableObject {
     func startBenchmark(scene: URL, name: String) {
         guard !running else { return }
         if let issue = settings.problem(root: root) { error = issue; return }
-        if needsSetup { error = "Missing components. See Setup for what is left to do."; return }
+        if needsSetup { error = L("Missing components. See Setup for what is left to do."); return }
         // Apple's Python comes with the command line tools; without them this path only offers to install them.
         let tools = Process()
         tools.executableURL = URL(fileURLWithPath: "/usr/bin/xcode-select")
@@ -166,7 +184,7 @@ final class Session: ObservableObject {
         guard (try? tools.run()) != nil else { return }
         tools.waitUntilExit()
         guard tools.terminationStatus == 0 else {
-            error = "Benchmarks need Apple’s command line tools, for the Python in them. Run xcode-select --install in Terminal, then try again."
+            error = L("Benchmarks need Apple’s command line tools, for the Python in them. Run xcode-select --install in Terminal, then try again.")
             return
         }
         benchmarking = true
@@ -235,7 +253,7 @@ final class Session: ObservableObject {
     func start(prepareRecent: Bool = false, prewarmMode: String? = nil) {
         guard !running else { return }
         if let issue = settings.problem(root: root) { error = issue; return }
-        if needsSetup { error = "Missing components. See Setup for what is left to do."; return }
+        if needsSetup { error = L("Missing components. See Setup for what is left to do."); return }
         run(settings.process(root: root, prepareRecent: prepareRecent, prewarmMode: prewarmMode), setup: false)
     }
 
@@ -286,19 +304,19 @@ final class Session: ObservableObject {
                     if self.benchmarking {
                         self.benchmarking = false
                         // The Benchmarks page shows the result, or why there is none.
-                        self.status = proc.terminationStatus == 0 ? "Benchmark finished" : "Benchmark without a score"
+                        self.state = proc.terminationStatus == 0 ? .benchmarkFinished : .noScore
                         return
                     }
                     if self.installingEngine {
                         self.installingEngine = false
                         // Said in the step itself, where the button to try again is.
                         self.engineFailure = proc.terminationStatus == 0 ? nil
-                            : EngineProgress.failure(log: self.output) ?? "The engine could not be installed. The log says more."
-                        self.status = proc.terminationStatus == 0 ? "Engine installed" : "Engine not installed"
+                            : EngineProgress.failure(log: self.output).map(installMessage) ?? L("The engine could not be installed. The log says more.")
+                        self.state = proc.terminationStatus == 0 ? .engineInstalled : .engineMissing
                         return
                     }
-                    self.status = proc.terminationStatus == 0 ? (setup ? "Setup complete" : "Session ended") : "Exit code \(proc.terminationStatus)"
-                    if proc.terminationStatus != 0 { self.error = "WinMac stopped. See Log for details.\n\n" + String(self.output.suffix(450)) }
+                    self.state = proc.terminationStatus == 0 ? (setup ? .setupComplete : .ended) : .failed(proc.terminationStatus)
+                    if proc.terminationStatus != 0 { self.error = L("WinMac stopped. See Log for details.\n\n") + String(self.output.suffix(450)) }
                 }
             }
             try p.run()
@@ -306,7 +324,7 @@ final class Session: ObservableObject {
             output = ""
             running = true
             settingUp = setup
-            status = setup ? "Setting up" : "Running"
+            state = setup ? .settingUp : .running
             timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.refresh() }
             }

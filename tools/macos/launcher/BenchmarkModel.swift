@@ -15,7 +15,7 @@ struct SceneInfo: Codable, Identifiable, Equatable {
     var weather: String?
 
     var facts: String {
-        ["\(seconds) seconds", clock.map { "at \($0)" }, weather].compactMap { $0 }.joined(separator: ", ")
+        [LF("%@ seconds", String(seconds)), clock.map { LF("at %@", $0) }, weather].compactMap { $0 }.joined(separator: ", ")
     }
 }
 
@@ -91,7 +91,7 @@ extension BenchmarkResult {
     func menuDifferences(from other: BenchmarkResult) -> [String] {
         guard let mine = menu, let theirs = other.menu else { return [] }
         return Set(mine.keys).union(theirs.keys).filter { mine[$0] != theirs[$0] }.sorted().map {
-            "\($0.replacingOccurrences(of: "_", with: " ")): \(mine[$0] ?? "default"), instead of \(theirs[$0] ?? "default")"
+            LF("%@: %@, instead of %@", $0.replacingOccurrences(of: "_", with: " "), mine[$0] ?? L("default"), theirs[$0] ?? L("default"))
         }
     }
 }
@@ -105,21 +105,26 @@ struct Comparison: Equatable {
 
     init(a: BenchmarkRun, b: BenchmarkRun) {
         guard a.id != b.id else {
-            (title, detail) = ("Choose two different runs", "A and B are the same run.")
+            (title, detail) = (L("Choose two different runs"), L("A and B are the same run."))
             return
         }
         guard a.result.scored, b.result.scored else {
-            (title, detail) = ("No score to compare", "A run without a score was disturbed or stopped early.")
+            (title, detail) = (L("No score to compare"), L("A run without a score was disturbed or stopped early."))
             return
         }
         guard a.result.scene?.id == b.result.scene?.id, a.result.scene?.version == b.result.scene?.version else {
-            (title, detail) = ("Different scenes", "Only runs of the same scene and the same version of it can be compared.")
+            (title, detail) = (L("Different scenes"), L("Only runs of the same scene and the same version of it can be compared."))
             return
         }
         let gap = (a.result.fps ?? 0) - (b.result.fps ?? 0)
-        let text = String(format: "The gap is %.1f fps. Two equal runs can differ by about %.1f fps, so ", abs(gap), Self.noise)
-        title = abs(gap) < Self.noise ? "Too close to call" : (gap > 0 ? "A" : "B") + " is faster"
-        detail = text + (abs(gap) < Self.noise ? "run both again before you decide." : "this is likely real. Repeat it to be sure.")
+        let difference = String(format: "%.1f", abs(gap)), noise = String(format: "%.1f", Self.noise)
+        if abs(gap) < Self.noise {
+            title = L("Too close to call")
+            detail = LF("The gap is %@ fps. Two equal runs can differ by about %@ fps, so run both again before you decide.", difference, noise)
+        } else {
+            title = LF("%@ is faster", gap > 0 ? "A" : "B")
+            detail = LF("The gap is %@ fps. Two equal runs can differ by about %@ fps, so this is likely real. Repeat it to be sure.", difference, noise)
+        }
     }
 }
 
@@ -138,12 +143,24 @@ struct BenchmarkProgress: Equatable {
         }
     }
 
+    static func diagnostic(_ reason: String) -> String {
+        localizedDiagnostic(reason, templates: [
+            "Expected one benchmark start, saw %@", "Expected one benchmark end, saw %@",
+            "Benchmark incomplete (%@)", "The scene was refused: %@", "Missing %@-second measurement marker",
+            "Measured window too short (%@ s)", "Too few frame summary windows (%@)",
+            "GPU errors during the measured drive (%@)", "Timed out after %@ s", "Launcher exited with code %@",
+            "%@ has no signature beside it. For a scene of your own, add --unsigned",
+            "the signature of %@ is not from WinMac's maintainer", "%@ is not a scene file",
+            "Not the title's .exe file: %@"
+        ])
+    }
+
     var text: String {
         switch phase {
-        case .preparing: "Getting ready. Your saves are copied, the originals stay untouched"
-        case .loading: "The game starts and loads. Leave the keyboard and mouse alone"
-        case .measuring: of > 0 ? "Measuring, \(Int(seconds)) of \(Int(of)) seconds" : "Measuring"
-        case .done: "Done"
+        case .preparing: L("Getting ready. Your saves are copied, the originals stay untouched.")
+        case .loading: L("The game starts and loads. Leave the keyboard and mouse alone.")
+        case .measuring: of > 0 ? LF("Measuring, %@ of %@ seconds.", String(Int(seconds)), String(Int(of))) : L("Measuring.")
+        case .done: L("Done.")
         }
     }
     var fraction: Double? { phase == .measuring && of > 0 ? min(1, seconds / of) : nil }
@@ -173,9 +190,9 @@ struct SceneClient {
 
     /// Downloads a scene, checks it and keeps it. Nothing is written before the signature is right.
     func fetch(_ scene: SceneInfo) async throws -> URL {
-        guard Self.safe(scene.id) else { throw Problem("The server sent a scene with a wrong name.") }
+        guard Self.safe(scene.id) else { throw Problem(L("The server sent a scene with a wrong name.")) }
         let got = try await client.get("v1/scenes/\(scene.id)", as: Download.self)
-        guard got.id == scene.id, got.version == scene.version else { throw Problem("This scene has just been updated. Look for new scenes and try again.") }
+        guard got.id == scene.id, got.version == scene.version else { throw Problem(L("This scene has just been updated. Look for new scenes and try again.")) }
         try verify(Data(got.scene.utf8), signature: got.signature)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try Data(got.signature.utf8).write(to: file(scene).appendingPathExtension("sig"), options: .atomic)
@@ -187,7 +204,7 @@ struct SceneClient {
     func ready(_ scene: SceneInfo) throws -> URL {
         let file = file(scene)
         guard let data = try? Data(contentsOf: file), let signature = try? String(contentsOf: file.appendingPathExtension("sig"), encoding: .utf8)
-        else { throw Problem("Get the scene first.") }
+        else { throw Problem(L("Get the scene first.")) }
         try verify(data, signature: signature)
         return file
     }
@@ -213,7 +230,7 @@ struct SceneClient {
             p.waitUntilExit()
             if p.terminationStatus == 0 { return }
         }
-        throw Problem("This scene is not signed by the maintainer, so WinMac does not use it.")
+        throw Problem(L("This scene is not signed by the maintainer, so WinMac does not use it."))
     }
 }
 

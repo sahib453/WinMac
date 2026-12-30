@@ -1,4 +1,4 @@
-// swiftc tools/macos/launcher/{Launch,CommunityModel}.swift tools/macos/tests/CommunityTests.swift -o target/test-community && target/test-community
+// swiftc tools/macos/launcher/{Localization,Launch,CommunityModel}.swift tools/macos/tests/CommunityTests.swift -o target/test-community && target/test-community
 import Foundation
 
 @main
@@ -114,8 +114,8 @@ struct CommunityTests {
         defer { defaults.removePersistentDomain(forName: suite) }
         let store = SavedConfigs(defaults: defaults)
         store.add(SavedConfig(name: "Mine", from: applied))
-        store.add(SavedConfig(name: "Before A", from: mine, backup: true))
-        store.add(SavedConfig(name: "Before B", from: mine, backup: true))
+        store.add(SavedConfig(before: "A", from: mine))
+        store.add(SavedConfig(before: "B", from: mine))
         store.add(SavedConfig(name: "Imported", switches: any16.switches))
         let reloaded = SavedConfigs(defaults: defaults)
         precondition(reloaded.items.map(\.name) == ["Imported", "Before B", "Mine"], "\(reloaded.items.map(\.name))")

@@ -28,11 +28,11 @@ struct SwitchInfo: Codable, Identifiable, Equatable {
         case stable, optIn = "opt-in", experiment, diagnostic, `internal`
         var label: String {
             switch self {
-            case .stable: "Stable"
-            case .optIn: "You turn it on"
-            case .experiment: "Experiment"
-            case .diagnostic: "For bug reports"
-            case .internal: "Used by the scripts"
+            case .stable: L("Stable")
+            case .optIn: L("You turn it on")
+            case .experiment: L("Experiment")
+            case .diagnostic: L("For bug reports")
+            case .internal: L("Used by the scripts")
             }
         }
     }
@@ -45,31 +45,37 @@ struct SwitchInfo: Codable, Identifiable, Equatable {
         return parts.count > 1 && parts.allSatisfy { SwitchLine.safeValue($0) && !$0.isEmpty } ? parts : nil
     }
 
+    var displayName: String { L(name) }
+    var displaySummary: String { L(summary) }
+
     /// The first sentence of the summary, for lists.
     var gist: String {
-        summary.range(of: ". ").map { String(summary[..<$0.lowerBound]) } ?? String(summary.last == "." ? summary.dropLast() : summary[...])
+        let summary = displaySummary
+        if let end = summary.firstIndex(of: "。") { return String(summary[..<end]) }
+        return summary.range(of: ". ").map { String(summary[..<$0.lowerBound]) } ?? String(summary.last == "." ? summary.dropLast() : summary[...])
     }
 
     var isToggle: Bool { choices.map { Set($0) == ["0", "1"] } ?? false }
 
     /// A value in words: 1 and 0 of a plain switch read On and Off.
     func label(_ value: String) -> String {
-        if value == "unset" { return "Not set" }
-        if value == "auto" { return "Automatic" }
-        if value == "unknown" { return "Not known" }
+        if value == "unset" { return L("Not set") }
+        if value == "auto" { return L("Automatic") }
+        if value == "four programs" { return L("four programs") }
+        if value == "unknown" { return L("Not known") }
         // Also with a third choice that is a word, such as swap. In 0 to 3 the numbers are steps.
         let numbers = Set((choices ?? []).filter { Double($0) != nil })
-        if numbers == ["0", "1"], let word = ["1": "On", "0": "Off"][value] { return word }
-        if let word = ["series-s": "Series S", "series-x": "Series X", "balanced": "Balanced", "quality": "Quality"][value] { return word }
+        if numbers == ["0", "1"], let word = ["1": "On", "0": "Off"][value] { return L(word) }
+        if let word = ["series-s": "Series S", "series-x": "Series X", "balanced": "Balanced", "quality": "Quality"][value] { return L(word) }
         if value.range(of: #"^[0-9]{3,4}x[0-9]{3,4}$"#, options: .regularExpression) != nil { return value.replacingOccurrences(of: "x", with: " × ") }
-        return value.isEmpty ? "Empty" : value
+        return value.isEmpty ? L("Empty") : value
     }
 
     func defaultValue(family: Int?) -> String { family.flatMap { families?[String($0)] } ?? self.default }
 
     func matches(_ text: String) -> Bool {
         let words = text.split(separator: " ")
-        let all = "\(key) \(name) \(summary) \(group)"
+        let all = "\(key) \(name) \(summary) \(group) \(displayName) \(displaySummary) \(L(group))"
         return words.allSatisfy { all.localizedCaseInsensitiveContains($0) }
     }
 }
@@ -174,27 +180,25 @@ extension Settings {
 
     /// Why the game would not get this switch with the settings as they are, or nil when it does.
     func blocked(_ key: String) -> String? {
-        if ignoredOverrides.contains(key) { return "Hardware rays decides this one, so your value is left out." }
+        if ignoredOverrides.contains(key) { return L("Hardware rays decides this one, so your value is left out.") }
         if PadOptions.keys.contains(key) {
-            // The DualSense dialog says where an option is in the dialog. Here every option is in one list.
-            return padDisabledReason(key)?.replacingOccurrences(of: #" (above|under [^.]*)\.$"#, with: ".", options: .regularExpression)
-                .replacingOccurrences(of: "Native input", with: "Native DualSense input")
+            return padDisabledReason(key, page: .allSwitches)
         }
         // Without a shader folder of the player's own Hybrid runs as Hardware rays (`environment`).
         if hybrid.contains(where: { $0.id == key }), values["RAYS"] == "hybrid", environment["RAYS"] != "hybrid" {
-            return "Hybrid needs your own shader folder (WINMAC_SHADERS_DIR)."
+            return L("Hybrid needs your own shader folder (WINMAC_SHADERS_DIR).")
         }
         guard Self.optionKeys.contains(key), !active.contains(where: { $0.id == key }) else { return nil }
-        if compute.contains(where: { $0.id == key }) { return "Works when Lighting is set to Compute rays." }
+        if compute.contains(where: { $0.id == key }) { return L("Works when Lighting is set to Compute rays.") }
         if hybrid.contains(where: { $0.id == key }) {
-            return hardwareRays ? "Hardware rays turns this on by itself." : "Works when Lighting is set to Hybrid."
+            return hardwareRays ? L("Hardware rays turns this on by itself.") : L("Works when Lighting is set to Hybrid.")
         }
-        if key == wineRuntime.id { return "Needs macOS 27." }
+        if key == wineRuntime.id { return L("Needs macOS 27.") }
         if key.hasPrefix("WINMAC_METALFX_FG") {
-            if !Self.frameGeneration { return "Needs macOS 26." }
-            return values["WINMAC_METALFX_FG"] == "0" ? "Turn on Frame generation first." : "Needs FSR 4 or MetalFX temporal as the upscaler."
+            if !Self.frameGeneration { return L("Needs macOS 26.") }
+            return values["WINMAC_METALFX_FG"] == "0" ? L("Turn on Frame generation first.") : L("Needs FSR 4 or MetalFX temporal as the upscaler.")
         }
-        return "The Xbox control layout decides this one."
+        return L("The Xbox control layout decides this one.")
     }
 }
 
@@ -203,10 +207,9 @@ extension Settings {
 /// Frame generation is on by default. Where WinMac makes the frames itself (M5 and later) they show much less tearing in HDR, as
 /// the HUD is kept out of them (WINMAC_METALFX_FG_SCENE), so a player who has not chosen about HDR is asked once.
 enum HDRAdvice {
-    static let title = "Turn on HDR?"
-    static let text = "Frame generation is on. With HDR, the frames it adds show much less tearing, and lights and the sky look brighter. "
-        + "Your screen can show HDR."
-    static let later = "You can change this at any time: in the game press F10 and open the HDR page, or use Settings → Picture here."
+    static let title = L("Turn on HDR?")
+    static let text = L("Frame generation is on. With HDR, the frames it adds show much less tearing, and lights and the sky look brighter. Your screen can show HDR.")
+    static let later = L("You can change this at any time: in the game press F10 and open the HDR page, or use Settings → Picture here.")
 
     /// `f10`: what is saved in settings.ini. `screen`: whether a connected screen has room for HDR.
     static func wanted(_ settings: Settings, f10: [String: String], chips: ChipTable, family: Int?, screen: Bool) -> Bool {
@@ -275,15 +278,15 @@ struct Goal: Identifiable, Equatable {
     /// The goal for a Mac, and why. Rules, not measurements: they follow the settings players share for such Macs.
     static func recommended(chips: ChipTable, family: Int?, ram: Int, fanless: Bool) -> (goal: Goal, why: String) {
         func goal(_ id: String) -> Goal { all.first { $0.id == id } ?? all[0] }
-        if fanless { return (goal("cool"), "Cool and quiet is recommended: this Mac has no fan, and heat slows it down in long sessions.") }
-        if ram <= 16 { return (goal("cool"), "Cool and quiet is recommended: this Mac has \(ram) GB of memory, which the game nearly fills.") }
+        if fanless { return (goal("cool"), L("Cool and quiet is recommended: this Mac has no fan, and heat slows it down in long sessions.")) }
+        if ram <= 16 { return (goal("cool"), LF("Cool and quiet is recommended: this Mac has %@ GB of memory, which the game nearly fills.", String(ram))) }
         let rule = chips.families.first { $0.family == family }?.goals.first { ram >= $0.minGB }
         let picked = goal(rule?.goal ?? "smooth")
-        let label = chips.families.first { $0.family == family }?.label ?? "this chip"
+        let label = chips.families.first { $0.family == family }.map { L($0.label) } ?? L("this chip")
         switch picked.id {
-        case "balanced": return (picked, "Balanced is recommended for \(label) with \(ram) GB. The maintainer tested these settings on an M5 Pro.")
-        case "cool": return (picked, "Cool and quiet is recommended for \(label) with \(ram) GB. Try Smooth if it stays cool.")
-        default: return (picked, "\(picked.name) is recommended for \(label) with \(ram) GB. Rays cost many frames there.")
+        case "balanced": return (picked, LF("Balanced is recommended for %@ with %@ GB. The maintainer tested these settings on an M5 Pro.", label, String(ram)))
+        case "cool": return (picked, LF("Cool and quiet is recommended for %@ with %@ GB. Try Smooth if it stays cool.", label, String(ram)))
+        default: return (picked, LF("%@ is recommended for %@ with %@ GB. Rays cost many frames there.", L(picked.name), label, String(ram)))
         }
     }
 }

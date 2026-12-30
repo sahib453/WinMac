@@ -19,7 +19,7 @@ struct WinMacApp: App {
         .commands {
             SidebarCommands()
             CommandGroup(after: .appInfo) {
-                Button(updater.checking ? "Checking for Updates…" : "Check for Updates…") {
+                Button(updater.checking ? L("Checking for Updates…") : L("Check for Updates…")) {
                     updater.check(manual: true)
                     NSApp.windows.first { $0.title == "WinMac" }?.makeKeyAndOrderFront(nil)
                 }.disabled(updater.checking || updater.installing)
@@ -49,9 +49,9 @@ enum Page: String, CaseIterable, Identifiable {
     }
     var subtitle: String {
         switch self {
-        case .settings: "Saved as you change them. Used the next time you play."
-        case .configs: "Settings that players share"
-        case .switches: "For testing and fine tuning. Most players only need Settings."
+        case .settings: L("Saved as you change them. Used the next time you play.")
+        case .configs: L("Settings that players share")
+        case .switches: L("For testing and fine tuning. Most players only need Settings.")
         default: ""
         }
     }
@@ -60,6 +60,7 @@ enum Page: String, CaseIterable, Identifiable {
 struct Launcher: View {
     @ObservedObject var s: Session
     @ObservedObject var updater: Updater
+    @AppStorage(LauncherLanguage.preference) private var language = LauncherLanguage.system
     @State private var page: Page? = .play
     @State private var option: String?
     @State private var reset = false
@@ -72,12 +73,12 @@ struct Launcher: View {
         } detail: {
             detail
                 .safeAreaInset(edge: .top, spacing: 0) { update }
-                .navigationTitle((page ?? .play).rawValue)
+                .navigationTitle(L((page ?? .play).rawValue))
                 .navigationSubtitle((page ?? .play).subtitle)
                 .toolbar {
                     if [.play, .settings, .controls, .switches].contains(page) {
                         ToolbarItem {
-                            Button("Reset all") { reset = true }.help("Put every launch option back to its default")
+                            Button(L("Reset all")) { reset = true }.help(L("Put every launch option back to its default"))
                         }
                     }
                 }
@@ -87,17 +88,17 @@ struct Launcher: View {
             firstVisit = false
         }
         .disabled(updater.installing)
-        .alert("WinMac Updates", isPresented: Binding(get: { updater.notice != nil }, set: { if !$0 { updater.notice = nil } })) {
-            Button("OK", role: .cancel) {}
+        .alert(L("WinMac Updates"), isPresented: Binding(get: { updater.notice != nil }, set: { if !$0 { updater.notice = nil } })) {
+            Button(L("OK"), role: .cancel) {}
         } message: { Text(updater.notice ?? "") }
         .alert("WinMac", isPresented: Binding(get: { s.error != nil }, set: { if !$0 { s.error = nil } })) {
-            Button("View log") { page = .log }
-            Button("OK", role: .cancel) {}
+            Button(L("View log")) { page = .log }
+            Button(L("OK"), role: .cancel) {}
         } message: { Text(s.error ?? "") }
-        .alert("Reset all launch options?", isPresented: $reset) {
-            Button("Cancel", role: .cancel) {}
-            Button("Reset", role: .destructive) { s.settings = s.profile.reset(s.settings) }
-        } message: { Text("Settings, Controls and All switches go back to their defaults. Your game, its folder and your F10 choices stay.") }
+        .alert(L("Reset all launch options?"), isPresented: $reset) {
+            Button(L("Cancel"), role: .cancel) {}
+            Button(L("Reset"), role: .destructive) { s.settings = s.profile.reset(s.settings) }
+        } message: { Text(L("Settings, Controls and All switches go back to their defaults. Your game, its folder and your F10 choices stay.")) }
     }
 
     // MARK: Sidebar
@@ -105,9 +106,9 @@ struct Launcher: View {
     private var sidebar: some View {
         List(selection: $page) {
             Section { ForEach(Page.main, id: \.self) { item($0) } }
-            Section("This Mac") { ForEach(Page.tools, id: \.self) { item($0) } }
+            Section(L("This Mac")) { ForEach(Page.tools, id: \.self) { item($0) } }
             Section("WinMac") {
-                link("Community", "person.2", "https://fluxer.gg/z1ZmC3sG")
+                link(L("Community"), "person.2", "https://fluxer.gg/z1ZmC3sG")
             }
         }
         .listStyle(.sidebar)
@@ -115,8 +116,8 @@ struct Launcher: View {
     }
 
     private func item(_ page: Page) -> some View {
-        Label(page.rawValue, systemImage: page.icon)
-            .badge(page == .setup && s.needsSetup ? Text("!") : page == .log && s.running ? Text(s.settingUp ? "Setup" : s.benchmarking ? "Benchmark" : "Playing") : nil)
+        Label(L(page.rawValue), systemImage: page.icon)
+            .badge(page == .setup && s.needsSetup ? Text("!") : page == .log && s.running ? Text(s.settingUp ? L("Setup") : s.benchmarking ? L("Benchmark") : L("Playing")) : nil)
             .tag(page as Page?)
     }
 
@@ -126,7 +127,7 @@ struct Launcher: View {
 
     private var mac: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text("\(MacHardware.chipName.isEmpty ? "This Mac" : MacHardware.chipName), \(MacHardware.ramGB) GB").font(.callout.weight(.semibold))
+            Text("\(MacHardware.chipName.isEmpty ? L("This Mac") : MacHardware.chipName), \(MacHardware.ramGB) GB").font(.callout.weight(.semibold))
             Text(MacHardware.kind.isEmpty ? "macOS \(MacHardware.macOS)" : "\(MacHardware.kind), macOS \(MacHardware.macOS)")
             HStack {
                 Text(s.status)
@@ -148,7 +149,7 @@ struct Launcher: View {
         case .settings: SettingsPage(s: s, open: { page = $0 }, selection: $option)
         case .controls:
             PageBody {
-                if s.profile.isolated { Label("Separate profile", systemImage: "person.crop.circle").foregroundStyle(mint) }
+                if s.profile.isolated { Label(L("Separate profile"), systemImage: "person.crop.circle").foregroundStyle(mint) }
                 F10Note(s: s, wins: s.f10Wins().filter { ConfigMapping.personal.contains($0.id) })
                 Controls(settings: s.settings)
                 Panel(spacing: 0) {
@@ -180,22 +181,22 @@ struct Launcher: View {
             HStack {
                 if updater.installing {
                     ProgressView().controlSize(.small)
-                    Text(release.mirror == nil ? "Installing \(release.tag_name)… Keep WinMac open."
-                         : "Building \(release.tag_name) from the mirror (a few minutes)… Keep WinMac open.")
+                    Text(release.mirror == nil ? LF("Installing %@… Keep WinMac open.", release.tag_name)
+                         : LF("Building %@ from the mirror (a few minutes)… Keep WinMac open.", release.tag_name))
                     Spacer()
                 } else {
-                    Text("WinMac \(release.tag_name) is available.").bold()
+                    Text(LF("WinMac %@ is available.", release.tag_name)).bold()
                     if release.mirror != nil {
-                        Text("From the mirror, as GitHub didn’t answer.").foregroundStyle(.secondary)
+                        Text(L("From the mirror, as GitHub didn’t answer.")).foregroundStyle(.secondary)
                     }
                     Spacer()
                     if release.mirror == nil {
-                        Link("Release notes", destination: URL(string: "https://github.com/sahib453/WinMac/releases/latest")!)
+                        Link(L("Release notes"), destination: URL(string: "https://github.com/sahib453/WinMac/releases/latest")!)
                     }
-                    Button("Later") { updater.available = nil }
-                    Button("Update & Restart") { updater.install() }
+                    Button(L("Later")) { updater.available = nil }
+                    Button(L("Update & Restart")) { updater.install() }
                         .disabled(s.profile.isolated || s.running || updater.checking)
-                        .help("Finish setup or stop the game before updating.")
+                        .help(L("Finish setup or stop the game before updating."))
                 }
             }.padding(.horizontal, 20).padding(.vertical, 10).background(mint.opacity(0.15)).background(.bar)
         }
@@ -205,47 +206,57 @@ struct Launcher: View {
         HStack {
             VStack(alignment: .leading, spacing: 4) {
                 Text(label).bold()
-                Text(value.isEmpty ? "None selected" : value).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(value)
+                Text(value.isEmpty ? L("None selected") : value).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(value)
             }
             Spacer()
-            if kind == "toml" && !value.isEmpty { Button("Clear") { s.settings.profile = "" } }
-            Button("Choose…") { s.choose(kind) }
+            if kind == "toml" && !value.isEmpty { Button(L("Clear")) { s.settings.profile = "" } }
+            Button(L("Choose…")) { s.choose(kind) }
         }
     }
 
     var system: some View {
         Group {
+            Panel {
+                Picker(L("Language"), selection: $language) {
+                    ForEach(LauncherLanguage.allCases, id: \.self) { choice in
+                        Text(choice.name).tag(choice)
+                    }
+                }
+                if language != LauncherLanguage.current {
+                    Text(L("Quit and reopen WinMac to apply the new language.")).foregroundStyle(mint)
+                }
+            }
             SetupSteps(s: s) { page = $0 }
             // First the one engine that every player needs.
             if !s.needsSetup || s.settings.wineArm64 {
-                Heading("Optional parts")
+                Heading(L("Optional parts"))
                 SetupGuide(s: s, part: .extras) { page = .log }
             }
-            Heading("Files")
+            Heading(L("Files"))
             Panel {
-                path("Game executable", s.settings.exe, "exe")
-                path("Game folder", s.settings.folder, "folder")
-                path("Optional title profile", s.settings.profile, "toml")
-                Text("Choosing an executable sets the game folder to its parent. For nested executables, choose the game’s root folder separately.").foregroundStyle(.secondary)
+                path(L("Game executable"), s.settings.exe, "exe")
+                path(L("Game folder"), s.settings.folder, "folder")
+                path(L("Optional title profile"), s.settings.profile, "toml")
+                Text(L("Choosing an executable sets the game folder to its parent. For nested executables, choose the game’s root folder separately.")).foregroundStyle(.secondary)
             }
-            Heading("Saves")
+            Heading(L("Saves"))
             Panel {
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Saves folder").bold()
+                        Text(L("Saves folder")).bold()
                         Text(s.savesFolder.path).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(s.savesFolder.path)
                     }
                     Spacer()
-                    Button("Show in Finder") {
+                    Button(L("Show in Finder")) {
                         try? fm.createDirectory(at: s.savesFolder, withIntermediateDirectories: true)
                         NSWorkspace.shared.open(s.savesFolder)
                     }
-                    if !s.savesDefault { Button("Use default") { s.resetSavesFolder() }.disabled(s.running) }
-                    Button("Change…") { s.chooseSavesFolder() }.disabled(s.running)
+                    if !s.savesDefault { Button(L("Use default")) { s.resetSavesFolder() }.disabled(s.running) }
+                    Button(L("Change…")) { s.chooseSavesFolder() }.disabled(s.running)
                 }
                 Text(s.savesShared
-                     ? "Saves, in-game settings and controls, shared by Rosetta 2 and Native ARM64 Wine. Changing the folder copies everything into the new one and leaves the old one as it is; when two copies differ, the newest saves are used and the other copy goes to Backups in the folder."
-                     : "WINMAC_DATA_DIR, WINMAC_SAVES_FOLDER=0 or data_dir in winmac.toml keeps saves elsewhere, so this folder is not used.")
+                     ? L("Saves, in-game settings and controls, shared by Rosetta 2 and Native ARM64 Wine. Changing the folder copies everything into the new one and leaves the old one as it is; when two copies differ, the newest saves are used and the other copy goes to Backups in the folder.")
+                     : L("WINMAC_DATA_DIR, WINMAC_SAVES_FOLDER=0 or data_dir in winmac.toml keeps saves elsewhere, so this folder is not used."))
                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -258,20 +269,20 @@ struct Launcher: View {
                     Text(s.status).font(.title3.bold())
                     Spacer()
                     if let log = s.log {
-                        Button("Show log in Finder") { NSWorkspace.shared.activateFileViewerSelecting([log]) }
+                        Button(L("Show log in Finder")) { NSWorkspace.shared.activateFileViewerSelecting([log]) }
                     }
                 }
-                Text(s.settingUp ? "Keep WinMac open during setup. When setup completes, return to Play and choose your game." : "Quit from the game menu or close its window. The latest output appears below.").foregroundStyle(.secondary)
-                Text(s.output.isEmpty ? "Waiting for output…" : String(s.output.suffix(1600)))
+                Text(s.settingUp ? L("Keep WinMac open during setup. When setup completes, return to Play and choose your game.") : L("Quit from the game menu or close its window. The latest output appears below.")).foregroundStyle(.secondary)
+                Text(s.output.isEmpty ? L("Waiting for output…") : String(s.output.suffix(1600)))
                     .font(.system(.caption, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
             }
             if s.profile.isolated {
-                Panel { Text("Separate launch profile. Use Play here to keep the wrapper’s Wine environment and permissions.") }
+                Panel { Text(L("Separate launch profile. Use Play here to keep the wrapper’s Wine environment and permissions.")) }
             } else {
-                Heading("Next launch from the WinMac folder")
+                Heading(L("Next launch from the WinMac folder"))
                 Panel {
                     Text(s.settings.command).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
-                    Button(copied ? "Copied" : "Copy command") {
+                    Button(copied ? L("Copied") : L("Copy command")) {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(s.settings.command, forType: .string)
                         copied = true
@@ -288,23 +299,23 @@ struct Launcher: View {
 
     var help: some View {
         Group {
-            Heading("The first start")
+            Heading(L("The first start"))
             Panel { Text(shaderAdvice).lineSpacing(3).wraps() }
-            Heading("When something is wrong")
+            Heading(L("When something is wrong"))
             Panel {
-                Text("**The window stays black.** Look at Setup for missing parts, then turn off Retina resolution under Settings → Picture.").wraps()
-                Text("**The game stops.** Turn on “Keep a log of each session” under Settings → Game, and play again. The log says more.").wraps()
-                Text("**It runs slowly.** Choose a calmer goal on Play, or lower Render quality under Settings → Picture.").wraps()
+                Text(localizedMarkdown("**The window stays black.** Look at Setup for missing parts, then turn off Retina resolution under Settings → Picture.")).wraps()
+                Text(localizedMarkdown("**The game stops.** Turn on “Keep a log of each session” under Settings → Game, and play again. The log says more.")).wraps()
+                Text(localizedMarkdown("**It runs slowly.** Choose a calmer goal on Play, or lower Render quality under Settings → Picture.")).wraps()
                 HStack {
-                    Button("Mac guide") { openFile("docs/macos.md") }
-                    Button("Tuning guide") { openFile("docs/tuning.md") }
-                    Button("Open the log") { page = .log }
+                    Button(L("Mac guide")) { openFile("docs/macos.md") }
+                    Button(L("Tuning guide")) { openFile("docs/tuning.md") }
+                    Button(L("Open the log")) { page = .log }
                 }
             }
-            Heading("Community")
+            Heading(L("Community"))
             Panel {
-                Text("Ask questions, share results and follow development with other players on the WinMac community server on Fluxer.").wraps()
-                Link("Join the community on Fluxer", destination: URL(string: "https://fluxer.gg/z1ZmC3sG")!)
+                Text(L("Ask questions, share results and follow development with other players on the WinMac community server on Fluxer.")).wraps()
+                Link(L("Join the community on Fluxer"), destination: URL(string: "https://fluxer.gg/z1ZmC3sG")!)
             }
         }
     }

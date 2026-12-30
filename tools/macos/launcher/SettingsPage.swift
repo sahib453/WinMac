@@ -19,13 +19,13 @@ struct SettingsPage: View {
     }
 
     var body: some View {
-        SidePanel(title: "Explanation", shown: $inspector, width: 290) { page } side: {
+        SidePanel(title: L("Explanation"), shown: $inspector, width: 290) { page } side: {
             Explanation(s: s, option: shown.first { $0.id == selection } ?? shown.first)
         }
         .toolbar {
             ToolbarItem {
-                Button { inspector.toggle() } label: { Label("Explanation", systemImage: "sidebar.right") }
-                    .help(inspector ? "Hide the explanation" : "Show the explanation")
+                Button { inspector.toggle() } label: { Label(L("Explanation"), systemImage: "sidebar.right") }
+                    .help(inspector ? L("Hide the explanation") : L("Show the explanation"))
             }
         }
         .onAppear {
@@ -55,32 +55,32 @@ struct SettingsPage: View {
     }
 
     private var sections: some View {
-        Picker("Section", selection: $tab) { ForEach(SettingsTab.allCases) { Text($0.rawValue).tag($0) } }
+        Picker(L("Section"), selection: $tab) { ForEach(SettingsTab.allCases) { Text(L($0.rawValue)).tag($0) } }
     }
 
     @ViewBuilder private var extras: some View {
         switch tab {
         case .picture:
             if s.settings.values["RAYS"] == "1", s.settings.ignoredOverrides.contains(where: { s.settings.extra[$0] != nil }) {
-                note("Hardware rays leaves out some of your extra switches for tracing and replacement shaders.")
+                note(L("Hardware rays leaves out some of your extra switches for tracing and replacement shaders."))
             }
         case .effects:
-            note("Turning an effect off leaves it out of the shaders that make it. The next start prepares those few shaders again.")
+            note(L("Turning an effect off leaves it out of the shaders that make it. The next start prepares those few shaders again."))
         case .speed:
             Panel {
-                Text("Prepare shaders now").font(.headline)
-                Text("The game makes most shaders while you play, which can stutter in new places. Preparing them first avoids that. All takes much longer than Recent, which covers what you met in earlier sessions. Your settings stay as they are.")
+                Text(L("Prepare shaders now")).font(.headline)
+                Text(L("The game makes most shaders while you play, which can stutter in new places. Preparing them first avoids that. All takes much longer than Recent, which covers what you met in earlier sessions. Your settings stay as they are."))
                     .foregroundStyle(.secondary).wraps()
                 HStack {
-                    Button("Prepare recent") { s.start(prepareRecent: true); if s.running { open(.log) } }
-                    Button("Prepare all") { s.start(prewarmMode: "pipelines"); if s.running { open(.log) } }
+                    Button(L("Prepare recent")) { s.start(prepareRecent: true); if s.running { open(.log) } }
+                    Button(L("Prepare all")) { s.start(prewarmMode: "pipelines"); if s.running { open(.log) } }
                 }.disabled(s.running || s.needsSetup || s.settings.exe.isEmpty)
             }
         case .game:
             Panel {
                 Toggle(isOn: $s.settings.keepLog) {
-                    Text("Keep a log of each session")
-                    Text("Saved in bench-logs in the WinMac folder. Turn it on to look into a crash.").foregroundStyle(.secondary)
+                    Text(L("Keep a log of each session"))
+                    Text(L("Saved in bench-logs in the WinMac folder. Turn it on to look into a crash.")).foregroundStyle(.secondary)
                 }.toggleStyle(.switch)
             }
         case .world: EmptyView()
@@ -113,12 +113,12 @@ struct OptionRow: View {
             // Only the words choose the row. A gesture around the menu and the button could take their clicks.
             if let select {
                 Button(action: select) { words(reason).contentShape(Rectangle()) }.buttonStyle(.plain)
-                    .accessibilityHint("Explains this option")
+                    .accessibilityHint(L("Explains this option"))
             } else { words(reason) }
             if s.settings.values[option.id] != nil {
                 Button { set(nil) } label: { Image(systemName: "arrow.uturn.backward") }
-                    .buttonStyle(.borderless).help("Back to the default")
-                    .accessibilityLabel("Set \(option.name) back to its default")
+                    .buttonStyle(.borderless).help(L("Back to the default"))
+                    .accessibilityLabel(LF("Set %@ back to its default", option.name))
             }
             OptionPicker(s: s, option: option) { select?() }.frame(width: 230, alignment: .trailing).disabled(reason != nil)
         }
@@ -134,7 +134,7 @@ struct OptionRow: View {
                 Text(reason).font(.callout).foregroundStyle(warning).wraps()
             } else if select == nil {
                 // Controls has no explanation beside the list, so it shows the whole hint.
-                let text = hint.isEmpty ? Catalogue.app[option.id]?.summary ?? "" : hint
+                let text = hint.isEmpty ? Catalogue.app[option.id]?.displaySummary ?? "" : hint
                 if !text.isEmpty { Text(text).font(.callout).foregroundStyle(.secondary).wraps() }
             } else if let info = Catalogue.app[option.id] {
                 Text(info.gist).font(.callout).foregroundStyle(.secondary).lineLimit(3)
@@ -177,11 +177,11 @@ struct OptionPicker: View {
 
     /// "Default" says nothing; the catalogue knows the value behind it.
     private var defaultLabel: String {
-        guard option.defaultLabel == "Default", let info = Catalogue.app[option.id] else { return option.defaultLabel }
+        guard option.defaultKey == "Default", let info = Catalogue.app[option.id] else { return option.defaultLabel }
         let value = info.defaultValue(family: MacHardware.familyNumber)
-        guard !["unset", "unknown"].contains(value) else { return "Default" }
+        guard !["unset", "unknown"].contains(value) else { return L("Default") }
         let label = option.choices.first { $0.0 == value || (Double($0.0) != nil && Double($0.0) == Double(value)) }?.1 ?? info.label(value)
-        return "\(label) (default)"
+        return LF("%@ (default)", label)
     }
 }
 
@@ -195,23 +195,23 @@ struct F10Note: View {
             HStack(alignment: .top, spacing: 12) {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(warning).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(wins.count == 1 ? "1 choice you made in the game with F10 is used instead"
-                         : "\(wins.count) choices you made in the game with F10 are used instead").fontWeight(.semibold).wraps()
+                    Text(wins.count == 1 ? L("1 choice you made in the game with F10 is used instead")
+                         : LF("%@ choices you made in the game with F10 are used instead", String(wins.count))).fontWeight(.semibold).wraps()
                     ForEach(wins) { win in
-                        Text("\(win.name): \(win.chosen), not \(win.asked)").font(.callout).foregroundStyle(.secondary).wraps()
+                        Text(LF("%@: %@, not %@", win.name, win.chosen, win.asked)).font(.callout).foregroundStyle(.secondary).wraps()
                     }
                 }
                 Spacer(minLength: 8)
-                Button(wins.count == 1 ? "Clear it" : "Clear them") { s.clearF10(wins) }.disabled(s.running)
-                    .help(s.running ? "Quit the game first." : "The game then uses the settings of WinMac. Your other F10 choices stay.")
+                Button(wins.count == 1 ? L("Clear it") : L("Clear them")) { s.clearF10(wins) }.disabled(s.running)
+                    .help(s.running ? L("Quit the game first.") : L("The game then uses the settings of WinMac. Your other F10 choices stay."))
             }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
                 .background(warning.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
         } else if !s.f10Cleared.isEmpty {
             HStack {
-                Text("Cleared. The game uses the settings of WinMac from the next start.").wraps()
+                Text(L("Cleared. The game uses the settings of WinMac from the next start.")).wraps()
                 Spacer(minLength: 8)
-                Button("Undo") { s.undoF10() }.disabled(s.running)
-                Button("OK") { s.forgetF10() }
+                Button(L("Undo")) { s.undoF10() }.disabled(s.running)
+                Button(L("OK")) { s.forgetF10() }
             }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
                 .background(mint.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
         }
@@ -240,7 +240,7 @@ private struct Explanation: View {
                     Text(option.name).font(.title3.bold())
                     if let info = Catalogue.app[option.id] {
                         // The option's own text says more about its choices, and changes with the state of this Mac.
-                        Text(live ?? info.summary).wraps()
+                        Text(live ?? info.displaySummary).wraps()
                         Divider()
                         SwitchFacts(info: info)
                     } else if let live { Text(live).wraps() }
@@ -258,37 +258,37 @@ struct SwitchFacts: View {
 
     private var others: String? {
         let top = ConfigFacts.popular(info.key, in: Self.shared, catalogue: .app).prefix(3)
-        guard let first = top.first, top.count > 1 || first.value != ConfigFacts.standard else { return nil }
-        return top.map { "\($0.value): \($0.count)" }.joined(separator: ", ") + " of \(Self.shared.count) configs"
+        guard let first = top.first, top.count > 1 || !first.isDefault else { return nil }
+        return top.map { "\($0.value): \($0.count)" }.joined(separator: ", ") + LF(" of %@ configs", String(Self.shared.count))
     }
 
     var body: some View {
         let mine = MacHardware.familyNumber
         VStack(alignment: .leading, spacing: 9) {
-            Fact("Default", info.label(info.defaultValue(family: mine)))
-            if let needs = info.needs { Fact("Needs", needs) }
-            Fact("Status", info.status.label)
-            if let others { Fact("Others use", others) }
+            Fact(L("Default"), info.label(info.defaultValue(family: mine)))
+            if let needs = info.needs { Fact(L("Needs"), L(needs)) }
+            Fact(L("Status"), info.status.label)
+            if let others { Fact(L("Others use"), others) }
         }
         // On a line of its own: a name broken with a hyphen could be copied wrongly.
         Text(info.key).font(.system(.callout, design: .monospaced)).foregroundStyle(.secondary)
             .lineLimit(1).minimumScaleFactor(0.6).textSelection(.enabled)
-        Text("Tested on").font(.headline)
+        Text(L("Tested on")).font(.headline)
         VStack(alignment: .leading, spacing: 7) {
             ForEach(Catalogue.app.chips.families) { family in
                 let result = info.tested?[String(family.family)]
                 HStack(spacing: 8) {
                     Image(systemName: result == nil ? "circle.dashed" : "checkmark.circle.fill")
                         .foregroundStyle(result == nil ? AnyShapeStyle(.tertiary) : AnyShapeStyle(mint)).accessibilityHidden(true)
-                    Text(family.label + (family.family == mine ? " (this Mac)" : ""))
+                    Text(L(family.label) + (family.family == mine ? L(" (this Mac)") : ""))
                     Spacer()
-                    Text(result == "measured" ? "Measured" : result == "played" ? "Played" : "No result").foregroundStyle(.secondary)
+                    Text(result == "measured" ? L("Measured") : result == "played" ? L("Played") : L("No result")).foregroundStyle(.secondary)
                 }.font(.callout).accessibilityElement(children: .combine)
             }
         }
         if let effect = info.effect {
-            Text("Result").font(.headline)
-            Text(effect).font(.callout).textSelection(.enabled).wraps()
+            Text(L("Result")).font(.headline)
+            Text(L(effect)).font(.callout).textSelection(.enabled).wraps()
         }
     }
 }
@@ -309,14 +309,14 @@ private struct FramePath: View {
                 frame(drawn, fit, mint, fill: 0.9)
             }.accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 12) {
-                let facts = [("The game draws", "About " + text(drawn)), ("Upscaled to", text(size)), ("Your display", text(screen))]
+                let facts = [(L("The game draws"), LF("About %@", text(drawn))), (L("Upscaled to"), text(size)), (L("Your display"), text(screen))]
                 // Side by side where they fit, else below each other.
                 ViewThatFits(in: .horizontal) {
                     HStack(alignment: .top, spacing: 30) { ForEach(facts, id: \.0) { fact($0.0, $0.1).fixedSize() } }
                     VStack(alignment: .leading, spacing: 6) { ForEach(facts, id: \.0) { fact($0.0, $0.1).fixedSize() } }
                 }
-                Text(String(format: "%.1f million pixels are drawn for each frame. Fewer pixels means more frames per second.",
-                            drawn.width * drawn.height / 1_000_000))
+                Text(LF("%@ million pixels are drawn for each frame. Fewer pixels means more frames per second.",
+                        String(format: "%.1f", drawn.width * drawn.height / 1_000_000)))
                     .font(.callout).foregroundStyle(.secondary).wraps()
             }
             Spacer(minLength: 0)

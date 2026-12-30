@@ -42,6 +42,24 @@ struct EngineProgress: Equatable {
     }
 }
 
+// Translate only the reason shown in Setup. Keep the original log and its STEP and PROGRESS fields.
+func installMessage(_ message: String) -> String {
+    let templates = [
+        "The engine needs 4 GB of free space, and this disk has %@ GB.",
+        "The ready-built engine of v%@ could not be reached. Check your connection, or build from source.",
+        "No engine at %@.",
+        "%@ could not be opened. It may be an incomplete download.",
+        "%@ is not Apple's Game Porting Toolkit.",
+        "The image inside %@ could not be opened."
+    ]
+    let prefix = "This engine is for WinMac v"
+    if message.hasPrefix(prefix), message.hasSuffix(".") {
+        let versions = message.dropFirst(prefix.count).dropLast().components(separatedBy: ", and this is v")
+        if versions.count == 2 { return LF("This engine is for WinMac v%@, and this is v%@.", versions[0], versions[1]) }
+    }
+    return localizedDiagnostic(message, templates: templates)
+}
+
 extension Settings {
     static func engineProcess(root: URL, dmg: URL?, replace: Bool) -> Process {
         let p = Process()
@@ -67,7 +85,7 @@ enum GameFinder {
     static func look(at url: URL, root: URL) -> Result {
         let fm = FileManager.default
         var isFolder: ObjCBool = false
-        guard fm.fileExists(atPath: url.path, isDirectory: &isFolder) else { return .problem("This folder cannot be read.") }
+        guard fm.fileExists(atPath: url.path, isDirectory: &isFolder) else { return .problem(L("This folder cannot be read.")) }
         func issue(_ exe: URL) -> String? {
             var s = Settings()
             s.exe = exe.path
@@ -75,7 +93,7 @@ enum GameFinder {
             return s.problem(root: root)
         }
         guard isFolder.boolValue else {
-            guard url.pathExtension.lowercased() == "exe" else { return .problem("Choose the game’s folder, or its .exe file.") }
+            guard url.pathExtension.lowercased() == "exe" else { return .problem(L("Choose the game’s folder, or its .exe file.")) }
             return issue(url).map(Result.problem) ?? .found(exe: url, folder: url.deletingLastPathComponent())
         }
         let base = url.standardizedFileURL.pathComponents.count
@@ -93,13 +111,13 @@ enum GameFinder {
             let beside = (try? fm.contentsOfDirectory(atPath: file.deletingLastPathComponent().path)) ?? []
             programs.append((file.resolvingSymlinksInPath(), info.fileSize ?? 0, beside.contains { $0.lowercased().hasSuffix(".rpf") }))
         }
-        guard !programs.isEmpty else { return .problem("There is no .exe file in this folder. Choose the folder that holds the whole game.") }
+        guard !programs.isEmpty else { return .problem(L("There is no .exe file in this folder. Choose the folder that holds the whole game.")) }
         programs.sort { ($0.packed ? 1 : 0, $0.size) > ($1.packed ? 1 : 0, $1.size) }
         var first: String?
         for program in programs.prefix(12) {
             guard let why = issue(program.url) else { return .found(exe: program.url, folder: program.url.deletingLastPathComponent()) }
             if first == nil { first = why }
         }
-        return .problem(first ?? "No program in this folder can run.")
+        return .problem(first ?? L("No program in this folder can run."))
     }
 }

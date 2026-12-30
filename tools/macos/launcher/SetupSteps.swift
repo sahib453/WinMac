@@ -54,23 +54,23 @@ struct SetupSteps: View {
             if root.path.contains("/AppTranslocation/") || !fm.isReadableFile(atPath: root.appendingPathComponent("setup.sh").path) {
                 SetupGuide(s: s, part: .source) { open(.log) }
             } else {
-                Text(runtimeMissing ? "Native ARM64 Wine is missing" : current == 4 ? "Everything is ready" : engineReady ? "One thing is left" : "Set up your Mac").font(.title2.bold())
-                Text(current == 4 ? "You can change any part below."
-                     : "You can stop at any point. WinMac goes on where you were.").foregroundStyle(.secondary)
-                step(0, "Check this Mac", done: engineReady || macReady, note: macNote) { macStep }
-                step(1, "Get Apple’s Game Porting Toolkit", done: hasToolkit, note: engineReady ? "Its files are in the engine" : toolkit?.lastPathComponent ?? "You download it from Apple") { toolkitStep }
-                step(2, "Install the engine", done: engineReady, note: engineNote) { engineStep }
-                step(3, "Choose your game", done: gameReady, note: gameReady ? s.settings.exe : "Your own copy") { gameStep }
+                Text(runtimeMissing ? L("Native ARM64 Wine is missing") : current == 4 ? L("Everything is ready") : engineReady ? L("One thing is left") : L("Set up your Mac")).font(.title2.bold())
+                Text(current == 4 ? L("You can change any part below.")
+                     : L("You can stop at any point. WinMac goes on where you were.")).foregroundStyle(.secondary)
+                step(0, L("Check this Mac"), done: engineReady || macReady, note: macNote) { macStep }
+                step(1, L("Get Apple’s Game Porting Toolkit"), done: hasToolkit, note: engineReady ? L("Its files are in the engine") : toolkit?.lastPathComponent ?? L("You download it from Apple")) { toolkitStep }
+                step(2, L("Install the engine"), done: engineReady, note: engineNote) { engineStep }
+                step(3, L("Choose your game"), done: gameReady, note: gameReady ? s.settings.exe : L("Your own copy")) { gameStep }
                 if runtimeMissing {
                     Panel(spacing: 10) {
-                        line("Your settings use Native ARM64 Wine, and it is not installed in this folder", false)
-                        Text("Install it under Optional parts below, or play with Rosetta 2, which is ready.").foregroundStyle(.secondary).wraps()
-                        Button("Play with Rosetta 2") { s.settings.values[wineRuntime.id] = nil }.buttonStyle(Primary())
+                        line(L("Your settings use Native ARM64 Wine, and it is not installed in this folder"), false)
+                        Text(L("Install it under Optional parts below, or play with Rosetta 2, which is ready.")).foregroundStyle(.secondary).wraps()
+                        Button(L("Play with Rosetta 2")) { s.settings.values[wineRuntime.id] = nil }.buttonStyle(Primary())
                     }
                 } else if current == 4 {
                     HStack {
-                        Button("Go to Play") { open(.play) }.buttonStyle(Primary())
-                        Button("Install the engine again…") { replace = true }.disabled(s.running)
+                        Button(L("Go to Play")) { open(.play) }.buttonStyle(Primary())
+                        Button(L("Install the engine again…")) { replace = true }.disabled(s.running)
                     }.padding(.top, 4)
                 }
                 if fromSource && !engineReady { SetupGuide(s: s, part: .source) { open(.log) } }
@@ -79,12 +79,12 @@ struct SetupSteps: View {
         .task { await look() }
         .onReceive(clock) { _ in if current < 2 { Task { await look() } } }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in Task { await look() } }
-        .alert("Install the ready-built engine?", isPresented: $replace) {
-            Button("Cancel", role: .cancel) {}
-            Button("Install") { s.installEngine(dmg: toolkit, replace: true) }
+        .alert(L("Install the ready-built engine?"), isPresented: $replace) {
+            Button(L("Cancel"), role: .cancel) {}
+            Button(L("Install")) { s.installEngine(dmg: toolkit, replace: true) }
         } message: {
-            Text(s.engine == nil ? "The engine that was built from source here is kept in the target folder. Your settings and saves stay."
-                 : "Your settings and saves stay.")
+            Text(s.engine == nil ? L("The engine that was built from source here is kept in the target folder. Your settings and saves stay.")
+                 : L("Your settings and saves stay."))
         }
     }
 
@@ -102,7 +102,7 @@ struct SetupSteps: View {
                 Circle().fill(done || on ? AnyShapeStyle(mint) : AnyShapeStyle(Color.primary.opacity(0.12))).frame(width: 28, height: 28)
                 if done { Image(systemName: "checkmark").font(.system(size: 13, weight: .bold)).foregroundStyle(onMint) }
                 else { Text("\(n + 1)").font(.callout.bold()).foregroundStyle(on ? AnyShapeStyle(onMint) : AnyShapeStyle(.primary)) }
-            }.accessibilityLabel(done ? "Done" : "Step \(n + 1)")
+            }.accessibilityLabel(done ? L("Done") : LF("Step %@", String(n + 1)))
             VStack(alignment: .leading, spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title).font(.headline)
@@ -126,74 +126,74 @@ struct SetupSteps: View {
 
     @ViewBuilder private var macStep: some View {
         if let mac {
-            line("\(MacHardware.chipName) with \(MacHardware.ramGB) GB of memory", MacHardware.ramGB >= 16)
-            if MacHardware.ramGB < 16 { Text("WinMac is made for Macs with 16 GB or more, so the game may not run well here.").font(.callout).foregroundStyle(.secondary) }
-            line(Settings.frameGeneration ? "macOS \(MacHardware.macOS)" : "macOS \(MacHardware.macOS). Frame generation needs macOS 26", true)
-            if let free = mac.freeGB { line("\(free) GB of free space. The engine needs 4 GB, and shaders need more as you play", free >= 4) }
-            line(mac.rosetta ? "Rosetta 2 is installed" : "Rosetta 2 is missing. It is a free part of macOS that runs Intel programs", mac.rosetta)
+            line(LF("%@ with %@ GB of memory", MacHardware.chipName, String(MacHardware.ramGB)), MacHardware.ramGB >= 16)
+            if MacHardware.ramGB < 16 { Text(L("WinMac is made for Macs with 16 GB or more, so the game may not run well here.")).font(.callout).foregroundStyle(.secondary) }
+            line(Settings.frameGeneration ? "macOS \(MacHardware.macOS)" : LF("macOS %@. Frame generation needs macOS 26", MacHardware.macOS), true)
+            if let free = mac.freeGB { line(LF("%@ GB of free space. The engine needs 4 GB, and shaders need more as you play", String(free)), free >= 4) }
+            line(mac.rosetta ? L("Rosetta 2 is installed") : L("Rosetta 2 is missing. It is a free part of macOS that runs Intel programs"), mac.rosetta)
             if !mac.rosetta {
-                Text("Paste this in Terminal. macOS shows its licence and asks for your password. WinMac goes on when it is there.")
+                Text(L("Paste this in Terminal. macOS shows its licence and asks for your password. WinMac goes on when it is there."))
                     .font(.callout).foregroundStyle(.secondary).wraps()
                 CopyLine("softwareupdate --install-rosetta")
             }
         } else {
-            ProgressView("Checking this Mac…").controlSize(.small)
+            ProgressView(L("Checking this Mac…")).controlSize(.small)
         }
     }
 
     @ViewBuilder private var toolkitStep: some View {
-        Text("Only Apple may hand it out, so this is the one part you download yourself. A free Apple Account is enough.").wraps()
-        Text("1. Sign in on Apple’s page and download the newest **Game Porting Toolkit**.\n2. Leave the .dmg closed, in your Downloads folder.\n3. WinMac finds it there and goes on by itself.")
+        Text(L("Only Apple may hand it out, so this is the one part you download yourself. A free Apple Account is enough.")).wraps()
+        Text(localizedMarkdown("1. Sign in on Apple’s page and download the newest **Game Porting Toolkit**.\n2. Leave the .dmg closed, in your Downloads folder.\n3. WinMac finds it there and goes on by itself."))
             .lineSpacing(4).wraps()
         HStack(spacing: 12) {
-            Link(destination: URL(string: "https://developer.apple.com/games/game-porting-toolkit/")!) { Text("Open Apple’s page") }.buttonStyle(Primary())
-            Button("Choose the .dmg…") { s.choose("dmg") }
+            Link(destination: URL(string: "https://developer.apple.com/games/game-porting-toolkit/")!) { Text(L("Open Apple’s page")) }.buttonStyle(Primary())
+            Button(L("Choose the .dmg…")) { s.choose("dmg") }
             ProgressView().controlSize(.small)
-            Text("Looking in Downloads").foregroundStyle(.secondary)
+            Text(L("Looking in Downloads")).foregroundStyle(.secondary)
         }
     }
 
     private var engineNote: String {
-        if let engine = s.engine { return s.engineOutdated ? "Version \(engine.version) is installed, and this is another version" : "Ready-built, version \(engine.version)" }
-        return engineReady ? "Built from source" : "Ready-built, takes a few minutes"
+        if let engine = s.engine { return s.engineOutdated ? LF("Version %@ is installed, and this is another version", engine.version) : LF("Ready-built, version %@", engine.version) }
+        return engineReady ? L("Built from source") : L("Ready-built, takes a few minutes")
     }
 
     @ViewBuilder private var engineStep: some View {
         if s.installingEngine {
             let progress = EngineProgress(log: s.output)
-            Text(progress.text + (progress.percent.map { ", \($0)%" } ?? "")).fontWeight(.medium)
-            ProgressView(value: progress.fraction).frame(maxWidth: 460).accessibilityLabel("Engine install")
+            Text(L(progress.text) + (progress.percent.map { ", \($0)%" } ?? "")).fontWeight(.medium)
+            ProgressView(value: progress.fraction).frame(maxWidth: 460).accessibilityLabel(L("Engine install"))
             HStack {
-                Text("Step \(max(1, progress.step)) of \(progress.of). Keep WinMac open.").font(.callout).foregroundStyle(.secondary)
-                Button("View the log") { open(.log) }.buttonStyle(.link)
+                Text(LF("Step %@ of %@. Keep WinMac open.", String(max(1, progress.step)), String(progress.of))).font(.callout).foregroundStyle(.secondary)
+                Button(L("View the log")) { open(.log) }.buttonStyle(.link)
             }
         } else if s.settingUp {
-            Text("The engine is being built on this Mac. The first time takes about an hour. Keep WinMac open.").wraps()
-            Button("View the log") { open(.log) }
+            Text(L("The engine is being built on this Mac. The first time takes about an hour. Keep WinMac open.")).wraps()
+            Button(L("View the log")) { open(.log) }
         } else {
-            Text(s.engineOutdated ? "This version of WinMac needs its own engine. Your settings and saves stay."
-                 : "The engine comes ready-built: Wine, WinMac and the Metal parts. No Homebrew or Xcode tools are needed.").wraps()
+            Text(s.engineOutdated ? L("This version of WinMac needs its own engine. Your settings and saves stay.")
+                 : L("The engine comes ready-built: Wine, WinMac and the Metal parts. No Homebrew or Xcode tools are needed.")).wraps()
             if let failure = s.engineFailure { line(failure, false) }
             HStack(spacing: 14) {
-                Button(s.engineFailure == nil ? "Install the engine" : "Try again") { s.installEngine(dmg: toolkit, replace: s.engine != nil) }
+                Button(s.engineFailure == nil ? L("Install the engine") : L("Try again")) { s.installEngine(dmg: toolkit, replace: s.engine != nil) }
                     .buttonStyle(Primary()).disabled(s.running)
                 if s.engine == nil {
-                    Button(fromSource ? "Hide building from source" : "Build it from source instead") { fromSource.toggle() }.buttonStyle(.link)
+                    Button(fromSource ? L("Hide building from source") : L("Build it from source instead")) { fromSource.toggle() }.buttonStyle(.link)
                 }
             }
         }
     }
 
     @ViewBuilder private var gameStep: some View {
-        Text("Pick the folder that holds your own copy. WinMac finds the right program in it and checks that it can run. It never uploads, moves or changes your files.").wraps()
+        Text(L("Pick the folder that holds your own copy. WinMac finds the right program in it and checks that it can run. It never uploads, moves or changes your files.")).wraps()
         VStack(spacing: 10) {
-            Text("Drop the game folder here").foregroundStyle(.secondary)
-            Button("Choose the folder…") {
+            Text(L("Drop the game folder here")).foregroundStyle(.secondary)
+            Button(L("Choose the folder…")) {
                 let panel = NSOpenPanel()
                 panel.canChooseDirectories = true
                 panel.canChooseFiles = true
                 panel.allowedContentTypes = [.folder, UTType(filenameExtension: "exe") ?? .data]
-                panel.message = "Choose the folder of your game, or its .exe"
+                panel.message = L("Choose the folder of your game, or its .exe")
                 if panel.runModal() == .OK, let url = panel.url { take(url) }
             }.buttonStyle(Primary())
         }
@@ -227,7 +227,7 @@ struct CopyLine: View {
         HStack {
             Text(text).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
                 .padding(.horizontal, 10).padding(.vertical, 6).background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
-            Button(copied ? "Copied" : "Copy") {
+            Button(copied ? L("Copied") : L("Copy")) {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(text, forType: .string)
                 copied = true

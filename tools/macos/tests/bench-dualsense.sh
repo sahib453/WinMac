@@ -7,7 +7,7 @@ trap 'rm -f "$work"/{pad,settings}; rmdir "$work"' EXIT
     tools/metal/bridge/bench-dualsense.m -framework AppKit -framework QuartzCore \
     -framework CoreHaptics -framework CoreAudio -framework GameController -o "$work/pad"
 export CLANG_MODULE_CACHE_PATH="$PWD/target/launcher-cache"
-swiftc -O -D BENCH tools/macos/launcher/Launch.swift tools/macos/tests/Launcher.swift -o "$work/settings"
+swiftc -O -D BENCH tools/macos/launcher/{Localization,Launch}.swift tools/macos/tests/Launcher.swift -o "$work/settings"
 # Objective-C columns: name, wall ns/op, CPU ns/op, net bytes and blocks.
 # Callback columns: name, median, p95, p99 (ns) and an output checksum.
 # Swift columns: name, wall ns/op and a result checksum.

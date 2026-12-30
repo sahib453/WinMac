@@ -18,11 +18,11 @@ enum ConfigFacts {
     static func words(_ value: String?, for key: String, in catalogue: Catalogue) -> String {
         guard let value else {
             let usual = catalogue[key]?.defaultValue(family: MacHardware.familyNumber) ?? "unknown"
-            return ["unset", "unknown"].contains(usual) ? standard : words(usual, for: key, in: catalogue) + " (default)"
+            return ["unset", "unknown"].contains(usual) ? L(standard) : LF("%@ (default)", words(usual, for: key, in: catalogue))
         }
         if key == upscaler.id || allOptions.contains(where: { $0.id == key }),
            let label = allOptions.first(where: { $0.id == key })?.choices.first(where: { $0.0 == value })?.1 { return label }
-        return catalogue[key]?.label(value) ?? (value.isEmpty ? "Empty" : value)
+        return catalogue[key]?.label(value) ?? (value.isEmpty ? L("Empty") : value)
     }
 
     /// The settings a config would change here, the ones of the Settings page first, then the rest by name.
@@ -43,7 +43,7 @@ enum ConfigFacts {
         return Set(old.keys).union(new.keys)
             .filter { $0 != ConfigMapping.runtimeKey && meaning(old[$0], $0) != meaning(new[$0], $0) }
             .map { key in
-                SettingChange(id: key, name: allOptions.first { $0.id == key }?.name ?? catalogue[key]?.name ?? key,
+                SettingChange(id: key, name: allOptions.first { $0.id == key }?.name ?? catalogue[key]?.displayName ?? key,
                               from: words(old[key], for: key, in: catalogue), to: words(new[key], for: key, in: catalogue))
             }
             .sorted { (place[$0.id] ?? .max, $0.name) < (place[$1.id] ?? .max, $1.name) }
@@ -56,16 +56,18 @@ enum ConfigFacts {
     }
 
     /// What the shared configs choose for one setting: the default's share, then the most common other values.
-    static func popular(_ key: String, in configs: [CommunityConfig], catalogue: Catalogue) -> [(value: String, count: Int)] {
+    static func popular(_ key: String, in configs: [CommunityConfig], catalogue: Catalogue) -> [(value: String, count: Int, isDefault: Bool)] {
         guard !configs.isEmpty, !ConfigMapping.personal.contains(key), ConfigMapping.shareable(key) else { return [] }
         let usual = catalogue[key]?.default
-        var counts: [String: Int] = [:]
+        var counts: [String?: Int] = [:]
         for config in configs {
             let s = ConfigMapping.apply(config.switches, to: Settings())
             let value = s.values[key] ?? s.extra[key]
-            counts[value == nil || value == usual ? standard : words(value, for: key, in: catalogue), default: 0] += 1
+            counts[value == nil || value == usual ? nil : value, default: 0] += 1
         }
-        return counts.map { (value: $0.key, count: $0.value) }.sorted { ($0.count, $1.value) > ($1.count, $0.value) }
+        return counts.map { raw, count in
+            (value: raw == nil ? L(standard) : words(raw, for: key, in: catalogue), count: count, isDefault: raw == nil)
+        }.sorted { ($0.count, $1.value) > ($1.count, $0.value) }
     }
 }
 
@@ -215,9 +217,9 @@ enum F10 {
             }
             // The Upscaler menu's FSR 4 choices reach the game as the temporal path.
             let mine = settings.chosen(choice.target).map(words)
-                ?? (choice.target == upscaler.id ? upscaler.defaultLabel : words(asked) + " (default)")
+                ?? (choice.target == upscaler.id ? upscaler.defaultLabel : LF("%@ (default)", words(asked)))
             return F10Win(id: choice.target, key: choice.key,
-                          name: allOptions.first { $0.id == choice.target }?.name ?? catalogue[choice.target]?.name ?? choice.target,
+                          name: allOptions.first { $0.id == choice.target }?.name ?? catalogue[choice.target]?.displayName ?? choice.target,
                           chosen: words(picked.value), asked: mine)
         }
     }

@@ -24,7 +24,7 @@ enum OpenApps {
         NSWorkspace.shared.runningApplications.filter {
             $0.activationPolicy == .regular && !$0.isTerminated && $0.processIdentifier != getpid()
                 && $0.bundleIdentifier != "com.apple.finder"
-        }.map { ($0.processIdentifier, $0.localizedName ?? "App") }
+        }.map { ($0.processIdentifier, $0.localizedName ?? L("App")) }
     }
 
     /// Browser tabs and other helpers are processes of their own; macOS knows which app each one works for.

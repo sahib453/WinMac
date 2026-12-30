@@ -47,7 +47,15 @@ enum SavesFolder {
         p.waitUntilExit()
         guard p.terminationStatus != 0 else { return nil }
         let message = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        return message.isEmpty ? "The saves folder could not be changed (exit \(p.terminationStatus))." : message
+        return message.isEmpty ? LF("The saves folder could not be changed (exit %@).", String(p.terminationStatus))
+            : message.components(separatedBy: "\n").map { line in
+                let prefix = "saves folder: could not copy into "
+                if line.hasPrefix(prefix) {
+                    let paths = line.dropFirst(prefix.count).components(separatedBy: "; still using ")
+                    if paths.count == 2 { return LF("Could not copy saves to %@. Still using %@.", paths[0], paths[1]) }
+                }
+                return L(line)
+            }.joined(separator: "\n")
     }
 }
 

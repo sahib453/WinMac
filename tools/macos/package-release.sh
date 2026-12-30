@@ -37,29 +37,30 @@ ditto -x -k "$zip" unpacked
     tools/macos/tests/ambient-defaults.sh
     sh tools/macos/tests/saves-folder.sh
     tools/macos/tests/game-app.sh
-    swiftc -module-cache-path "$work/build/launcher-cache" tools/macos/launcher/Launch.swift \
+    swiftc -module-cache-path "$work/build/launcher-cache" tools/macos/launcher/{Localization,Launch}.swift \
         tools/macos/tests/Launcher.swift -o "$work/test-launcher"
     "$work/test-launcher"
-    swiftc -module-cache-path "$work/build/launcher-cache" tools/macos/launcher/Bindings.swift \
+    swiftc -module-cache-path "$work/build/launcher-cache" tools/macos/launcher/{Localization,Bindings}.swift \
         tools/macos/tests/BindingTests.swift -o "$work/test-bindings"
     "$work/test-bindings"
-    swiftc -module-cache-path "$work/build/launcher-cache" tools/macos/launcher/Update.swift \
+    swiftc -module-cache-path "$work/build/launcher-cache" tools/macos/launcher/{Localization,Update}.swift \
         tools/macos/tests/Updates.swift -o "$work/test-updates"
     "$work/test-updates"
-    swiftc -module-cache-path "$work/build/launcher-cache" tools/macos/launcher/Launch.swift \
+    swiftc -module-cache-path "$work/build/launcher-cache" tools/macos/launcher/{Localization,Launch}.swift \
         tools/macos/launcher/CommunityModel.swift tools/macos/tests/CommunityTests.swift -o "$work/test-community"
     "$work/test-community"
-    swiftc -module-cache-path "$work/build/launcher-cache" tools/macos/launcher/Launch.swift \
+    swiftc -module-cache-path "$work/build/launcher-cache" tools/macos/launcher/{Localization,Launch}.swift \
         tools/macos/launcher/CommunityModel.swift tools/macos/launcher/Catalogue.swift tools/macos/launcher/ConfigFacts.swift \
         tools/macos/tests/CatalogueTests.swift -o "$work/test-catalogue"
     "$work/test-catalogue"
-    swiftc -module-cache-path "$work/build/launcher-cache" tools/macos/launcher/Launch.swift \
+    swiftc -module-cache-path "$work/build/launcher-cache" tools/macos/launcher/{Localization,Launch}.swift \
         tools/macos/launcher/Engine.swift tools/macos/tests/EngineTests.swift -o "$work/test-engine"
     "$work/test-engine"
-    swiftc -module-cache-path "$work/build/launcher-cache" tools/macos/launcher/Launch.swift \
+    swiftc -module-cache-path "$work/build/launcher-cache" tools/macos/launcher/{Localization,Launch}.swift \
         tools/macos/launcher/CommunityModel.swift tools/macos/launcher/BenchmarkModel.swift \
         tools/macos/tests/BenchmarkTests.swift -o "$work/test-benchmark"
     "$work/test-benchmark"
+    bash tools/macos/tests/launcher-localization.sh
     bash tools/macos/tests/launcher-update.sh
 )
 shasum -a 256 "$zip" > "$zip.sha256"

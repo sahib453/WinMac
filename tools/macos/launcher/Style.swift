@@ -79,7 +79,7 @@ struct SidePanel<Main: View, Side: View>: View {
                         Text(title).font(.headline).accessibilityAddTraits(.isHeader)
                         Spacer()
                         Button { shown = false } label: { Image(systemName: "xmark") }
-                            .buttonStyle(.borderless).help("Hide").accessibilityLabel("Hide \(title)")
+                            .buttonStyle(.borderless).help(L("Hide")).accessibilityLabel(LF("Hide %@", title))
                     }.padding(.horizontal, 18).padding(.vertical, 10)
                     Divider()
                     side().frame(maxWidth: .infinity, maxHeight: .infinity)

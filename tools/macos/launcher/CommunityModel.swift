@@ -1,4 +1,5 @@
 // WinMac by sahib453 and the WinMac contributors, https://github.com/sahib453/WinMac. GPL-3.0-or-later, credit required: see NOTICE.
+import Darwin
 import Foundation
 import IOKit
 
@@ -11,16 +12,13 @@ import IOKit
 enum MacHardware {
     /// The full chip name macOS reports, e.g. "Apple M1 Max".
     static let chip: String = {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/sbin/sysctl")
-        process.arguments = ["-n", "machdep.cpu.brand_string"]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        guard (try? process.run()) != nil else { return "" }
-        process.waitUntilExit()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        // Process.waitUntilExit pumps the main run loop and can reenter this initializer from SwiftUI.
+        let key = "machdep.cpu.brand_string"
+        var size = 0
+        guard sysctlbyname(key, nil, &size, nil, 0) == 0, size > 0 else { return "" }
+        var bytes = [UInt8](repeating: 0, count: size)
+        guard sysctlbyname(key, &bytes, &size, nil, 0) == 0 else { return "" }
+        return String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     }()
 
     /// The chip name without the "Apple " prefix, e.g. "M1 Max".
@@ -170,13 +168,15 @@ enum ConfigTitle {
     private static let sizes = ["1280x720": "720p", "1664x936": "936p", "1920x1080": "1080p", "2560x1440": "1440p", "3840x2160": "4K"]
     private static let rays = ["1": "hardware rays", "compute": "compute rays", "hybrid": "hybrid rays"]
 
-    static func of(_ switches: [String: String]) -> String {
+    static func of(_ switches: [String: String], localized: Bool = false) -> String {
+        // Only UI titles are localized. Saved names and upload defaults follow the server's title rule.
+        func label(_ text: String) -> String { localized ? L(text) : text }
         func value(_ key: String, _ fallback: String) -> String { switches[key].flatMap { $0.isEmpty ? nil : $0 } ?? fallback }
         let output = value("WINMAC_OUTPUT", "1920x1080"), mode = value("WINMAC_UPSCALER_MODE", "balanced")
         var parts = [sizes[output] ?? output.replacingOccurrences(of: "x", with: " × "),
-                     mode == "quality" ? "Quality" : ["balanced", "58%"].contains(mode) ? "Balanced" : mode,
-                     rays[value("RAYS", "0")] ?? "no rays"]
-        if switches["WINMAC_CONSOLE"] == "series-x" { parts.append(switches["WINMAC_PRO_LOOK"] == "1" ? "PS5 Pro look" : "Series X") }
+                     mode == "quality" ? label("Quality") : ["balanced", "58%"].contains(mode) ? label("Balanced") : mode,
+                     label(rays[value("RAYS", "0")] ?? "no rays")]
+        if switches["WINMAC_CONSOLE"] == "series-x" { parts.append(switches["WINMAC_PRO_LOOK"] == "1" ? label("PS5 Pro look") : "Series X") }
         return parts.joined(separator: ", ")
     }
 }
@@ -309,7 +309,10 @@ enum ConfigMapping {
 
 struct SavedConfig: Codable, Identifiable, Equatable {
     var id = UUID()
-    var name: String
+    private(set) var name: String
+    // Local metadata only. Older saves and player-supplied names have no source marker.
+    private enum NameSource: String, Codable { case title, backup, localizedBackup }
+    private var nameSource: NameSource?
     var created = Date()
     var values: [String: String]
     var extra: [String: String]
@@ -318,18 +321,37 @@ struct SavedConfig: Codable, Identifiable, Equatable {
     /// The community id once it was shared.
     var sharedID: String?
 
-    init(name: String, from settings: Settings, backup: Bool = false) {
-        self.name = name
+    init(name: String? = nil, from settings: Settings) {
+        self.name = name ?? ConfigTitle.of(ConfigMapping.switches(from: settings))
+        nameSource = name == nil ? .title : nil
         values = settings.values
         extra = settings.extra
-        self.backup = backup
     }
 
-    init(name: String, switches: [String: String]) {
-        let applied = ConfigMapping.apply(switches, to: Settings())
-        self.name = name
-        values = applied.values
-        extra = applied.extra
+    init(name: String? = nil, switches: [String: String]) {
+        self.init(name: name ?? ConfigTitle.of(switches), from: ConfigMapping.apply(switches, to: Settings()))
+        nameSource = name == nil ? .title : nil
+    }
+
+    init(before label: String, from settings: Settings, localizeLabel: Bool = false) {
+        self.init(name: "Before \(label)", from: settings)
+        backup = true
+        nameSource = localizeLabel ? .localizedBackup : .backup
+    }
+
+    var hasGeneratedTitle: Bool { nameSource == .title }
+
+    var displayName: String {
+        if hasGeneratedTitle { return ConfigTitle.of(switches, localized: true) }
+        guard backup, nameSource != nil, name.hasPrefix("Before ") else { return name }
+        let label = String(name.dropFirst("Before ".count))
+        return LF("Before %@", nameSource == .localizedBackup ? L(label) : label)
+    }
+
+    mutating func rename(_ newName: String) {
+        name = newName
+        nameSource = nil
+        backup = false
     }
 
     /// Restores these launch options; the game and its folder stay as they are.
@@ -485,7 +507,7 @@ struct CommunityClient {
         let (data, response) = try await session.data(for: r)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else {
-            let message = (try? JSONDecoder().decode(Failure.self, from: data))?.error ?? "The server answered \(status)."
+            let message = (try? JSONDecoder().decode(Failure.self, from: data))?.error ?? LF("The server answered %@.", String(status))
             throw CommunityError(message: message.prefix(1).uppercased() + message.dropFirst())
         }
         return try JSONDecoder().decode(T.self, from: data)
