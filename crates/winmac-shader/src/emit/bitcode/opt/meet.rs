@@ -36,6 +36,17 @@ use super::{Effect, Tree};
 /// D3D12's limit on a compute shader's group-shared memory, in bytes.
 const SHARED_BYTES: u32 = 32768;
 
+/// Threadgroups per core permitted by Apple Silicon's 32 KiB threadgroup memory
+/// ceiling, capped at 8 (below 4 KiB, registers/threads bound occupancy first).
+fn tgsm_occupancy_tier(bytes: u32) -> u32 {
+    const MAX_TG_TIER: u32 = 8;
+    if bytes == 0 {
+        MAX_TG_TIER
+    } else {
+        (SHARED_BYTES / bytes).min(MAX_TG_TIER)
+    }
+}
+
 /// What something with an effect, or a branch, needs.
 struct Live<'a> {
     m: &'a Module,
@@ -74,15 +85,19 @@ impl Live<'_> {
 
 impl Module {
     /// Runs the parts of this pass in turn.
-    pub(super) fn meet(&mut self) {
-        self.own_firsts();
+    pub(super) fn meet(&mut self, uniform_meet: bool, pingpong: bool) {
+        self.own_firsts(uniform_meet);
         // A branch a thread takes by itself says more of what runs behind it.
-        for _ in 0..4 {
-            if !self.drop_meetings() {
+        let rounds = if uniform_meet { 16 } else { 4 };
+        for _ in 0..rounds {
+            if !self.drop_meetings(uniform_meet) {
                 break;
             }
         }
         self.meet_once();
+        if pingpong {
+            self.meet_pingpong();
+        }
     }
 
     /// Gives a lane its own value where it reads the first lane's of one that every lane which reads it holds alike
@@ -92,7 +107,7 @@ impl Module {
     /// things are asked: that the lanes with the bit hold the same, and that no lane without it reads the result for
     /// good ([`Need::needs`], of the module with the hand-over gone). All that can be are taken first, then those put
     /// back whose result is read elsewhere, until none is: the more hand-overs there are, the more is read.
-    fn own_firsts(&mut self) -> bool {
+    fn own_firsts(&mut self, uniform_meet: bool) -> bool {
         let firsts: Vec<(usize, First)> =
             self.meetings.iter().enumerate().filter_map(|(k, met)| Some((k, met.first?))).collect();
         if firsts.is_empty() || self.blocks.is_empty() {
@@ -100,6 +115,12 @@ impl Module {
         }
         let effects = self.effects();
         let tree = self.dominator_tree();
+        let reached = self.reached();
+        let (uniform_val, divergent_exec) = if uniform_meet {
+            self.group_uniform(&effects, &tree, &reached, true)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let mut taken: Vec<(usize, u32, First, Op)> = Vec::new();
         {
             let by_address = self.stores_by_address(&effects);
@@ -109,8 +130,21 @@ impl Module {
             for (k, first) in firsts {
                 let V::Inst(i) = first.value else { continue };
                 let at = same.n.at[i as usize];
+                if at == usize::MAX {
+                    continue;
+                }
+                if uniform_meet
+                    && !divergent_exec[at]
+                    && match first.own {
+                        V::Inst(x) => uniform_val[x as usize],
+                        _ => true,
+                    }
+                {
+                    taken.push((k, i, first, self.insts[i as usize].op.clone()));
+                    continue;
+                }
                 let bit = same.n.logic.lit(self, first.bit);
-                if at == usize::MAX || bit == super::logic::NO_BIT {
+                if bit == super::logic::NO_BIT {
                     continue;
                 }
                 let mut given = same.n.logic.terms(bit);
@@ -181,13 +215,44 @@ impl Module {
     }
 
     /// Leaves out the meetings nothing needs. Returns whether there were any.
-    fn drop_meetings(&mut self) -> bool {
+    fn drop_meetings(&mut self, uniform_meet: bool) -> bool {
         if self.meetings.is_empty() || self.blocks.is_empty() {
             return false;
         }
         let effects = self.effects();
         let tree = self.dominator_tree();
         let reached = self.reached();
+        // With `MEET_UNIFORM`: any lockstep branch whose per-thread condition
+        // `s.own` is already proven group-uniform across every thread of the
+        // group evaluates identically to `s.group` without divergence, so it
+        // needs no diamond (`sides`) check and does not trip `needs_all`.
+        let mut uniform_skips: Vec<(usize, V)> = Vec::new();
+        if uniform_meet {
+            let (uniform_val, divergent_exec) = self.group_uniform(&effects, &tree, &reached, false);
+            for s in self.meetings.iter().filter_map(|met| met.skip) {
+                if !reached[s.block] || divergent_exec[s.block] {
+                    continue;
+                }
+                let Some(Term::CondBr(c, ..)) = self.blocks[s.block].term else {
+                    continue;
+                };
+                if c != s.group {
+                    continue;
+                }
+                let own_uniform = match s.own {
+                    V::Inst(x) => uniform_val[x as usize],
+                    _ => true,
+                };
+                if own_uniform {
+                    uniform_skips.push((s.block, s.own));
+                }
+            }
+            for &(b, own) in &uniform_skips {
+                if let Some(Term::CondBr(c, ..)) = &mut self.blocks[b].term {
+                    *c = own;
+                }
+            }
+        }
         let mut of = HashMap::new();
         for (k, met) in self.meetings.iter().enumerate() {
             for &i in met.stores.iter().chain(&met.barriers).chain(&met.loads) {
@@ -236,7 +301,7 @@ impl Module {
             live.mark(group);
         }
         let needed = live.needed;
-        if alone.is_empty() && needed.iter().all(|n| *n) {
+        if uniform_skips.is_empty() && alone.is_empty() && needed.iter().all(|n| *n) {
             return false;
         }
         for (b, (own, ..)) in alone {
@@ -392,6 +457,275 @@ impl Module {
             met.barriers.retain(|i| !gone.contains(i));
         }
         !gone.is_empty()
+    }
+
+    /// Eliminates the second barrier (`barriers[1]`) of self-exposed loop meetings
+    /// by double-buffering each meeting's group-shared slots on a 1-bit per-block
+    /// execution parity (`parity ^= 1` each time the block executes).
+    ///
+    /// Exact: every thread of the group executes a meeting's block `b` the exact
+    /// same number of times `k = 0, 1, 2, ...` (synchronized by `barriers[0]`), so
+    /// every thread holds the same bank `k & 1`. Execution `k + 1` stores into
+    /// bank `(k + 1) & 1` (disjoint from execution `k`'s loads), and execution
+    /// `k + 2` cannot store into bank `k & 1` until all threads pass `barriers[0]`
+    /// of execution `k + 1` (after execution `k`'s loads completed).
+    fn meet_pingpong(&mut self) -> usize {
+        if self.meetings.is_empty() || self.blocks.is_empty() {
+            return 0;
+        }
+        let tree = self.dominator_tree();
+        let n = self.blocks.len();
+        if !tree.preds[0].is_empty() {
+            return 0;
+        }
+        let mut reached = vec![false; n];
+        for &b in &tree.order {
+            reached[b] = true;
+        }
+        let mut idom = vec![usize::MAX; n];
+        idom[0] = 0;
+        for (p, children) in tree.children.iter().enumerate() {
+            for &c in children {
+                idom[c] = p;
+            }
+        }
+        // Dominance frontier per reached block.
+        let mut df: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for &b in &tree.order {
+            if tree.preds[b].len() < 2 {
+                continue;
+            }
+            for &p in &tree.preds[b] {
+                let mut runner = p;
+                while runner != usize::MAX && runner != idom[b] {
+                    if !df[runner].contains(&b) {
+                        df[runner].push(b);
+                    }
+                    if runner == 0 {
+                        break;
+                    }
+                    runner = idom[runner];
+                }
+            }
+        }
+
+        // Map each instruction to its block and body position.
+        let mut at: HashMap<u32, (usize, usize)> = HashMap::new();
+        for &b in &tree.order {
+            for (pos, &i) in self.blocks[b].body.iter().enumerate() {
+                at.insert(i, (b, pos));
+            }
+        }
+
+        let mut used_bytes: u32 = self.globals.iter().filter(|g| g.space == 3).map(|g| self.bytes(g.ty)).sum();
+        let i32t = self.int(32);
+        let zero = self.i32(0);
+        let one = self.i32(1);
+
+        // Cache per-block execution parity `(parity_here, next_parity)` so multiple
+        // double-buffered meetings in the same block share one 1-bit parity SSA value.
+        let mut block_parity: HashMap<usize, V> = HashMap::new();
+        let mut gone = 0usize;
+
+        for mi in 0..self.meetings.len() {
+            if self.meetings[mi].barriers.len() != 2
+                || self.meetings[mi].stores.is_empty()
+                || self.meetings[mi].loads.is_empty()
+            {
+                continue;
+            }
+            let b0 = self.meetings[mi].barriers[0];
+            let b1 = self.meetings[mi].barriers[1];
+            if !self.waits(b0) || !self.waits(b1) {
+                continue;
+            }
+            let (Some(&(blk, p_b0)), Some(&(blk2, p_b1))) = (at.get(&b0), at.get(&b1)) else {
+                continue;
+            };
+            if blk != blk2 || p_b0 >= p_b1 {
+                continue;
+            }
+            let stores = self.meetings[mi].stores.clone();
+            let loads = self.meetings[mi].loads.clone();
+            let all_in_blk = stores.iter().all(|i| at.get(i).is_some_and(|&(b, p)| b == blk && p < p_b0))
+                && loads.iter().all(|i| at.get(i).is_some_and(|&(b, p)| b == blk && p > p_b0 && p < p_b1));
+            if !all_in_blk {
+                continue;
+            }
+
+            // Inspect every store/load GEP: must all index one `[W x i32]` addrspace(3) global.
+            let mut global_id: Option<u32> = None;
+            let mut accesses: Vec<(u32, V, Ty)> = Vec::new(); // (store/load inst, idx V, ptr Ty)
+            let mut ok = true;
+            for &acc in stores.iter().chain(&loads) {
+                let ptr_v = match self.insts[acc as usize].op {
+                    Op::Store(p, _) | Op::Load(p) => p,
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                };
+                let V::Inst(gep_id) = ptr_v else {
+                    ok = false;
+                    break;
+                };
+                let ptr_ty = self.insts[gep_id as usize].ty;
+                if let Op::Gep(_, V::Global(g), ref idxs) = self.insts[gep_id as usize].op
+                    && idxs.len() == 2
+                    && self.int_value(idxs[0]) == Some(0)
+                    && self.type_of(idxs[1]) == i32t
+                    && self.globals[g as usize].space == 3
+                {
+                    if let Some(prev) = global_id {
+                        if prev != g {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        global_id = Some(g);
+                    }
+                    accesses.push((acc, idxs[1], ptr_ty));
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            let Some(g) = global_id else { continue };
+            if !ok {
+                continue;
+            }
+            let (old_name, arr_ty) = (self.globals[g as usize].name.clone(), self.globals[g as usize].ty);
+            let TypeDef::Array(w, elem_ty) = self.types[arr_ty.0 as usize] else {
+                continue;
+            };
+            let Some(w2) = w.checked_mul(2) else {
+                continue;
+            };
+            if w == 0 {
+                continue;
+            }
+            let new_bytes = self.bytes(arr_ty).saturating_mul(2);
+            let after_bytes = used_bytes.saturating_add(new_bytes);
+            if after_bytes > SHARED_BYTES || tgsm_occupancy_tier(after_bytes) < tgsm_occupancy_tier(used_bytes) {
+                continue;
+            }
+
+            // Obtain or construct the 1-bit execution parity SSA value for block `blk`.
+            let parity_here = if let Some(&p) = block_parity.get(&blk) {
+                p
+            } else {
+                // Iterated dominance frontier of `{blk}`.
+                let mut idf: HashSet<usize> = HashSet::new();
+                let mut work = vec![blk];
+                while let Some(x) = work.pop() {
+                    for &y in &df[x] {
+                        if idf.insert(y) {
+                            work.push(y);
+                        }
+                    }
+                }
+                if idf.contains(&0) {
+                    continue;
+                }
+                let mut idf_phi: HashMap<usize, V> = HashMap::new();
+                for &j in &idf {
+                    let phi = self.phi(j, i32t);
+                    idf_phi.insert(j, phi);
+                }
+                let mut cur_out = vec![zero; n];
+                let mut parity_val = zero;
+                let mut next_parity_id = 0u32;
+                for &x in &tree.order {
+                    let cur_in = if x == 0 {
+                        zero
+                    } else if let Some(&phi) = idf_phi.get(&x) {
+                        phi
+                    } else {
+                        cur_out[idom[x]]
+                    };
+                    if x == blk {
+                        parity_val = cur_in;
+                        next_parity_id = self.insts.len() as u32;
+                        self.insts.push(super::super::Inst {
+                            ty: i32t,
+                            op: super::super::Op::Bin(super::super::Bin::Xor, cur_in, one),
+                        });
+                        cur_out[x] = V::Inst(next_parity_id);
+                    } else {
+                        cur_out[x] = cur_in;
+                    }
+                }
+                for (&j, &phi) in &idf_phi {
+                    let incoming: Vec<(V, usize)> = tree.preds[j].iter().map(|&p| (cur_out[p], p)).collect();
+                    self.set_phi(phi, incoming);
+                }
+                // Insert `next_parity` at the end of `blk` (dominates all successors of `blk`).
+                self.blocks[blk].body.push(next_parity_id);
+                block_parity.insert(blk, parity_val);
+                parity_val
+            };
+
+            // Create dedicated double-sized LDS array `[2*W x elem_ty]`.
+            used_bytes += new_bytes;
+            let arr2_ty = self.array(w2, elem_ty);
+            let arr2 = self.global(&format!("{old_name}.pp{mi}"), arr2_ty, 3);
+
+            // Compute `bank_off = parity_here * W` right before the first store of `mi`.
+            let bank_off_id = self.insts.len() as u32;
+            let bank_op = if w.is_power_of_two() {
+                let sh = self.i32(w.trailing_zeros());
+                super::super::Op::Bin(super::super::Bin::Shl, parity_here, sh)
+            } else {
+                let wk = self.i32(w);
+                super::super::Op::Bin(super::super::Bin::Mul, parity_here, wk)
+            };
+            self.insts.push(super::super::Inst { ty: i32t, op: bank_op });
+            let bank_off = V::Inst(bank_off_id);
+
+            // For each store/load of `mi`, prepare `idx2 = idx + bank_off` and `gep2`
+            // right before that access, and rewrite its pointer operand.
+            let first_store = *stores.iter().min_by_key(|i| at[i].1).expect("non-empty stores");
+            let mut prefix: HashMap<u32, Vec<u32>> = HashMap::new();
+            prefix.entry(first_store).or_default().push(bank_off_id);
+            for (acc, idx, ptr_ty) in accesses {
+                let idx2_id = self.insts.len() as u32;
+                self.insts.push(super::super::Inst {
+                    ty: i32t,
+                    op: super::super::Op::Bin(super::super::Bin::Add, idx, bank_off),
+                });
+                let gep2_id = self.insts.len() as u32;
+                self.insts.push(super::super::Inst {
+                    ty: ptr_ty,
+                    op: Op::Gep(arr2_ty, arr2, vec![zero, V::Inst(idx2_id)]),
+                });
+                prefix.entry(acc).or_default().extend([idx2_id, gep2_id]);
+                match &mut self.insts[acc as usize].op {
+                    Op::Store(p, _) | Op::Load(p) => *p = V::Inst(gep2_id),
+                    _ => unreachable!(),
+                }
+            }
+
+            // Rebuild `blk`'s body: splice new index/gep instructions and drop `b1`!
+            let old_body = std::mem::take(&mut self.blocks[blk].body);
+            let mut new_body = Vec::with_capacity(old_body.len() + prefix.len() * 2);
+            for inst_id in old_body {
+                if inst_id == b1 {
+                    continue;
+                }
+                if let Some(ins) = prefix.remove(&inst_id) {
+                    new_body.extend(ins);
+                }
+                new_body.push(inst_id);
+            }
+            self.blocks[blk].body = new_body;
+            // Refresh `at` for `blk` so subsequent meetings in the same block see current positions.
+            for (pos, &inst_id) in self.blocks[blk].body.iter().enumerate() {
+                at.insert(inst_id, (blk, pos));
+            }
+            self.meetings[mi].barriers.pop();
+            gone += 1;
+        }
+        gone
     }
 
     /// Whether the group meets at instruction `i`: a barrier that syncs its threads and fences group-shared memory.

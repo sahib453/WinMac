@@ -196,24 +196,7 @@ impl Same<'_, '_> {
 
     /// Whether the program can only read through handle `h`, and nothing it stores by address is seen there.
     fn read_only(&self, h: V) -> bool {
-        let m: &Module = self.n.m;
-        let V::Inst(i) = h else { return false };
-        let Op::Call(f, args) = &m.insts[i as usize].op else {
-            return false;
-        };
-        if m.funcs[*f as usize].name != "dx.op.annotateHandle" {
-            return false;
-        }
-        let Some(&V::Const(k)) = args.get(2) else { return false };
-        let Const::Aggregate(fields) = &m.consts[k as usize].1 else {
-            return false;
-        };
-        // The properties' first dword: bit 12 is a view to write through.
-        let uav = match fields.first().map(|&k| &m.consts[k as usize].1) {
-            Some(Const::Int(p)) => p & 0x1000 != 0,
-            _ => true,
-        };
-        !uav && !(self.by_address && m.by_address(args[1]))
+        self.n.m.is_readonly_handle(h, self.by_address)
     }
 }
 
@@ -242,5 +225,326 @@ impl Module {
             });
         }
         false
+    }
+
+    /// Whether handle `h` is read-only (non-UAV `annotateHandle`) and cannot see
+    /// any store-by-address write.
+    pub(super) fn is_readonly_handle(&self, h: V, by_address: bool) -> bool {
+        let V::Inst(i) = h else { return false };
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return false;
+        };
+        if self.funcs[*f as usize].name != "dx.op.annotateHandle" {
+            return false;
+        }
+        let Some(&V::Const(k)) = args.get(2) else { return false };
+        let Const::Aggregate(fields) = &self.consts[k as usize].1 else {
+            return false;
+        };
+        let uav = match fields.first().map(|&k| &self.consts[k as usize].1) {
+            Some(Const::Int(p)) => p & 0x1000 != 0,
+            _ => true,
+        };
+        !uav && !(by_address && self.by_address(args[1]))
+    }
+
+    /// Optimistic fixed-point group-uniformity & sync-divergence analysis
+    /// (`MEET_UNIFORM`).
+    ///
+    /// Returns `(uniform_inst, divergent_exec)`:
+    /// - `uniform_inst[i]` is `true` only when every thread of the group (or
+    ///   console wave when `wave_scope == true`) provably computes the exact
+    ///   same value for instruction `i`, including across loops whose exit and
+    ///   internal controlling branches are uniform or lockstep.
+    /// - `divergent_exec[b]` is `true` if some non-uniform branch can cause a
+    ///   subset of threads to execute `b` without the others.
+    pub(super) fn group_uniform(
+        &self,
+        effects: &[Effect],
+        tree: &Tree,
+        reached: &[bool],
+        wave_scope: bool,
+    ) -> (Vec<bool>, Vec<bool>) {
+        let n_blocks = self.blocks.len();
+        let n_insts = self.insts.len();
+        let by_address = self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]).flat_map(|(_, blk)| &blk.body).any(|&i| {
+            match &self.insts[i as usize].op {
+                Op::Call(f, args) => effects[*f as usize] == Effect::Writes && args.len() > 1 && self.by_address(args[1]),
+                _ => false,
+            }
+        });
+        let allow_wave = wave_scope || self.one_wave;
+        let slots: HashSet<u32> = (self.meetings.iter())
+            .filter(|met| allow_wave || met.skip.is_some())
+            .flat_map(|met| met.loads.iter().copied())
+            .collect();
+        let lane_reads: HashMap<u32, V> = if allow_wave {
+            self.lane_reads
+                .iter()
+                .filter_map(|&(val, lane)| match val {
+                    V::Inst(i) => Some((i, lane)),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
+        // Compute immediate post-dominators over reached blocks with virtual exit `n_blocks`.
+        let ipdom = self.post_dominators(tree, reached);
+        let vexit = n_blocks;
+
+        // Precompute the base uniformity of every non-Phi instruction (independent of operands).
+        let mut base_uniform = vec![false; n_insts];
+        for &b in &tree.order {
+            for &p in &self.blocks[b].phis {
+                base_uniform[p as usize] = true;
+            }
+            for &i in &self.blocks[b].body {
+                base_uniform[i as usize] = match &self.insts[i as usize].op {
+                    Op::Bin(..) | Op::Cmp(..) | Op::Cast(..) | Op::Extract(..) | Op::Gep(..) | Op::Select(..) => true,
+                    Op::Load(_) => slots.contains(&i) || lane_reads.contains_key(&i),
+                    Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => false,
+                    Op::Call(f, args) => {
+                        let name = &self.funcs[*f as usize].name;
+                        let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                        let kind = name.split('.').next().unwrap_or(name);
+                        match effects[*f as usize] {
+                            Effect::Lanes | Effect::Writes => false,
+                            Effect::Pure | Effect::Reads => match kind {
+                                "groupId" | "createHandleFromBinding" | "createHandleFromHeap" | "annotateHandle" => true,
+                                "cbufferLoad" | "cbufferLoadLegacy" => true,
+                                "rawBufferLoad" | "bufferLoad" | "textureLoad" | "sampleLevel" | "getDimensions" => {
+                                    args.get(1).is_some_and(|&h| self.is_readonly_handle(h, by_address))
+                                }
+                                _ => {
+                                    arithmetic(name)
+                                        && !args.first().and_then(|&k| self.int_k(k)).is_none_or(|(_, k)| (83..=86).contains(&k))
+                                }
+                            },
+                        }
+                    }
+                    Op::Phi(_) => true,
+                };
+            }
+        }
+
+        // Optimistic fixed point: start with `uniform = base_uniform`, propagate
+        // divergence through operands and through divergent-branch control regions.
+        let mut uniform = base_uniform;
+        let mut divergent_exec = vec![false; n_blocks];
+        let mut divergent_phi = vec![false; n_blocks];
+        let mut branch_divergent = vec![false; n_blocks];
+
+        let is_u = |uniform: &[bool], v: V| match v {
+            V::Inst(x) => uniform[x as usize],
+            _ => true,
+        };
+
+        loop {
+            let mut changed = false;
+            // 1) Check every conditional branch: if its condition is non-uniform,
+            //    mark its sync-divergent region `(b, ipdom[b])` and join `ipdom[b]`.
+            for &b in &tree.order {
+                if branch_divergent[b] {
+                    continue;
+                }
+                let Some(Term::CondBr(c, t, f)) = self.blocks[b].term else {
+                    continue;
+                };
+                if t == f || is_u(&uniform, c) {
+                    continue;
+                }
+                branch_divergent[b] = true;
+                changed = true;
+                let stop = ipdom[b];
+                if stop < vexit {
+                    divergent_phi[stop] = true;
+                }
+                // Walk every block reachable from `t` or `f` without passing through `stop`.
+                let mut seen = HashSet::new();
+                let mut stk = vec![t, f];
+                while let Some(x) = stk.pop() {
+                    if x == stop || !reached[x] || !seen.insert(x) {
+                        continue;
+                    }
+                    divergent_exec[x] = true;
+                    if tree.preds[x].len() >= 2 {
+                        divergent_phi[x] = true;
+                    }
+                    for &s in successors(self.blocks[x].term).iter() {
+                        stk.push(s);
+                    }
+                }
+            }
+
+            // 2) Propagate non-uniformity through instructions and phis.
+            for &b in &tree.order {
+                for &p in &self.blocks[b].phis {
+                    if !uniform[p as usize] {
+                        continue;
+                    }
+                    let Op::Phi(incoming) = &self.insts[p as usize].op else {
+                        continue;
+                    };
+                    let mut first_val: Option<V> = None;
+                    let mut all_same = true;
+                    let mut all_u = true;
+                    for &(v, from) in incoming {
+                        if !reached[from] {
+                            continue;
+                        }
+                        if v != V::Inst(p) {
+                            match first_val {
+                                None => first_val = Some(v),
+                                Some(f) if f != v => all_same = false,
+                                _ => {}
+                            }
+                            if !is_u(&uniform, v) {
+                                all_u = false;
+                            }
+                        }
+                    }
+                    if !all_u || (divergent_phi[b] && !all_same) {
+                        uniform[p as usize] = false;
+                        changed = true;
+                    }
+                }
+                for &i in &self.blocks[b].body {
+                    if !uniform[i as usize] {
+                        continue;
+                    }
+                    let ok = match &self.insts[i as usize].op {
+                        Op::Load(_) => {
+                            if slots.contains(&i) {
+                                true
+                            } else if let Some(&lane) = lane_reads.get(&i) {
+                                is_u(&uniform, lane)
+                            } else {
+                                false
+                            }
+                        }
+                        op => {
+                            let mut all_u = true;
+                            super::super::for_each_operand(op, |v| {
+                                if !is_u(&uniform, v) {
+                                    all_u = false;
+                                }
+                            });
+                            all_u
+                        }
+                    };
+                    if !ok {
+                        uniform[i as usize] = false;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        (uniform, divergent_exec)
+    }
+
+    /// Immediate post-dominator per reached block (`n_blocks` = virtual exit).
+    /// Blocks in bottom SCCs (no path to `Ret`) are connected to virtual exit so
+    /// every reached block has a well-defined post-dominator.
+    fn post_dominators(&self, tree: &Tree, reached: &[bool]) -> Vec<usize> {
+        let n = self.blocks.len();
+        let vexit = n;
+        let mut rsuccs: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+        let mut rpreds: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+        for &b in &tree.order {
+            let succs = successors(self.blocks[b].term);
+            if succs.is_empty() {
+                rsuccs[vexit].push(b);
+                rpreds[b].push(vexit);
+            } else {
+                for &s in succs.iter() {
+                    if reached[s] {
+                        rsuccs[s].push(b);
+                        rpreds[b].push(s);
+                    }
+                }
+            }
+        }
+        // Reverse-postorder from `vexit` on reversed graph; connect any unvisited
+        // reached block (endless loop) directly to `vexit` conservatively.
+        let mut vis = vec![false; n + 1];
+        let mut post = Vec::new();
+        let dfs_from = |start: usize, rsuccs: &[Vec<usize>], vis: &mut [bool], post: &mut Vec<usize>| {
+            let mut stk = vec![(start, 0usize)];
+            vis[start] = true;
+            while let Some(top) = stk.last_mut() {
+                let (u, k) = *top;
+                top.1 += 1;
+                if let Some(&w) = rsuccs[u].get(k) {
+                    if !vis[w] {
+                        vis[w] = true;
+                        stk.push((w, 0));
+                    }
+                } else {
+                    post.push(u);
+                    stk.pop();
+                }
+            }
+        };
+        dfs_from(vexit, &rsuccs, &mut vis, &mut post);
+        // Any reached block with no path to `Ret` (endless loop) is connected
+        // directly to `vexit` so its post-dominator is conservatively `vexit`,
+        // then we recompute RPO from `vexit` so `vexit` stays at `post[0]`.
+        let unreached_exit: Vec<usize> = tree.order.iter().rev().copied().filter(|&b| !vis[b]).collect();
+        if !unreached_exit.is_empty() {
+            for &b in &unreached_exit {
+                rsuccs[vexit].push(b);
+                rpreds[b].push(vexit);
+            }
+            vis.fill(false);
+            post.clear();
+            dfs_from(vexit, &rsuccs, &mut vis, &mut post);
+        }
+        post.reverse();
+        let mut num = vec![usize::MAX; n + 1];
+        for (k, &b) in post.iter().enumerate() {
+            num[b] = k;
+        }
+        let mut ipdom = vec![usize::MAX; n + 1];
+        ipdom[vexit] = vexit;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in &post {
+                if b == vexit {
+                    continue;
+                }
+                let mut new = usize::MAX;
+                for &p in &rpreds[b] {
+                    if ipdom[p] == usize::MAX {
+                        continue;
+                    }
+                    if new == usize::MAX {
+                        new = p;
+                        continue;
+                    }
+                    let (mut x, mut y) = (p, new);
+                    while x != y {
+                        while num[x] > num[y] {
+                            x = ipdom[x];
+                        }
+                        while num[y] > num[x] {
+                            y = ipdom[y];
+                        }
+                    }
+                    new = x;
+                }
+                if ipdom[b] != new {
+                    ipdom[b] = new;
+                    changed = true;
+                }
+            }
+        }
+        ipdom.truncate(n);
+        ipdom
     }
 }

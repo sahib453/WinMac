@@ -101,6 +101,12 @@ pub const OWN_LIGHTS_ALL: u32 = 1 << 25;
 /// Integers whose bits nothing reads, and checks the ranges of values settle ([`bits`]). Only where asked for
 /// (`WINMAC_SHADER_BITS=1`).
 pub const BITS: u32 = 1 << 26;
+/// Eliminate group-uniform lockstep branch barriers (including across uniform loops) via fixed-point
+/// uniformity and sync-divergence analysis (`WINMAC_MEET_UNIFORM=1`, off by default). Exact.
+pub const MEET_UNIFORM: u32 = 1 << 30;
+/// Eliminate second barriers of self-exposed loop hand-overs via 1-bit parity ping-pong LDS
+/// double-buffering (`WINMAC_MEET_PINGPONG=1`, off by default). Exact.
+pub const MEET_PINGPONG: u32 = 1 << 23;
 /// Not a pass: a cube lookup whose face, s and t the program works out of one direction is given that direction
 /// (`Lower::cube_source`, `WINMAC_CUBE_DIRECT=1`). Here because the translation's key has these bits.
 pub const CUBE_DIRECT: u32 = 1 << 27;
@@ -113,7 +119,7 @@ pub const SLOT_NULLS: u32 = 1 << 22;
 /// The bits that are not passes.
 pub const LOWERING: u32 = CUBE_DIRECT | TYPED_ONE | SLOT_NULLS;
 /// Passes with a switch of their own, not part of [`ALL`].
-pub const ASKED: u32 = OWN_LIGHTS | OWN_LIGHTS_ALL | BITS;
+pub const ASKED: u32 = OWN_LIGHTS | OWN_LIGHTS_ALL | BITS | MEET_UNIFORM | MEET_PINGPONG;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | TABLES | NEED | MEET | LANES | ASKED;
 /// The passes a program gets when none are named: every pass but [`ASKED`], [`LANES`], which no Mac has measured, and
@@ -262,8 +268,8 @@ impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
         // First: what the lowering noted of its hand-overs names values as it made them.
-        if passes & MEET != 0 {
-            self.meet();
+        if passes & (MEET | MEET_UNIFORM | MEET_PINGPONG) != 0 {
+            self.meet(passes & MEET_UNIFORM != 0, passes & MEET_PINGPONG != 0);
         }
         self.clean(passes);
         if passes & OWN_LIGHTS != 0 && self.own_lights(passes & OWN_LIGHTS_ALL != 0) != 0 {

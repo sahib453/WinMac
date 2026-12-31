@@ -1449,6 +1449,16 @@ pub(crate) fn shader_clean() -> u32 {
         if std::env::var("WINMAC_TYPED_ONE").is_ok_and(|v| v.trim() == "1") {
             passes |= winmac_shader::emit::clean::TYPED_ONE;
         }
+        // `WINMAC_MEET_UNIFORM=1` (off unless set): drops lockstep branch barriers whose per-thread condition is
+        // already proven group-uniform across every thread of the group (including inside uniform loops). Exact.
+        if std::env::var("WINMAC_MEET_UNIFORM").is_ok_and(|v| v.trim() == "1") {
+            passes |= winmac_shader::emit::clean::MEET_UNIFORM;
+        }
+        // `WINMAC_MEET_PINGPONG=1` (off unless set): drops the post-load barrier of self-exposed loop hand-overs
+        // by double-buffering their group-shared slots on a 1-bit per-block execution parity. Exact.
+        if std::env::var("WINMAC_MEET_PINGPONG").is_ok_and(|v| v.trim() == "1") {
+            passes |= winmac_shader::emit::clean::MEET_PINGPONG;
+        }
         // `WINMAC_SLOT_NULLS=1` (off unless set; needs `WINMAC_METAL_BOUNDS=0`): a raw or structured shader view at a
         // computed heap index is read without asking whether the slot holds a buffer view: if not, the slot has the null
         // view's address (a ray-tracing structure's has its header's). Unordered views are still asked for.
