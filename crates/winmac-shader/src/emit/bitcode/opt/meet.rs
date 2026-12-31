@@ -36,6 +36,17 @@ use super::{Effect, Tree};
 /// D3D12's limit on a compute shader's group-shared memory, in bytes.
 const SHARED_BYTES: u32 = 32768;
 
+/// Threadgroups per core permitted by Apple Silicon's 32 KiB threadgroup memory
+/// ceiling, capped at 8 (below 4 KiB, registers/threads bound occupancy first).
+fn tgsm_occupancy_tier(bytes: u32) -> u32 {
+    const MAX_TG_TIER: u32 = 8;
+    if bytes == 0 {
+        MAX_TG_TIER
+    } else {
+        (SHARED_BYTES / bytes).min(MAX_TG_TIER)
+    }
+}
+
 /// What something with an effect, or a branch, needs.
 struct Live<'a> {
     m: &'a Module,
@@ -594,7 +605,8 @@ impl Module {
                 continue;
             }
             let new_bytes = self.bytes(arr_ty).saturating_mul(2);
-            if used_bytes.saturating_add(new_bytes) > SHARED_BYTES {
+            let after_bytes = used_bytes.saturating_add(new_bytes);
+            if after_bytes > SHARED_BYTES || tgsm_occupancy_tier(after_bytes) < tgsm_occupancy_tier(used_bytes) {
                 continue;
             }
 

@@ -751,6 +751,53 @@ fn pingpong_drops_second_loop_barrier() {
     }
 }
 
+/// [`MEET_PINGPONG`] refuses to cross a 32 KiB threadgroup-memory occupancy tier
+/// (e.g., 16 KiB -> >16 KiB, which would halve active threadgroups per core),
+/// while still applying when existing LDS leaves headroom within the same tier.
+#[test]
+fn pingpong_respects_tgsm_occupancy_tier() {
+    let build = |extra_dwords: u32| {
+        let mut k = Kit::new([64, 1, 1]);
+        let i32t = k.m.int(32);
+        let pad_ty = k.m.array(extra_dwords, i32t);
+        let _ = k.m.global("title_lds", pad_ty, 3);
+        let limit = k.m.i32(4);
+        let one = k.m.i32(1);
+        let (head, exit) = (k.m.new_block(), k.m.new_block());
+        let entry = k.b;
+        k.m.terminate(entry, Term::Br(head));
+        let idx = k.m.phi(head, i32t);
+        let acc = k.m.phi(head, i32t);
+        k.b = head;
+        let x = k.m.bin(k.b, Bin::Xor, k.flat, idx);
+        let low = k.m.bin(k.b, Bin::And, x, one);
+        let z0 = k.m.i32(0);
+        let bit = k.m.cmp(k.b, pred::NE, low, z0);
+        let v = k.votes(bit, true);
+        let next_acc = k.m.bin(k.b, Bin::Add, acc, v);
+        let next_idx = k.m.bin(k.b, Bin::Add, idx, one);
+        let more = k.m.cmp(k.b, pred::IULT, next_idx, limit);
+        let latch = k.b;
+        k.m.terminate(latch, Term::CondBr(more, head, exit));
+        let zero = k.m.i32(0);
+        k.m.set_phi(idx, vec![(zero, entry), (next_idx, latch)]);
+        k.m.set_phi(acc, vec![(zero, entry), (next_acc, latch)]);
+        k.b = exit;
+        k.write(0, acc);
+        k
+    };
+    // 16 KiB - 8 B (4094 dwords + 2-dword votes slot = exact 16 KiB, tier = 2):
+    // doubling the slot crosses 16 KiB into tier 1, so ping-pong must skip.
+    let (bars_cliff, _, m_cliff) = build(4094).clean_named(ALL | MEET_PINGPONG, "pingpong 16KiB cliff");
+    super::check::ssa(&m_cliff).expect("valid SSA");
+    assert_eq!(bars_cliff, [2, 2], "must not cross 16 KiB occupancy cliff: {bars_cliff:?}");
+
+    // 12 KiB (3072 dwords, tier = 2 before and after): ping-pong still applies.
+    let (bars_ok, _, m_ok) = build(3072).clean_named(ALL | MEET_PINGPONG, "pingpong 12KiB same tier");
+    super::check::ssa(&m_ok).expect("valid SSA");
+    assert_eq!(bars_ok, [2, 1], "within-tier ping-pong should still drop barrier: {bars_ok:?}");
+}
+
 /// [`MEET_UNIFORM`] negative test: a per-lane divergent loop decision must keep
 /// its lockstep barrier so waves stay synchronized on loop exit.
 #[test]

@@ -26,7 +26,7 @@ use std::collections::HashMap;
 
 use super::super::{Bin, Cast, Const, Inst, Op, Term, Ty, TypeDef, V, for_each_operand, pred};
 use super::group::{Did, Group, differs};
-use super::{Effect, LANES, MEET, Module, Tree, mask, signed};
+use super::{Effect, LANES, MEET, MEET_PINGPONG, MEET_UNIFORM, Module, Tree, mask, signed};
 
 /// The blocks run before [`run`] stops a program (loops whose count comes
 /// from made-up values run long).
@@ -156,13 +156,14 @@ pub(crate) type Event = (String, Vec<u64>);
 pub(crate) fn before(m: &mut Module, passes: u32, size: Option<[u32; 3]>) -> Before {
     note(m, size);
     let (shape, bytes, ssa) = (m.written_shape(), if armed() { m.write().len() } else { 0 }, ssa(m).err());
-    let meets = passes & MEET != 0 && !m.meetings.is_empty();
+    let meet_bits = passes & (MEET | MEET_UNIFORM | MEET_PINGPONG);
+    let meets = meet_bits != 0 && !m.meetings.is_empty();
     // (The smaller groups: one of 1024 threads takes seconds.)
     let own = passes & LANES != 0;
     let size = size.filter(|s| (meets || own) && s.iter().product::<u32>() <= 256);
     let groups = size.map_or(Vec::new(), |s| groups(m, s));
     if meets {
-        m.optimise(MEET);
+        m.optimise(meet_bits);
         m.meetings.clear();
     }
     let runs = SEEDS.iter().map(|&s| run_as(m, s, own)).collect();
