@@ -306,6 +306,44 @@ static u64 now_ns(void)
     return mach_absolute_time() * base.numer / base.denom;
 }
 
+// `WINMAC_METAL_DISPLAY_SYNC=0` turned the layer's display sync off.
+static int display_sync_off;
+// When the frame made in between was done, for the real frame's timer without display sync.
+static _Atomic u64 fg_interp_done_ns;
+// Without display sync, `afterMinimumDuration:` keeps a drawable from the screen, and every `nextDrawable`
+// then waits for its one-second time-out (about 1 fps with frame generation). So the real frame is shown
+// by a timer instead: `after` seconds once the frame made in between was done, whatever the refresh.
+static void fg_note_interp_done(void)
+{
+    atomic_store_explicit(&fg_interp_done_ns, now_ns(), memory_order_release);
+}
+// The timer can fire after a newer frame was shown. So once a frame was made without display sync, every
+// drawable takes a turn when it is encoded and is presented when its GPU work is done, and one whose turn
+// is over is dropped: the picture never goes back.
+static int fg_in_turns; // set on the presenting thread, with the first made frame
+static u64 fg_turns;    // the same thread
+static os_unfair_lock fg_turn_lock = OS_UNFAIR_LOCK_INIT;
+static u64 fg_turn_shown;
+static void fg_present_turn(id<CAMetalDrawable> shown, u64 turn)
+{
+    os_unfair_lock_lock(&fg_turn_lock);
+    if (turn > fg_turn_shown) {
+        fg_turn_shown = turn;
+        [shown present];
+    }
+    os_unfair_lock_unlock(&fg_turn_lock);
+}
+static void fg_present_paced(id<CAMetalDrawable> shown, double after, u64 turn)
+{
+    u64 made = atomic_load_explicit(&fg_interp_done_ns, memory_order_acquire), now = now_ns();
+    u64 due = made + (u64)(after * 1e9);
+    if (made && due > now && due - now < 50000000ull)
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(due - now)),
+                       dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{ fg_present_turn(shown, turn); });
+    else
+        fg_present_turn(shown, turn);
+}
+
 #define SAY(field, ...) snprintf(field, sizeof(field), __VA_ARGS__)
 #define OBJ(handle) ((__bridge id)(void *)(uintptr_t)(handle))
 
@@ -2369,8 +2407,9 @@ static NTSTATUS present(void *p)
                        && atomic_load_explicit(&fg_prev_ready, memory_order_acquire));
         u64 before_fg = pace_on() ? now_ns() : 0;
         // Three pictures a frame are drawn into textures, and a thread of their own takes the drawables (fg-triple.h).
+        // Its times are steps of the display, so without display sync one picture is made, as with a factor of 2.
         BOOL triple = fg3_on() && mfx_fg_enabled && mfx_fg_ok && mfx_fg_mtl4_ok && a->texture && fg_project_enabled && fg_settle_mode() == 1
-            && mtl4_cmd_active() && mtl4_fx_enabled() && !replay_request(a->frame) && !frame_levels_on();
+            && mtl4_cmd_active() && mtl4_fx_enabled() && !replay_request(a->frame) && !frame_levels_on() && !display_sync_off;
         if (!triple) fg3_drain();
         int set3 = triple ? fg3_take() : -1;
         if (triple && set3 < 0) { triple = NO; fg3_drain(); }
@@ -2808,7 +2847,16 @@ static NTSTATUS present(void *p)
                                                                reset_fg || !was_slow);
                                 }
                                 if (before_fg) pace_display(drawable_interp, a->frame, 1);
-                                [cb_interp presentDrawable:drawable_interp];
+                                if (display_sync_off) {
+                                    id<CAMetalDrawable> made = drawable_interp;
+                                    fg_in_turns = 1;
+                                    const u64 turn = ++fg_turns;
+                                    [cb_interp addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                                        (void)done;
+                                        fg_note_interp_done();
+                                        fg_present_turn(made, turn);
+                                    }];
+                                } else [cb_interp presentDrawable:drawable_interp];
                                 commit_timed(cb_interp);
                                 fg_note_shown();
 
@@ -2971,8 +3019,18 @@ static NTSTATUS present(void *p)
             os_unfair_lock_unlock(&spacing_lock);
         }
         if (before_fg) pace_display(drawable, a->frame, 0);
-        if (fg_paced_real) [commands presentDrawable:drawable afterMinimumDuration:fg_pace_dt];
-        else [commands presentDrawable:drawable];
+        if (fg_paced_real && !display_sync_off) [commands presentDrawable:drawable afterMinimumDuration:fg_pace_dt];
+        else if (fg_in_turns) {
+            id<CAMetalDrawable> shown = drawable;
+            const BOOL paced = fg_paced_real;
+            const double after = fg_pace_dt;
+            const u64 turn = ++fg_turns;
+            [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                (void)done;
+                if (paced) fg_present_paced(shown, after, turn);
+                else fg_present_turn(shown, turn);
+            }];
+        } else [commands presentDrawable:drawable];
         mtl4_sync_from_m3(commands);
         commit_timed(commands);
         if (lv_frame) cap_present(lv_next - 1);

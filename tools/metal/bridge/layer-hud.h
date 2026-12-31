@@ -78,7 +78,7 @@ static NTSTATUS make_layer(void *p)
                 // `WINMAC_METAL_DISPLAY_SYNC=0` presents without waiting for the display's refresh,
                 // lifting the cap at the display rate (tearing possible). Default: on, as before.
                 const char *ds = getenv("WINMAC_METAL_DISPLAY_SYNC");
-                if (ds && strcmp(ds, "0") == 0) layer.displaySyncEnabled = NO;
+                if (ds && strcmp(ds, "0") == 0) { layer.displaySyncEnabled = NO; display_sync_off = 1; }
                 NSView *metal = (__bridge NSView *)metal_view;
                 if ([metal isKindOfClass:[NSView class]]) install_left_title(metal.window);
 #if defined(__aarch64__)
