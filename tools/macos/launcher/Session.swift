@@ -245,8 +245,16 @@ final class Session: ObservableObject {
     }
 
     /// For the Wine that plays. While the native one is chosen but not there, that is the engine's.
-    var fsrInstalled: Bool { Settings.fsrInstalled(root: root, arm64: settings.wineArm64 && arm64Installed) }
-    var fsrReducedGrid: Bool { Settings.fsrReducedGrid(root: root) }
+    private var fsrArm64: Bool { settings.wineArm64 && arm64Installed }
+    var fsrModes: Set<String> {
+        let runtime = settings.extra["WINMAC_FSR4_ROOT"] ?? ProcessInfo.processInfo.environment["WINMAC_FSR4_ROOT"]
+        return Settings.fsrModes(root: root, arm64: fsrArm64, override: runtime)
+    }
+    var fsrReducedGrid: Bool { Settings.fsrReducedGrid(root: root, runtime: Settings.fsrRuntime(root: root, arm64: fsrArm64)) }
+    var upscalerHint: String {
+        let modes = fsrModes
+        return settings.upscalerHint(fsrInstalled: !modes.isEmpty, available: settings.fsrMode.map(modes.contains) ?? true)
+    }
 
     /// The optional FSR 4 upscaler, from the Setup page. Its log is kept in bench-logs like setup's.
     func installFSR() {

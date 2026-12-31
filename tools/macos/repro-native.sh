@@ -35,6 +35,37 @@ fsr_build() {
     WINMAC_BRIDGE_ARCH=$arch WINMAC_FSR4_ROOT="$root" WINMAC_BUILD_FSR4=1 \
         sh "$REPO/tools/macos/metal-bridge.sh" "$REPO/target/$fsr_dir" "$cc" >&2
 }
+# Check the entire record before selecting a managed bridge. Never inherit another architecture's results.
+fsr_validated() {
+    local bridge=$1 arch=$2 root=$3 wanted=$4 record="$1/validated-modes"
+    local header line mode actual expected seen="" found=0
+    [[ -s $record && $root = /* && -d $root/build && ! $fsr_dll -nt $record && ! $fsr_so -nt $record ]] || return 1
+    [[ $(cat "$bridge/fsr4-root") = "$root" ]] || return 1
+    . "$REPO/tools/macos/fsr4/validation.sh" || return 1
+    header=$(fsr_header "$bridge" "$arch" "$root") || return 1
+    {
+        while IFS= read -r line; do
+            IFS= read -r actual <&3 && [[ $actual = "$line" ]] || return 1
+        done <<< "$header"
+        while IFS= read -r line <&3; do
+            if [[ $line = end ]]; then
+                if IFS= read -r line <&3 || [[ -n $line ]]; then return 1; fi
+                [[ $found = 1 ]]
+                return
+            fi
+            mode=${line%% *}
+            case "$mode" in lite|lite-pixfix|full|full-exact|full-lossy|lite-rg|full-rg) ;; *) return 1 ;; esac
+            [[ " $seen " != *" $mode "* ]] || return 1
+            [[ $line = "$mode "*' '* ]] || return 1
+            seen="$seen $mode"
+            if [[ $mode = "$wanted" ]]; then
+                expected=$(fsr_model "$root" "$mode") && [[ $line = "$expected" ]] || return 1
+                found=1
+            fi
+        done
+    } 3< "$record"
+    return 1
+}
 WINE_IS_ARM64=0
 if [ "${WINMAC_WINE_ARM64:-0}" = 1 ]; then
     WINE_IS_ARM64=1
@@ -58,32 +89,32 @@ case "${WINMAC_FSR4:-0}" in
             fsr_win=x86_64-windows
             fsr_unix=x86_64-unix
         fi
+        fsr_bridge="$REPO/target/$fsr_dir"
+        fsr_root=$(cat "$fsr_bridge/fsr4-root" 2>/dev/null || true)
+        export WINMAC_FSR4_ROOT="${WINMAC_FSR4_ROOT:-${fsr_root:-${HOME:-}/Library/Application Support/fsr4-native-macos}}"
+        while [[ $WINMAC_FSR4_ROOT != / && $WINMAC_FSR4_ROOT = */ ]]; do WINMAC_FSR4_ROOT=${WINMAC_FSR4_ROOT%/}; done
         if [ -z "${WINMAC_METAL_DLL:-}" ] && {
-            [ -z "${BRIDGE_DIR:-}" ] ||
-            { [ "${BRIDGE_DIR:-}" = metal-speaker-trial ] && [ "${WINMAC_DUALSENSE_SPEAKER:-0}" = 1 ]; }
+            [ -z "${BRIDGE_DIR:-}" ] || [ "$BRIDGE_DIR" = metal-fsr4 ] || [ "$BRIDGE_DIR" = metal-arm64-fsr4 ] ||
+            { [ "$BRIDGE_DIR" = metal-speaker-trial ] && [ "${WINMAC_DUALSENSE_SPEAKER:-0}" = 1 ]; }
         }; then
-            fsr_dll="$REPO/target/$fsr_dir/$fsr_win/winmac_metal.dll"
-            fsr_so="$REPO/target/$fsr_dir/$fsr_unix/winmac_metal.so"
+            fsr_dll="$fsr_bridge/$fsr_win/winmac_metal.dll"
+            fsr_so="$fsr_bridge/$fsr_unix/winmac_metal.so"
+            fsr_mode="${WINMAC_FSR4_MODE:-lite}"
+            fsr_arch=x86_64
+            [ "$WINE_IS_ARM64" = 0 ] || fsr_arch=arm64
+            case "${BRIDGE_DIR:-}" in metal-fsr4|metal-arm64-fsr4) unset BRIDGE_DIR ;; esac
             if [ -s "$fsr_dll" ] && fsr_stale "$fsr_dll" "$fsr_so"; then
-                # A bridge older than the program reads the wrong fields (docs/tuning.md, "When something is wrong"), so
-                # build it again.
                 echo "repro-native: the FSR 4 bridge is older than its source: building it again" >&2
-                if fsr_build && ! fsr_stale "$fsr_dll" "$fsr_so"; then
-                    BRIDGE_DIR="$fsr_dir"
-                else
-                    echo "repro-native: the FSR 4 bridge could not be built again (try sh tools/macos/fsr4/install.sh); MetalFX temporal upscales" >&2
+                if ! fsr_build || fsr_stale "$fsr_dll" "$fsr_so"; then
+                    echo "repro-native: the FSR 4 bridge could not be built again" >&2
                 fi
-            elif [ -s "$fsr_so" ] && [ -s "$fsr_dll" ]; then
+            elif fsr_validated "$fsr_bridge" "$fsr_arch" "$WINMAC_FSR4_ROOT" "$fsr_mode"; then
                 BRIDGE_DIR="$fsr_dir"
-            else
-                echo "repro-native: FSR 4 is not installed (WinMac.app: Setup, FSR 4 upscaler; or sh tools/macos/fsr4/install.sh); MetalFX temporal upscales" >&2
             fi
-        fi
-        # The runtime folder install.sh built the bridge against (an install from before it noted one used the
-        # folder below).
-        fsr_root=$(cat "$REPO/target/$fsr_dir/fsr4-root" 2>/dev/null || cat "$REPO/target/metal-fsr4/fsr4-root" 2>/dev/null || true)
-        if [ -n "$fsr_root" ] || [ -n "${HOME:-}" ]; then
-            export WINMAC_FSR4_ROOT="${WINMAC_FSR4_ROOT:-${fsr_root:-$HOME/Library/Application Support/fsr4-native-macos}}"
+            if [ "${BRIDGE_DIR:-}" != "$fsr_dir" ]; then
+                echo "repro-native: FSR 4 mode $fsr_mode is not validated (run sh tools/macos/fsr4/install.sh); MetalFX temporal upscales" >&2
+                export WINMAC_FSR4=0
+            fi
         fi
         ;;
 esac

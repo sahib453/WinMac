@@ -1,5 +1,5 @@
 #!/bin/bash
-# An FSR 4 bridge older than its source is built again by repro-native.sh, and MetalFX takes over only if that fails.
+# An FSR 4 bridge older than its source is built again by repro-native.sh, and needs validation again before use.
 # No Wine, compiler or GPU: metal-bridge.sh, the compilers and the launcher are stand-ins.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
@@ -29,13 +29,17 @@ start() { # arm64, age of the bridge
     echo x > "$root/target/$dir/$kind-unix/winmac_metal.so"
     echo "$root/runtime" > "$root/target/$dir/fsr4-root"
     [ "$2" = new ] || touch -t 202001010000 "$root/target/$dir"/*/winmac_metal.*
+    # Give the fallback a current bridge so its own build cannot mask the FSR build.
+    local fallback=${dir%-fsr4}
+    mkdir -p "$root/target/$fallback/$kind-windows" "$root/target/$fallback/$kind-unix"
+    touch "$root/target/$fallback/$kind-windows/winmac_metal.dll" "$root/target/$fallback/$kind-unix/winmac_metal.so"
     env -i PATH="$root/bin:$PATH" HOME="$root/home" BUILT="$root/built" FAIL="${FAIL:-0}" \
         WINMAC_FSR4=1 WINMAC_WINE_ARM64="$1" bash "$root/tools/macos/repro-native.sh" game.exe > /dev/null 2> "$root/log" || true
 }
 start 0 new; test ! -e "$root/built"
 start 0 old; test "$(cat "$root/built")" = 'metal-fsr4 x86_64-w64-mingw32-gcc arch= fsr4=1 root=runtime'
-if grep -q 'MetalFX temporal upscales' "$root/log"; then exit 1; fi
+grep -q 'not validated.*MetalFX temporal upscales' "$root/log"
 start 1 old; grep -qx 'metal-arm64-fsr4 arm64ec-w64-mingw32-clang arch=arm64 fsr4=1 root=runtime' "$root/built"
-if grep -q 'MetalFX temporal upscales' "$root/log"; then exit 1; fi
+grep -q 'not validated.*MetalFX temporal upscales' "$root/log"
 FAIL=1 start 0 old; grep -q 'MetalFX temporal upscales' "$root/log"
 echo 'FSR 4 stale bridge tests passed'

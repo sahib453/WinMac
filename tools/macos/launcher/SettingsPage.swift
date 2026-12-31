@@ -101,7 +101,7 @@ struct OptionRow: View {
         switch option.id {
         case "RAYS": s.settings.lightingHint
         case "WINMAC_CONSOLE": s.settings.consoleHint
-        case upscaler.id: s.settings.upscalerHint(fsrInstalled: s.fsrInstalled)
+        case upscaler.id: s.upscalerHint
         case wineRuntime.id: s.settings.runtimeHint(arm64Installed: s.arm64Installed, crossArch: s.arm64CrossArch, outdated: s.arm64Outdated)
         default: option.hint
         }
@@ -156,19 +156,20 @@ struct OptionPicker: View {
 
     var body: some View {
         let isUpscaler = option.id == upscaler.id
-        let fsr = !isUpscaler || s.fsrInstalled
+        let modes = isUpscaler ? s.fsrModes : []
         let grid = !isUpscaler || s.fsrReducedGrid
         return Picker(option.name, selection: Binding(
             get: { s.settings.values[option.id] }, set: { s.settings.choose(option.id, $0); changed() })) {
-            Text(isUpscaler ? s.settings.upscalerDefault(fsrInstalled: fsr)
+            Text(isUpscaler ? s.settings.upscalerDefault(fsrInstalled: modes.contains("lite"))
                  : PadOptions.byKey[option.id] != nil ? s.settings.padDefault(option) : defaultLabel).tag(nil as String?)
             ForEach(isUpscaler ? s.settings.upscalerChoices : option.id == "WINMAC_CONSOLE" ? s.settings.consoleChoices : option.choices, id: \.0) { value, label in
+                let available = !value.hasPrefix("fsr4-") || modes.contains(String(value.dropFirst(5)))
                 Text(option.id == wineRuntime.id
                      ? s.settings.runtimeLabel(value, label, arm64Installed: s.arm64Installed, crossArch: s.arm64CrossArch)
-                     : s.settings.upscalerLabel(value, label, fsrInstalled: fsr, reducedGrid: grid))
+                     : s.settings.upscalerLabel(value, label, fsrInstalled: !modes.isEmpty, reducedGrid: grid, available: available))
                     .tag(Optional(value))
                     .disabled((option.id == "WINMAC_OUTPUT" && !s.settings.supportsOutput(value))
-                              || (!fsr && value.hasPrefix("fsr4-"))
+                              || !available
                               || (!grid && Settings.needsReducedGrid(value))
                               || (option.id == wineRuntime.id && (!s.arm64Installed || (value == "arm64-crossarch" && !s.arm64CrossArch))))
             }
@@ -227,7 +228,7 @@ private struct Explanation: View {
         switch option?.id {
         case "RAYS": s.settings.lightingHint
         case "WINMAC_CONSOLE": s.settings.consoleHint
-        case upscaler.id: s.settings.upscalerHint(fsrInstalled: s.fsrInstalled)
+        case upscaler.id: s.upscalerHint
         case wineRuntime.id: s.settings.runtimeHint(arm64Installed: s.arm64Installed, crossArch: s.arm64CrossArch, outdated: s.arm64Outdated)
         default: option.flatMap { $0.hint.isEmpty ? nil : $0.hint }
         }

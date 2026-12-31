@@ -154,6 +154,21 @@ check metal-speaker-trial/temporal HOME="$fixture" BRIDGE_DIR=metal-speaker-tria
 mkdir -p "$fsr/x86_64-unix" "$fsr/x86_64-windows"
 echo stub >"$fsr/x86_64-unix/winmac_metal.so"
 echo stub >"$fsr/x86_64-windows/winmac_metal.dll"
+check metal/temporal HOME="$fixture" WINMAC_FSR4=412
+mkdir -p "$dir/fsr4" "$fixture/runtime/src" "$fixture/runtime/build/fsr412_native_1080"
+echo mock > "$fixture/runtime/src/fsr411_runtime.h"
+echo mock > "$fixture/runtime/build/fsr412_native_1080/weights"
+cp "$root/tools/macos/fsr4/validation.sh" "$dir/fsr4/"
+. "$dir/fsr4/validation.sh"
+echo "$fixture/runtime" > "$fsr/fsr4-root"
+validate_lite() {
+    {
+        fsr_header "$fsr" x86_64 "$fixture/runtime"
+        fsr_model "$fixture/runtime" lite
+        echo end
+    } > "$fsr/validated-modes"
+}
+validate_lite
 check metal-fsr4/temporal HOME="$fixture" WINMAC_FSR4=412
 check metal-fsr4/temporal HOME="$fixture" WINMAC_FSR4=412 BRIDGE_DIR=metal-speaker-trial WINMAC_DUALSENSE_SPEAKER=1
 check custom/temporal HOME="$fixture" WINMAC_FSR4=412 BRIDGE_DIR=custom WINMAC_DUALSENSE_SPEAKER=1
@@ -165,6 +180,7 @@ touch "$fixture/tools/metal/bridge/test-dualsense.m"
 # The fall-back, target/metal, is built when it is missing or older than its sources.
 printf 'echo "$1" >>"%s/built"\nexit "${BUILD_RC:-0}"\n' "$fixture" >"$dir/metal-bridge.sh"
 touch -t 200001010000 "$dir/metal-bridge.sh"
+validate_lite
 check metal-fsr4/temporal HOME="$fixture" WINMAC_FSR4=412
 for input in dualsense.m dualsense-usb.h; do
     touch "$fixture/tools/metal/bridge/$input"

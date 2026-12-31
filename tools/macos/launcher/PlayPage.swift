@@ -222,8 +222,10 @@ struct PlayPage: View {
                 check("The engine is not installed yet", good: false)
             } else {
                 check("The engine is ready")
-                check(s.fsrInstalled ? "FSR 4 upscaler is installed" : "MetalFX upscales. FSR 4 is an optional part",
-                      symbol: s.fsrInstalled ? nil : "info.circle")
+                let modes = s.fsrModes
+                let available = s.settings.fsrMode.map(modes.contains) ?? !modes.isEmpty
+                check(available ? "FSR 4 upscaler is installed" : "MetalFX upscales. FSR 4 is an optional part",
+                      symbol: available ? nil : "info.circle")
             }
             check(controllers == 0 ? "No controller connected. Keyboard and mouse work" : controllers == 1 ? "Controller connected" : "\(controllers) controllers connected",
                   symbol: controllers == 0 ? "keyboard" : nil)

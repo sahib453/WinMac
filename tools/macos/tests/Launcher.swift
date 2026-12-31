@@ -650,6 +650,47 @@ struct LauncherTests {
         Settings.frameGeneration = false
         precondition(settings.active.allSatisfy { !$0.id.hasPrefix("WINMAC_METALFX_FG") })
         precondition(settings.environment["WINMAC_METALFX_FG"] == nil)
+        // Use the installer's record format with disposable stand-ins, including the CLI fallback path.
+        let runtime = temp.appendingPathComponent("fsr runtime")
+        let bridge = repo.appendingPathComponent("target/metal-fsr4")
+        let record = bridge.appendingPathComponent("validated-modes")
+        try fm.createDirectory(at: scripts.appendingPathComponent("fsr4"), withIntermediateDirectories: true)
+        try fm.copyItem(at: URL(fileURLWithPath: "tools/macos/fsr4/validation.sh"), to: scripts.appendingPathComponent("fsr4/validation.sh"))
+        func fixture(_ dir: URL, _ arch: String, _ modes: [String]) throws {
+            let prefix = arch == "arm64" ? "aarch64" : "x86_64"
+            for part in ["\(prefix)-windows/winmac_metal.dll", "\(prefix)-unix/winmac_metal.so"] {
+                let file = dir.appendingPathComponent(part)
+                try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data("mock".utf8).write(to: file)
+            }
+            for folder in ["src", "build/fsr412_native_1080", "build/fsr411_native_1080_lossy"] {
+                let path = runtime.appendingPathComponent(folder)
+                try fm.createDirectory(at: path, withIntermediateDirectories: true)
+                try Data("mock".utf8).write(to: path.appendingPathComponent(folder == "src" ? "fsr411_runtime.h" : "weights"))
+            }
+            try (runtime.path + "\n").write(to: dir.appendingPathComponent("fsr4-root"), atomically: true, encoding: .utf8)
+            let writer = Process()
+            writer.currentDirectoryURL = repo
+            writer.executableURL = URL(fileURLWithPath: "/bin/sh")
+            writer.arguments = ["-ec", """
+                . tools/macos/fsr4/validation.sh
+                fsr_header "$1" "$2" "$3"
+                root=$3
+                shift 3
+                for mode do fsr_model "$root" "$mode"; done
+                echo end
+                """, "fixture", dir.path, arch, runtime.path] + modes
+            let result = try run(writer)
+            try result.write(to: dir.appendingPathComponent("validated-modes"), atomically: true, encoding: .utf8)
+        }
+        precondition(Settings.fsrRuntime(root: repo).path.hasSuffix("/Library/Application Support/fsr4-native-macos"))
+        try fixture(bridge, "x86_64", ["lite", "full-lossy"])
+        try fm.removeItem(at: record)
+        let legacyLaunch = try run(settings.process(root: repo))
+        precondition(legacyLaunch.hasPrefix("temporal\n0\nlite\n") && Settings.fsrModes(root: repo).isEmpty)
+        try fixture(bridge, "x86_64", ["lite", "full-lossy"])
+        precondition(Settings.fsrModes(root: repo) == ["lite", "full-lossy"])
+        precondition(Settings.fsrModes(root: repo, override: temp.path).isEmpty)
         let fsrOlder = try run(settings.process(root: repo))
         precondition(fsrOlder.hasPrefix("temporal\n412\nlite\n"))
         Settings.frameGeneration = true
@@ -697,26 +738,16 @@ struct LauncherTests {
         settings.values[upscaler.id] = "temporal"
         precondition(settings.fsrMode == nil && settings.environment["WINMAC_FSR4"] == nil)
         Settings.fsrNative = true
-        // The Setup page's optional FSR 4 step: installed means the bridge and the runtime folder, and the
-        // install runs the checkout's own script from its folder (a path with a space and a quote here).
-        let runtime = temp.appendingPathComponent("fsr runtime")
-        precondition(!Settings.fsrInstalled(root: repo, runtime: runtime))
-        for part in ["x86_64-windows/winmac_metal.dll", "x86_64-unix/winmac_metal.so"] {
-            let file = repo.appendingPathComponent("target/metal-fsr4/" + part)
-            try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try Data().write(to: file)
-        }
-        precondition(!Settings.fsrInstalled(root: repo, runtime: runtime))
-        try fm.createDirectory(at: runtime.appendingPathComponent("build/fsr412_native_1080"), withIntermediateDirectories: true)
-        precondition(Settings.fsrInstalled(root: repo, runtime: runtime))
-        // install.sh notes the runtime folder it used beside the bridge. Without the note it is the port's folder.
-        precondition(Settings.fsrRuntime(root: repo).path.hasSuffix("/Library/Application Support/fsr4-native-macos"))
-        try (runtime.path + "\n").write(to: repo.appendingPathComponent("target/metal-fsr4/fsr4-root"), atomically: true, encoding: .utf8)
+        try fixture(bridge, "x86_64", ["full-lossy"])
+        precondition(Settings.fsrModes(root: repo) == ["full-lossy"])
+        precondition(settings.upscalerHint(fsrInstalled: true, available: false).contains("MetalFX temporal"))
+        precondition(settings.upscalerLabel("fsr4-full", "Full", fsrInstalled: true, available: false) == "Full (not validated)")
+        let partialLaunch = try run(Settings(exe: exe.path, folder: temp.path).process(root: repo))
+        precondition(partialLaunch.hasPrefix("temporal\n0\nlite\n"))
         precondition(Settings.fsrRuntime(root: repo).path == runtime.path)
-        precondition(Settings.fsrInstalled(root: repo))
         try fm.removeItem(at: runtime.appendingPathComponent("build"))
-        precondition(!Settings.fsrInstalled(root: repo))
-        try fm.createDirectory(at: runtime.appendingPathComponent("build/fsr412_native_1080"), withIntermediateDirectories: true)
+        precondition(Settings.fsrModes(root: repo).isEmpty)
+        try fixture(bridge, "x86_64", ["lite"])
         // The reduced-grid choices need the port's v4.7 release: an install of v3.2 lists them as needing a reinstall.
         precondition(!Settings.fsrReducedGrid(root: repo))
         precondition(settings.upscalerLabel("fsr4-lite-rg", "FSR 4 Lite, reduced grid", fsrInstalled: true, reducedGrid: false).hasSuffix("(reinstall FSR 4)"))
@@ -726,6 +757,9 @@ struct LauncherTests {
         try fm.createDirectory(at: grid.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data().write(to: grid)
         precondition(Settings.fsrReducedGrid(root: repo))
+        try Data("weights".utf8).write(to: runtime.appendingPathComponent("build/rg_heads_lite_normal.bin"))
+        try fixture(bridge, "x86_64", ["lite", "lite-rg"])
+        precondition(Settings.fsrModes(root: repo) == ["lite", "lite-rg"])
         precondition(settings.upscalerLabel("fsr4-lite-rg", "FSR 4 Lite, reduced grid", fsrInstalled: true) == "FSR 4 Lite, reduced grid")
         // A bridge older than its source does not count.
         for source in ["macos/metal-bridge.sh", "metal/bridge/dualsense.m", "metal/bridge/dualsense-usb.h",
@@ -735,7 +769,7 @@ struct LauncherTests {
             try fm.createDirectory(at: bridgeSource.deletingLastPathComponent(), withIntermediateDirectories: true)
             try Data().write(to: bridgeSource)
             try fm.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: bridgeSource.path)
-            precondition(Settings.fsrInstalled(root: repo, runtime: runtime) == source.hasSuffix("test-dualsense.m"))
+            precondition(Settings.fsrModes(root: repo).contains("lite") == source.hasSuffix("test-dualsense.m"))
             try fm.removeItem(at: bridgeSource)
         }
         try fm.createDirectory(at: scripts.appendingPathComponent("fsr4"), withIntermediateDirectories: true)
@@ -825,16 +859,13 @@ struct LauncherTests {
         try fm.removeItem(at: bridgeSource)
 
         // Native ARM64 FSR 4 bridge detection (target/metal-arm64-fsr4).
-        precondition(!Settings.fsrInstalled(root: repo, runtime: runtime, arm64: true))
-        for part in ["aarch64-windows/winmac_metal.dll", "aarch64-unix/winmac_metal.so"] {
-            let f = repo.appendingPathComponent("target/metal-arm64-fsr4/" + part)
-            try fm.createDirectory(at: f.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try Data().write(to: f)
-        }
-        precondition(Settings.fsrInstalled(root: repo, runtime: runtime, arm64: true))
+        let armBridge = repo.appendingPathComponent("target/metal-arm64-fsr4")
+        precondition(Settings.fsrModes(root: repo, arm64: true).isEmpty)
+        try fixture(armBridge, "arm64", ["full-lossy"])
+        precondition(Settings.fsrModes(root: repo, arm64: true) == ["full-lossy"])
         try Data().write(to: bridgeSource)
         try fm.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: bridgeSource.path)
-        precondition(!Settings.fsrInstalled(root: repo, runtime: runtime, arm64: true))
+        precondition(Settings.fsrModes(root: repo, arm64: true).isEmpty)
         try fm.removeItem(at: bridgeSource)
 
         let arm64Setup = scripts.appendingPathComponent("setup-arm64.sh")
