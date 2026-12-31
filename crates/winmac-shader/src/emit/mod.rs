@@ -1221,6 +1221,10 @@ pub mod clean {
     pub const OWN_LIGHTS_ALL: u32 = super::bitcode::opt::OWN_LIGHTS_ALL;
     /// Integers whose bits nothing reads go, and checks the ranges of values settle.
     pub const BITS: u32 = super::bitcode::opt::BITS;
+    /// Group-uniform lockstep branch barrier elimination (including across uniform loops).
+    pub const MEET_UNIFORM: u32 = super::bitcode::opt::MEET_UNIFORM;
+    /// Double-buffered ping-pong loop hand-overs eliminating post-load loop barriers.
+    pub const MEET_PINGPONG: u32 = super::bitcode::opt::MEET_PINGPONG;
     /// A cube lookup is given its direction instead of the console's face coordinates turned back into one.
     pub const CUBE_DIRECT: u32 = super::bitcode::opt::CUBE_DIRECT;
     /// Typed buffers are read and written through their float view alone.

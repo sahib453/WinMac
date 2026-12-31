@@ -2355,4 +2355,26 @@ mod tests {
             translation_build(winmac_shader::emit::Options { halves_group_skip: false, ..off })
         );
     }
+
+    #[test]
+    fn the_cache_keys_on_meet_uniform_and_pingpong() {
+        let base = winmac_shader::emit::Options { shader_clean: winmac_shader::emit::clean::ALL, ..Default::default() };
+        let uni = winmac_shader::emit::Options {
+            shader_clean: winmac_shader::emit::clean::ALL | winmac_shader::emit::clean::MEET_UNIFORM,
+            ..base
+        };
+        let pp = winmac_shader::emit::Options {
+            shader_clean: winmac_shader::emit::clean::ALL | winmac_shader::emit::clean::MEET_PINGPONG,
+            ..base
+        };
+        let both = winmac_shader::emit::Options {
+            shader_clean: winmac_shader::emit::clean::ALL
+                | winmac_shader::emit::clean::MEET_UNIFORM
+                | winmac_shader::emit::clean::MEET_PINGPONG,
+            ..base
+        };
+        let keys: std::collections::HashSet<&[u8; 32]> =
+            [base, uni, pp, both].into_iter().map(translation_build).collect();
+        assert_eq!(keys.len(), 4);
+    }
 }
