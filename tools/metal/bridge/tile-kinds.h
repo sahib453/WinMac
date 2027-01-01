@@ -1,7 +1,7 @@
 // Tile size per render pass. Some passes are faster with 16x16 or 32x16 tiles than with the default 32x32, others are much
 // slower, so there's a table. The picture is the same either way.
 //
-// WINMAC_METAL_TILE_KINDS=1: use the table. Measured on an M3 Max only (Apple family 9).
+// WINMAC_METAL_TILE_KINDS=1: use the table. Measured on M3 Max and M4 Max (Apple family 9).
 // WINMAC_METAL_TILE_SURVEY=1: time every pass in all three sizes, for making a table for another chip. Needs
 // WINMAC_METAL_GPU_TIMES=1. Logs every 30 s: mean ms, mean of squares and count for 32x32, 16x16 and 32x16.
 
@@ -41,6 +41,14 @@ static const uint16_t tile_kinds[][7] = {
     {1152, 720, 3, 1, 4, 1, 1}, {1152, 720, 3, 1, 5, 0, 1}, {1152, 720, 6, 1, 0, 0, 1}, {1152, 720, 6, 1, 1, 0, 2},
     {1152, 720, 6, 1, 2, 0, 1}, {1152, 720, 6, 1, 3, 0, 2}, {1152, 720, 6, 1, 4, 0, 1}, {1152, 720, 8, 0, 0, 0, 1},
     {1536, 1536, 0, 1, 2, 0, 2}, {1728, 1080, 1, 1, 0, 0, 2}, {1728, 1080, 2, 0, 0, 0, 1},
+    // 1008x630 -> 1728x1080 (measured on M4 Max, Apple family 9)
+    {190, 118, 3, 0, 0, 1, 1}, {640, 2560, 0, 1, 4, 0, 2}, {640, 2560, 0, 1, 4, 1, 2}, {994, 624, 2, 1, 4, 1, 2},
+    {1008, 630, 0, 1, 4, 0, 2}, {1008, 630, 0, 1, 5, 0, 2}, {1008, 630, 1, 1, 2, 2, 1}, {1008, 630, 1, 1, 3, 0, 1},
+    {1008, 630, 1, 1, 3, 1, 1}, {1008, 630, 1, 1, 3, 2, 1}, {1008, 630, 1, 1, 4, 0, 1}, {1008, 630, 1, 1, 4, 1, 1},
+    {1008, 630, 1, 1, 4, 2, 1}, {1008, 630, 2, 1, 4, 0, 1}, {1008, 630, 3, 0, 0, 0, 2}, {1008, 630, 3, 1, 3, 0, 1},
+    {1008, 630, 3, 1, 3, 1, 1}, {1008, 630, 3, 1, 4, 0, 1}, {1008, 630, 3, 1, 4, 1, 2}, {1008, 630, 3, 1, 5, 0, 1},
+    {1008, 630, 6, 1, 0, 0, 2}, {1008, 630, 6, 1, 2, 0, 1}, {1008, 630, 6, 1, 3, 0, 1}, {1008, 630, 6, 1, 3, 1, 1},
+    {1008, 630, 6, 1, 4, 0, 2}, {1008, 630, 6, 1, 4, 1, 1}, {1008, 630, 6, 1, 5, 0, 1},
 };
 static int tile_survey(void)
 {
