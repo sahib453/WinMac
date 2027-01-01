@@ -404,7 +404,9 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
             }
         }
     };
-    if UNWIRED_WRAPS_LEN.load(Ordering::Acquire) > 0 {
+    // The walk below visits every wrap around `va`, hundreds of 64 KiB ones for
+    // some views: only where an unwired step lies in the window at all.
+    if window_has_unwired(lo_limit, hi_limit) {
         // Restore any contiguous unwired steps within `[lo_limit, hi_limit)`
         // (already clipped by `pager::within_step`) so eviction never shortens
         // a root view, without re-wrapping unrelated allocations across a gap.
@@ -2676,6 +2678,17 @@ fn prune_unwired_overlap(start: usize, len: usize) {
     UNWIRED_WRAPS_LEN.store(unwired.len(), Ordering::Release);
 }
 
+fn window_has_unwired_in(unwired: &BTreeMap<usize, usize>, lo: usize, hi: usize) -> bool {
+    lo < hi && unwired.range(..hi).next_back().is_some_and(|(&s, &l)| s.saturating_add(l) > lo)
+}
+
+/// Whether an unwired step overlaps `[lo, hi)`: one look, as the records do
+/// not overlap each other.
+fn window_has_unwired(lo: usize, hi: usize) -> bool {
+    UNWIRED_WRAPS_LEN.load(Ordering::Acquire) > 0
+        && window_has_unwired_in(&UNWIRED_WRAPS.read().unwrap_or_else(|e| e.into_inner()), lo, hi)
+}
+
 fn find_unwired_covering(va: usize) -> Option<(usize, usize)> {
     if UNWIRED_WRAPS_LEN.load(Ordering::Acquire) == 0 {
         return None;
@@ -4247,6 +4260,22 @@ mod tests {
             &entries, 600, 300, &exposed, &pinned_wids, &pinned_handles, 4, false, true,
         );
         assert_eq!(picked_lazy_only, vec![(0x2000, 0x1000, 2)]);
+    }
+
+    #[test]
+    fn a_window_has_unwired_steps_only_where_one_overlaps_it() {
+        let unwired = BTreeMap::from([(0x1000, 0x1000), (0x4000, 0x2000)]);
+        let has = |lo, hi| window_has_unwired_in(&unwired, lo, hi);
+        assert!(!has(0, 0x1000), "ends where the step starts");
+        assert!(has(0, 0x1001));
+        assert!(has(0x1800, 0x1900), "inside a step");
+        assert!(!has(0x2000, 0x4000), "the gap between two");
+        assert!(has(0x1fff, 0x4000));
+        assert!(has(0, 0x9000), "over both");
+        assert!(has(0x5fff, 0x9000));
+        assert!(!has(0x6000, 0x9000), "starts where the last one ends");
+        assert!(!has(0x1800, 0x1800), "an empty window");
+        assert!(!window_has_unwired_in(&BTreeMap::new(), 0, usize::MAX));
     }
 
     #[test]
