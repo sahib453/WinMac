@@ -322,6 +322,47 @@ static int mtl4_first_replacement_fault(int is_disp, uint32_t gen)
     return 0;
 }
 
+static void mtl4_log_err_chain(const char *where, u64 serial, NSError *err, int depth)
+{
+    if (!err || depth > 4) return;
+    NSString *reason = err.localizedFailureReason;
+    fprintf(stderr, "winmac_metal: mtl4 %s serial %llu err[%d]: domain=%s code=%ld desc=%s%s%s\n",
+            where ?: "?", serial, depth, err.domain.UTF8String ?: "?", (long)err.code,
+            err.localizedDescription.UTF8String ?: "?",
+            reason ? " reason=" : "", reason ? reason.UTF8String : "");
+    NSArray *enc = err.userInfo[MTLCommandBufferEncoderInfoErrorKey];
+    if ([enc isKindOfClass:[NSArray class]] && enc.count > 0) {
+        fprintf(stderr, "winmac_metal: mtl4 %s serial %llu err[%d]: encoder_info count=%lu\n",
+                where ?: "?", serial, depth, (unsigned long)enc.count);
+        for (id item in enc) {
+            if (![item conformsToProtocol:@protocol(MTLCommandBufferEncoderInfo)]) continue;
+            id<MTLCommandBufferEncoderInfo> info = (id<MTLCommandBufferEncoderInfo>)item;
+            if (info.errorState == MTLCommandEncoderErrorStateFaulted || info.errorState == MTLCommandEncoderErrorStateAffected) {
+                fprintf(stderr, "winmac_metal: mtl4 %s serial %llu encoder: label=%s state=%ld\n",
+                        where ?: "?", serial, info.label.UTF8String ?: "(none)", (long)info.errorState);
+            }
+        }
+    }
+    for (id k in err.userInfo) {
+        NSString *ks = [k description];
+        if ([ks isEqualToString:NSUnderlyingErrorKey] || [ks isEqualToString:NSMultipleUnderlyingErrorsKey]
+            || [ks isEqualToString:NSLocalizedDescriptionKey] || [ks isEqualToString:NSLocalizedFailureReasonErrorKey]
+            || [ks isEqualToString:MTLCommandBufferEncoderInfoErrorKey])
+            continue;
+        NSString *vs = [[err.userInfo objectForKey:k] description];
+        fprintf(stderr, "winmac_metal: mtl4 %s serial %llu err[%d] key %s=%.240s\n",
+                where ?: "?", serial, depth, ks.UTF8String ?: "?", vs.UTF8String ?: "?");
+    }
+    NSError *under = err.userInfo[NSUnderlyingErrorKey];
+    if ([under isKindOfClass:[NSError class]]) mtl4_log_err_chain(where, serial, under, depth + 1);
+    NSArray *multi = err.userInfo[NSMultipleUnderlyingErrorsKey];
+    if ([multi isKindOfClass:[NSArray class]]) {
+        for (id item in multi) {
+            if ([item isKindOfClass:[NSError class]] && item != under) mtl4_log_err_chain(where, serial, (NSError *)item, depth + 1);
+        }
+    }
+}
+
 static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSError *err) API_AVAILABLE(macos(26.0))
 {
     if (!err) return 0;
@@ -343,6 +384,7 @@ static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSE
         fprintf(stderr, "winmac_metal: mtl4 %s serial %llu failed: domain=%s code=%ld iogpu=%ld (%s)\n",
                 where ?: "?", serial, err.domain.UTF8String ?: "?", code, iogpu,
                 err.localizedDescription.UTF8String ?: "?");
+        mtl4_log_err_chain(where, serial, err, 0);
         // Presents count frames and the cuts within a submission pass 0: only "submit" names a submission.
         m4q_note_print(where, where && !strcmp(where, "submit") ? serial : 0);
     }

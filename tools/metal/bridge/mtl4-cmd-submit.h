@@ -566,11 +566,13 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         if (mtl4_need_queue_bar || atomic_exchange(&mtl4_post_fault_bar, 0)) { \
             [ce4 barrierAfterQueueStages:MTLStageAll beforeStages:M4_CE_ALL3 \
                        visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias]; \
+            m4q_note_work(M4Q_QBAR, 0); \
             mtl4_need_queue_bar = 0; mtl4_alias_due = 0; mtl4_alias_due_render = 0; mtl4_alias_due_cpass = 1; \
         } \
         if (alias_queue && (mtl4_alias_due || mtl4_alias_due_render)) { \
             [ce4 barrierAfterQueueStages:M4_CE_ALL3 | (mtl4_alias_due_render ? M4_ALL_RENDER : 0) beforeStages:M4_CE_ALL3 \
                        visibilityOptions:MTL4VisibilityOptionDevice | alias_vis]; \
+            m4q_note_work(M4Q_QBAR, 0); \
             mtl4_alias_due = 0; mtl4_alias_due_render = 0; \
         } \
         ce4_stages_dirty = 0; ce4_bar_disp = 0; ce4_bar_blit = 0; ce4_bar_accel = 0; \
@@ -654,6 +656,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     } \
 } while (0)
 #define M4_FLUSH_MID_CB(wait_cpu) do { \
+    m4q_note_work(M4Q_MID_CB, 0); \
     M4_END_CE4(); \
     M4_END_R4(); \
     os_unfair_lock_lock(&residency_lock); \
@@ -1115,6 +1118,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (!records) break;
                 u64 off = ~0ull;
                 if (o[0] == 2) {
+                    m4q_note_work(M4Q_IND_DISPATCH, o[8]);
                     M4_GT_OWN(o[8]);
                     M4_PREP_DISPATCH();
                     if (!ok) break;
@@ -1289,6 +1293,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 }
                 // Render indirect draws (kinds 0, 1, 3, 4, 5).
                 if (!r4) { ok = 0; break; }
+                m4q_note_work(M4Q_IND_DRAW, 0);
                 off = clamped_at ? clamped_at[k] : 0;
                 if (!off || off == ~0ull) break;
                 render_dirty = 1;
@@ -1739,6 +1744,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (mtl4_need_queue_bar || atomic_exchange(&mtl4_post_fault_bar, 0)) {
                     [r4 barrierAfterQueueStages:MTLStageAll beforeStages:M4_ALL_RENDER
                               visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
+                    m4q_note_work(M4Q_QBAR, 0);
                     mtl4_need_queue_bar = 0;
                     mtl4_alias_due = 1; // what this barrier made visible to the pass, a later compute encoder still needs
                     mtl4_alias_due_cpass = 0; mtl4_alias_due_pass = 0;
@@ -1746,6 +1752,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (alias_queue && (mtl4_alias_due_cpass || mtl4_alias_due_pass)) {
                     [r4 barrierAfterQueueStages:M4_CE_ALL3 | (mtl4_alias_due_pass ? M4_ALL_RENDER : 0) beforeStages:M4_ALL_RENDER
                               visibilityOptions:MTL4VisibilityOptionDevice | alias_vis];
+                    m4q_note_work(M4Q_QBAR, 0);
                     mtl4_alias_due_cpass = 0; mtl4_alias_due_pass = 0;
                 }
                 [r4 setArgumentTable:at_r0 atStages:MTLRenderStageVertex];
@@ -3634,6 +3641,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             }
             case K_DRAIN: {
                 if (len != 2) { ok = 0; break; }
+                m4q_note_work(M4Q_DRAIN, 0);
                 M4_FLUSH_MID_CB(o[0] != 0);
                 just_drained = 1;
                 break;

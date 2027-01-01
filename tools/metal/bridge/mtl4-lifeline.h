@@ -15,12 +15,12 @@
 // done and left no serial never ran, whatever its events say.
 
 enum { M4Q_MAIN, M4Q_SCREEN };
-enum { M4Q_DISPATCH, M4Q_PIPE, M4Q_DRAW, M4Q_RT };
+enum { M4Q_DISPATCH, M4Q_PIPE, M4Q_DRAW, M4Q_RT, M4Q_IND_DISPATCH, M4Q_IND_DRAW, M4Q_MID_CB, M4Q_DRAIN, M4Q_QBAR };
 enum {
     M4Q_LIMIT = 32,       // replacements of one queue
     M4Q_TEST_MS = 2000,   // how long a test may take
     M4Q_TRAIL = 64,       // submissions remembered; more than can be under way (MTL4_CMD_RING)
-    M4Q_TRAIL_PIPES = 6,
+    M4Q_TRAIL_PIPES = 24,
 };
 static const u64 M4Q_PAUSE_NS = 10000000000ull; // after an attempt that led nowhere
 
@@ -139,9 +139,11 @@ struct m4q_trail {
     uint8_t sent;     // committed
     uint8_t settled;  // its slot is in use again: `landed` has the answer
     uint8_t landed;
-    uint32_t dispatches, draws, builds;
+    uint32_t dispatches, ind_dispatches, draws, ind_draws, builds;
+    uint32_t mid_cbs, drains, qbars;
     uint32_t pipe_n;  // changes of pipeline; the last few are in `pipes`
     u64 pipes[M4Q_TRAIL_PIPES];
+    uint8_t pipe_kind[M4Q_TRAIL_PIPES];
 };
 static _Atomic int m4q_trail_open;   // submissions are recorded
 static struct m4q_trail m4q_current; // submit_lock: the submission being encoded
@@ -179,10 +181,20 @@ static inline void m4q_note_work(int kind, u64 pipe)
     if (!m4q_recording()) return;
     struct m4q_trail *t = &m4q_current;
     if (kind == M4Q_DRAW) { t->draws++; return; }
+    if (kind == M4Q_IND_DRAW) { t->ind_draws++; return; }
     if (kind == M4Q_RT) { t->builds++; return; }
-    if (kind == M4Q_DISPATCH) t->dispatches++;
-    if (!t->pipe_n || t->pipes[(t->pipe_n - 1) % M4Q_TRAIL_PIPES] != pipe)
-        t->pipes[t->pipe_n++ % M4Q_TRAIL_PIPES] = pipe;
+    if (kind == M4Q_MID_CB) { t->mid_cbs++; return; }
+    if (kind == M4Q_DRAIN) { t->drains++; return; }
+    if (kind == M4Q_QBAR) { t->qbars++; return; }
+    uint8_t tag = 'r';
+    if (kind == M4Q_DISPATCH) { t->dispatches++; tag = 'c'; }
+    else if (kind == M4Q_IND_DISPATCH) { t->ind_dispatches++; tag = 'i'; }
+    uint32_t prev = (t->pipe_n - 1) % M4Q_TRAIL_PIPES;
+    if (!t->pipe_n || t->pipes[prev] != pipe || t->pipe_kind[prev] != tag) {
+        uint32_t idx = t->pipe_n++ % M4Q_TRAIL_PIPES;
+        t->pipes[idx] = pipe;
+        t->pipe_kind[idx] = tag;
+    }
 }
 
 static int m4q_note_stamp(id<MTL4ComputeCommandEncoder> ce, int slot, u64 serial) API_AVAILABLE(macos(26.0))
@@ -232,12 +244,17 @@ static u64 m4q_first_missing(u64 last, int settle)
 
 static void m4q_trail_say(const char *why, const char *what, const struct m4q_trail *t)
 {
-    char pipes[M4Q_TRAIL_PIPES * 20 + 1] = "";
+    char pipes[M4Q_TRAIL_PIPES * 22 + 1] = "";
     uint32_t n = t->pipe_n < M4Q_TRAIL_PIPES ? t->pipe_n : M4Q_TRAIL_PIPES;
-    for (uint32_t i = 0, at = 0; i < n; i++)
-        at += (uint32_t)snprintf(pipes + at, sizeof(pipes) - at, " %llx", t->pipes[(t->pipe_n - n + i) % M4Q_TRAIL_PIPES]);
-    fprintf(stderr, "winmac_metal: mtl4 trail (%s): %s %llu: %u dispatches, %u draws, %u structure builds, %u pipeline changes, last pipelines:%s\n",
-            why ?: "?", what, t->serial, t->dispatches, t->draws, t->builds, t->pipe_n, n ? pipes : " none");
+    for (uint32_t i = 0, at = 0; i < n && at + 1 < sizeof(pipes); i++) {
+        uint32_t idx = (t->pipe_n - n + i) % M4Q_TRAIL_PIPES;
+        char k = t->pipe_kind[idx] ? (char)t->pipe_kind[idx] : '?';
+        int wrote = snprintf(pipes + at, sizeof(pipes) - at, " %c:%llx", k, t->pipes[idx]);
+        if (wrote > 0) at += (uint32_t)wrote;
+    }
+    fprintf(stderr, "winmac_metal: mtl4 trail (%s): %s %llu: %u dispatches (+%u ind), %u draws (+%u ind), %u structure builds, %u mid_cb, %u drain, %u qbar, %u pipeline changes, last pipelines:%s\n",
+            why ?: "?", what, t->serial, t->dispatches, t->ind_dispatches, t->draws, t->ind_draws, t->builds,
+            t->mid_cbs, t->drains, t->qbars, t->pipe_n, n ? pipes : " none");
 }
 
 // `serial` 0: no submission to name.

@@ -921,8 +921,8 @@ impl MetalPipeline {
                 return refuse(2, "render pipeline", shaders);
             }
         };
-        // With the bridge's GPU times or frame pipelines: which programs a render pipeline it names holds.
-        if names_handles() {
+        // With the bridge's GPU times, frame pipelines, or error encoders: which programs a render pipeline it names holds.
+        if names_handles() || encoder_handles() {
             tracing::info!(handle = format_args!("{:#x}", pipeline.handle), ?shaders, "metal: render pipeline made");
         }
         #[cfg(windows)]

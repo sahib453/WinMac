@@ -480,7 +480,7 @@ If memory is tight or textures turn to coloured noise:
 | `WINMAC_AUDIO_TIMER_RT` | on with the ARM64 Wine | The timer thread of an event-driven output stream on macOS's real-time policy, so it keeps its period while every core is busy. `0` turns it off. Needs the Wine built by `setup-arm64.sh`. |
 | `WINMAC_AUDIO_LEVEL` | on with the ARM64 Wine | Leaves out one timer tick when the output buffer has held more than one callback, the cushion and one period for four ticks in a row, so that a buffer filled while the Mac was overloaded comes down again. `0` turns it off. Needs the Wine built by `setup-arm64.sh`. |
 | `WINMAC_METAL_REVOKE_GUARD` | `0` | Set to `1` to stop acquiring drawables and counting frames after Metal explicitly revokes access on a presentation command buffer. Audio, input and other submissions can continue. Restart the game to regain access. Metal 3 presentation on all Apple families, observed on M4 Pro only. |
-| `WINMAC_METAL_ERROR_ENCODERS` | `0` | Set to `1` to log faulted encoders and compute pipeline handles with shader IDs at creation (info level). Rejected submissions have their own log limit so later faults remain visible. Compute notes show depth copy modes and direct or indirect pipeline handle changes followed by @ and a command stream word offset. Notes are length limited. An encoder can contain several programs. |
+| `WINMAC_METAL_ERROR_ENCODERS` | `0` | Set to `1` to log faulted encoders and compute/render pipeline handles with shader IDs at creation (info level). Rejected submissions have their own log limit so later faults remain visible. Compute notes show depth copy modes and direct or indirect pipeline handle changes followed by @ and a command stream word offset. Notes are length limited. An encoder can contain several programs. |
 | `WINMAC_METAL_QUIT_KEY` | `0` | `1` makes Command-Q end the game at once, like a force quit (unsaved progress is lost), instead of Wine asking the title |
 | `WINMAC_METAL_RETINA` | `1` | Draws at the display's own pixels. `0` if you get a black window |
 | `WINMAC_METAL_PRESENT_FILTER` | `metalfx` on the M5 chips, `linear` elsewhere | How the finished picture is scaled to the window: `metalfx` (MetalFX spatial, where the window is larger than the picture; `linear` where it is smaller), `linear` or `nearest` (uneven edges unless the scale is a whole number). `metalfx` cost 0.5 to 0.6 ms a frame on a 16-core M5 Pro, 0.5 to 1.1 ms with frame generation; its cost on families 7 to 9 is not measured. On an M6 (family 10 too) with FSR 4 it came with freezes of 4 s, so `linear` is the default there (#517, one 16 GB M6). `edge` (measured on M4 Pro only, never a default): our own edge-following scaler, less sharpened than MetalFX; 0.7 ms a frame less than `metalfx` with frame generation at 1920x1080 to 3477x1956. Metal 4 path and SDR output only, `metalfx` otherwise. |
@@ -1060,12 +1060,14 @@ measurement of time blocked on compilation.
   forced or made up; no real loss of a queue has been seen with it.
 - **`WINMAC_MTL4_GPU_TRAIL`** *(default `1`)*: The GPU writes down the number of
   each submission behind its work, and WinMac remembers what the last 64 held
-  (dispatches, draws, structure builds, last pipelines). After a GPU error the
-  log names the first submission that was not finished (`mtl4 trail`, at most
-  twice a second). It is also how work that macOS skipped without an error is
-  noticed, so `0` turns that part of the recovery off too. Costs one 8-byte copy
-  a submission; its effect on the frame rate was not measured. Tested on Apple
-  family 10 (M5 Pro) only, without a real loss.
+  (direct and indirect dispatches/draws, structure builds, mid-CB splits,
+  drains, queue barriers, and the last 24 pipelines tagged `c:`/`i:`/`r:`).
+  After a GPU error the log prints the underlying `NSError` / `IOGPU` reason
+  chain and names the first submission that was not finished (`mtl4 trail`, at
+  most twice a second). It is also how work that macOS skipped without an error
+  is noticed, so `0` turns that part of the recovery off too. Costs one 8-byte
+  copy a submission; its effect on the frame rate was not measured. Tested on
+  Apple family 9 (M4 Max, macOS 27.2.1) and Apple family 10 (M5 Pro).
 - **`WINMAC_MTL4_TEST_QUEUE_REPLACE=<N>`** *(default `0`, off)*: For tests only.
   Replaces the main queue once, after `N` submissions, also with
   `WINMAC_MTL4_QUEUE_RECOVERY=0`; look for `mtl4 main queue replaced` in the log.
