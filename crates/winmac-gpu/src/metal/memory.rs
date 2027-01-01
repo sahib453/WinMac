@@ -2697,6 +2697,16 @@ fn find_unwired_covering(va: usize) -> Option<(usize, usize)> {
     find_unwired_covering_in(&unwired, va)
 }
 
+fn still_unwired_in(unwired: &BTreeMap<usize, usize>, start: usize, len: usize) -> bool {
+    unwired.get(&start) == Some(&len)
+}
+
+/// Whether exactly `[start, start + len)` is still recorded as unwired. Under
+/// `WRAPS`' write lock the answer holds until that lock is dropped.
+fn still_unwired(start: usize, len: usize) -> bool {
+    still_unwired_in(&UNWIRED_WRAPS.read().unwrap_or_else(|e| e.into_inner()), start, len)
+}
+
 fn record_unwired(start: usize, len: usize) {
     let mut unwired = UNWIRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
     prune_unwired_overlap_in(&mut unwired, start, len);
@@ -3055,6 +3065,12 @@ fn wrap_unwired_no_building_lock(m: &super::Metal, at: usize, len: usize) -> boo
         }
         if has_overlap(&map, at, len) {
             prune_unwired_overlap(at, len);
+            return false;
+        }
+        // The caller found the record without this lock. A release since then
+        // dropped it under the lock and may have freed the memory: a wrap made
+        // now would outlive it, and stand for whatever is committed there next.
+        if !still_unwired(at, len) {
             return false;
         }
         match wrap_writable(m, at, len, false) {
@@ -4276,6 +4292,18 @@ mod tests {
         assert!(!has(0x6000, 0x9000), "starts where the last one ends");
         assert!(!has(0x1800, 0x1800), "an empty window");
         assert!(!window_has_unwired_in(&BTreeMap::new(), 0, usize::MAX));
+    }
+
+    #[test]
+    fn a_released_step_is_no_longer_unwired() {
+        let mut unwired = BTreeMap::from([(0x1000, 0x1000), (0x4000, 0x2000)]);
+        assert!(still_unwired_in(&unwired, 0x4000, 0x2000));
+        assert!(!still_unwired_in(&unwired, 0x4000, 0x1000), "another length");
+        assert!(!still_unwired_in(&unwired, 0x5000, 0x1000), "inside the step");
+        // What a release does, here of a part of the step.
+        prune_unwired_overlap_in(&mut unwired, 0x5000, 0x1000);
+        assert!(!still_unwired_in(&unwired, 0x4000, 0x2000));
+        assert!(still_unwired_in(&unwired, 0x1000, 0x1000), "its neighbour stays");
     }
 
     #[test]
