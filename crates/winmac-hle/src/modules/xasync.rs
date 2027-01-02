@@ -10,6 +10,7 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -91,33 +92,53 @@ impl Task {
     }
 }
 
-/// A callback queued on a port. Composite queues share ports, so the
-/// callback retains the submitting queue's cancellation flag and identity.
+/// Keep the submitting queue's cancellation state alive, even if a sibling
+/// dispatches the callback after the last handle closed. Holding the ports
+/// here would create a cycle on manual queues with no remaining dispatcher.
 struct QueuedTask {
     task: Task,
-    owner: Arc<AtomicBool>,
+    activity: QueueActivity,
 }
 
 impl QueuedTask {
     fn canceled(&self) -> bool {
-        self.owner.load(Ordering::Acquire)
+        self.activity.queue.terminated.load(Ordering::Acquire)
     }
 
     fn run(self) {
-        self.task.run(self.canceled());
+        self.activity
+            .queue
+            .invoke(|| self.task.run(self.canceled()));
     }
 }
 
-fn remove_owned(tasks: &mut VecDeque<QueuedTask>, owner: &Arc<AtomicBool>) -> Vec<Task> {
+fn remove_owned(tasks: &mut VecDeque<QueuedTask>, owner: &Arc<QueueControl>) -> Vec<QueuedTask> {
     let mut canceled = Vec::new();
-    tasks.retain(|task| {
-        let owned = Arc::ptr_eq(&task.owner, owner);
-        if owned {
-            canceled.push(task.task);
+    for _ in 0..tasks.len() {
+        let task = tasks.pop_front().unwrap();
+        if Arc::ptr_eq(&task.activity.queue, owner) {
+            canceled.push(task);
+        } else {
+            tasks.push_back(task);
         }
-        !owned
-    });
+    }
     canceled
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn spawn_worker(work: impl FnOnce() + Send + 'static) -> Result<(), HRESULT> {
+    #[cfg(test)]
+    if FAIL_NEXT_SPAWN.with(|fail| fail.replace(false)) {
+        return Err(E_FAIL);
+    }
+    std::thread::Builder::new()
+        .spawn(work)
+        .map(|_| ())
+        .map_err(|_| E_FAIL)
 }
 
 struct Port {
@@ -127,7 +148,7 @@ struct Port {
 }
 
 impl Port {
-    fn new(mode: Mode) -> Arc<Port> {
+    fn new(mode: Mode) -> Result<Arc<Port>, HRESULT> {
         let port = Arc::new(Port {
             mode,
             tasks: Mutex::default(),
@@ -137,7 +158,8 @@ impl Port {
             // The worker ends once it holds the last reference (every queue
             // using the port is closed) and nothing is left to run.
             let worker = port.clone();
-            std::thread::spawn(move || {
+            spawn_worker(move || {
+                SERIAL_PORT.with(|port| port.set(Arc::as_ptr(&worker)));
                 loop {
                     match worker.take(1000, || false) {
                         Some(task) => task.run(),
@@ -145,9 +167,9 @@ impl Port {
                         None => {}
                     }
                 }
-            });
+            })?;
         }
-        port
+        Ok(port)
     }
 
     /// Accept without invoking callbacks, so a delayed task can move out of
@@ -175,8 +197,11 @@ impl Port {
         }
     }
 
-    fn cancel(&self, owner: &Arc<AtomicBool>) -> Vec<Task> {
+    fn cancel(&self, owner: &Arc<QueueControl>) -> Vec<QueuedTask> {
         let pending = match self.mode {
+            // The port's worker must finish the running callback first. It
+            // checks the submitting queue's flag when it takes the next one.
+            Mode::Serialized => return Vec::new(),
             Mode::ThreadPool => remove_owned(&mut lock(&POOL.state).0, owner),
             _ => remove_owned(&mut lock(&self.tasks), owner),
         };
@@ -226,12 +251,12 @@ impl Pool {
         if task.canceled() {
             return Err(E_ABORT);
         }
-        state.0.push_back(task);
-        if state.0.len() > state.1 {
-            std::thread::spawn(move || self.work());
+        if state.0.len() >= state.1 {
+            spawn_worker(move || self.work())?;
         } else {
             self.ready.notify_one();
         }
+        state.0.push_back(task);
         Ok(())
     }
 
@@ -253,15 +278,60 @@ impl Pool {
     }
 }
 
+thread_local! {
+    static SERIAL_PORT: std::cell::Cell<*const Port> = const { std::cell::Cell::new(std::ptr::null()) };
+    static CALLBACK_QUEUES: RefCell<Vec<*const QueueControl>> = const { RefCell::new(Vec::new()) };
+}
+
+#[derive(Default)]
+struct QueueState {
+    outstanding: usize,
+    // Keep the active request at the front until its callback returns.
+    requests: VecDeque<TerminationRequest>,
+    completed: usize,
+    inline_pending: bool,
+}
+
+type TerminationRequest = (usize, Option<TerminatedCallback>);
+
+#[derive(Default)]
+struct QueueControl {
+    terminated: AtomicBool,
+    state: Mutex<QueueState>,
+    changed: Condvar,
+}
+
+struct QueueActivity {
+    queue: Arc<QueueControl>,
+}
+
+impl Drop for QueueActivity {
+    fn drop(&mut self) {
+        let mut state = lock(&self.queue.state);
+        state.outstanding -= 1;
+        if state.outstanding == 0 && self.queue.terminated.load(Ordering::Relaxed) {
+            self.queue.changed.notify_all();
+        }
+    }
+}
+
 /// A queue handle is `Arc::into_raw` of this; duplicating and closing a
 /// handle add and drop a reference.
 pub struct Queue {
     ports: [Arc<Port>; 2],
     monitors: Mutex<Vec<(u64, usize, usize)>>,
-    terminated: Arc<AtomicBool>,
+    control: Arc<QueueControl>,
     /// Delayed callbacks still waiting out their delay, in submission
     /// order: terminating the queue cancels them with the queued ones.
-    delayed: Mutex<BTreeMap<u64, Task>>,
+    delayed: Mutex<BTreeMap<u64, (u32, Task)>>,
+}
+
+impl QueueControl {
+    fn invoke(&self, callback: impl FnOnce()) {
+        CALLBACK_QUEUES.with(|queues| queues.borrow_mut().push(self));
+        callback();
+        CALLBACK_QUEUES.with(|queues| queues.borrow_mut().pop());
+    }
 }
 
 impl Queue {
@@ -269,7 +339,7 @@ impl Queue {
         Arc::new(Queue {
             ports,
             monitors: Mutex::default(),
-            terminated: Arc::new(AtomicBool::new(false)),
+            control: Arc::default(),
             delayed: Mutex::default(),
         })
     }
@@ -279,58 +349,103 @@ impl Queue {
         if port > COMPLETION {
             return E_INVALIDARG;
         }
-        if self.terminated.load(Ordering::Acquire) {
+        if self.control.terminated.load(Ordering::Acquire) {
             return E_ABORT;
         }
         if delay_ms == 0 {
             return match self.accept(port, task) {
-                Ok(immediate) => {
-                    self.delivered(port, immediate);
+                Ok((immediate, delivery)) => {
+                    self.delivered(port, immediate, delivery);
                     S_OK
                 }
                 Err(hr) => hr,
             };
         }
         let id = NEXT_DELAYED.fetch_add(1, Ordering::Relaxed);
-        {
-            // Checked again under the lock termination drains: the callback
-            // is either canceled with the others or refused.
-            let mut delayed = lock(&self.delayed);
-            if self.terminated.load(Ordering::Acquire) {
-                return E_ABORT;
-            }
-            delayed.insert(id, task);
+        // Keep the timer list locked through spawn so a failed submission
+        // cannot race cancellation and hand the same context back twice.
+        let mut delayed = lock(&self.delayed);
+        if self.control.terminated.load(Ordering::Acquire) {
+            return E_ABORT;
         }
         let queue = self.clone();
-        std::thread::spawn(move || {
-            winmac_gpu::pause::sleep(Duration::from_millis(delay_ms.into()));
-            queue.deliver_delayed(port, id);
-        });
+        let timer = move || {
+            // Wake on termination so even a long delay releases the queue promptly.
+            let delay = Duration::from_millis(delay_ms.into());
+            let expired = queue
+                .control
+                .changed
+                .wait_timeout_while(lock(&queue.control.state), delay, |_| {
+                    !queue.control.terminated.load(Ordering::Relaxed)
+                })
+                .unwrap_or_else(|e| e.into_inner())
+                .1
+                .timed_out();
+            if expired {
+                queue.deliver_delayed(id);
+            }
+        };
+        if spawn_worker(timer).is_err() {
+            return E_FAIL;
+        }
+        delayed.insert(id, (port, task));
         S_OK
     }
 
-    fn accept(&self, port: u32, task: Task) -> Result<Option<QueuedTask>, HRESULT> {
-        self.ports[port as usize].accept(QueuedTask {
-            task,
-            owner: self.terminated.clone(),
-        })
+    fn accept(
+        self: &Arc<Self>,
+        port: u32,
+        task: Task,
+    ) -> Result<(Option<QueuedTask>, QueueActivity), HRESULT> {
+        let (activity, delivery) = self.reserve().ok_or(E_ABORT)?;
+        let immediate = self.ports[port as usize].accept(QueuedTask { task, activity })?;
+        Ok((immediate, delivery))
     }
 
-    fn deliver_delayed(self: &Arc<Self>, port: u32, id: u64) {
+    fn reserve(&self) -> Option<(QueueActivity, QueueActivity)> {
+        let mut state = lock(&self.control.state);
+        if self.control.terminated.load(Ordering::Relaxed) {
+            return None;
+        }
+        // Reserve before publishing. Delivery can still notify monitors
+        // after a worker has run the task. Rejection drops both guards.
+        state.outstanding += 2;
+        let activity = || QueueActivity {
+            queue: self.control.clone(),
+        };
+        Some((activity(), activity()))
+    }
+
+    fn deliver_delayed(self: &Arc<Self>, id: u64) {
         let mut delayed = lock(&self.delayed);
-        let Some(&task) = delayed.get(&id) else {
+        let Some(&(port, task)) = delayed.get(&id) else {
             return;
         };
-        let Ok(immediate) = self.accept(port, task) else {
+        let (immediate, delivery) = match self.accept(port, task) {
+            Ok(delivery) => delivery,
+            Err(E_FAIL) => {
+                // The pool could not start a worker. This timer is already
+                // a worker, and the original submission succeeded.
+                let Some((callback, delivery)) = self.reserve() else {
+                    return;
+                };
+                (
+                    Some(QueuedTask {
+                        task,
+                        activity: callback,
+                    }),
+                    delivery,
+                )
+            }
             // Still owned by the timer list. Termination will cancel it.
-            return;
+            Err(_) => return,
         };
         delayed.remove(&id);
         drop(delayed);
-        self.delivered(port, immediate);
+        self.delivered(port, immediate, delivery);
     }
 
-    fn delivered(self: &Arc<Self>, port: u32, immediate: Option<QueuedTask>) {
+    fn delivered(&self, port: u32, immediate: Option<QueuedTask>, _delivery: QueueActivity) {
         if let Some(task) = immediate {
             task.run();
         }
@@ -339,8 +454,128 @@ impl Queue {
         for (_, context, callback) in monitors {
             // SAFETY: stored from a `MonitorCallback` in `register_monitor`.
             let callback: MonitorCallback = unsafe { std::mem::transmute(callback) };
-            callback(context as *mut c_void, Arc::as_ptr(self), port);
+            self.control
+                .invoke(|| callback(context as *mut c_void, self, port));
         }
+    }
+
+    fn terminate(
+        self: &Arc<Self>,
+        wait: bool,
+        context: usize,
+        callback: Option<TerminatedCallback>,
+    ) -> HRESULT {
+        // A callback cannot wait for a termination that must wait for it.
+        if wait {
+            let active = CALLBACK_QUEUES
+                .with(|queues| queues.borrow().contains(&Arc::as_ptr(&self.control)));
+            // A composite can share the only worker able to run its canceled tasks.
+            let on_worker = SERIAL_PORT.with(|worker| {
+                self.ports
+                    .iter()
+                    .any(|port| Arc::as_ptr(port) == worker.get())
+            });
+            if active || on_worker {
+                return E_ILLEGAL_METHOD_CALL;
+            }
+        }
+        let mut state = lock(&self.control.state);
+        let first = state.requests.is_empty();
+        let inline = first && wait;
+        let drain = first && !self.control.terminated.load(Ordering::Relaxed);
+        // Preserve inline callbacks for a synchronous initiator. If another
+        // request arrives while it runs, a worker takes over after it returns.
+        if (first && !inline) || (state.inline_pending && state.requests.len() == 1) {
+            let queue = self.clone();
+            if spawn_worker(move || queue.finish_termination(drain)).is_err() {
+                return E_FAIL;
+            }
+        }
+        if first {
+            state.inline_pending = inline;
+            self.control.terminated.store(true, Ordering::Release);
+        }
+        let request = (context, callback);
+        state.requests.push_back(request);
+        let ticket = state.completed + state.requests.len();
+        self.control.changed.notify_all();
+        if inline {
+            drop(state);
+            if drain {
+                self.drain_callbacks();
+            }
+            drop(self.complete_request(request));
+        } else if wait {
+            drop(
+                self.control
+                    .changed
+                    .wait_while(state, |state| state.completed < ticket)
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+        }
+        S_OK
+    }
+
+    fn finish_termination(&self, drain: bool) {
+        let mut state = self
+            .control
+            .changed
+            .wait_while(lock(&self.control.state), |state| state.inline_pending)
+            .unwrap_or_else(|e| e.into_inner());
+        if drain {
+            drop(state);
+            self.drain_callbacks();
+            state = lock(&self.control.state);
+        }
+        while let Some(request) = state.requests.front().copied() {
+            drop(state);
+            state = self.complete_request(request);
+        }
+    }
+
+    fn drain_callbacks(&self) {
+        // Wake both dispatchers before any canceled callback can wait for them.
+        let mut pending = self.ports.each_ref().map(|port| port.cancel(&self.control));
+        let delayed = std::mem::take(&mut *lock(&self.delayed));
+        for (port, task) in delayed.into_values() {
+            let port = port as usize;
+            let target = &self.ports[port];
+            lock(&self.control.state).outstanding += 1;
+            let activity = QueueActivity {
+                queue: self.control.clone(),
+            };
+            let canceled = QueuedTask { task, activity };
+            if target.mode == Mode::Serialized {
+                lock(&target.tasks).push_back(canceled);
+                target.ready.notify_one();
+            } else {
+                pending[port].push(canceled);
+            }
+        }
+        for task in pending.into_iter().flatten() {
+            task.run();
+        }
+        drop(
+            self.control
+                .changed
+                .wait_while(lock(&self.control.state), |state| state.outstanding != 0)
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+    }
+
+    fn complete_request(
+        &self,
+        (context, callback): TerminationRequest,
+    ) -> std::sync::MutexGuard<'_, QueueState> {
+        if let Some(callback) = callback {
+            self.control.invoke(|| callback(context as *mut c_void));
+        }
+        let mut state = lock(&self.control.state);
+        state.requests.pop_front();
+        state.completed += 1;
+        state.inline_pending = false;
+        self.control.changed.notify_all();
+        state
     }
 }
 
@@ -352,8 +587,8 @@ fn process_queue() -> Option<Arc<Queue>> {
     lock(&PROCESS_QUEUE)
         .get_or_insert_with(|| {
             Some(Queue::new([
-                Port::new(Mode::ThreadPool),
-                Port::new(Mode::ThreadPool),
+                Port::new(Mode::ThreadPool).ok()?,
+                Port::new(Mode::ThreadPool).ok()?,
             ]))
         })
         .clone()
@@ -378,7 +613,13 @@ pub fn XTaskQueueCreate(work: u32, completion: u32, out: *mut *const Queue) -> H
     if out.is_null() {
         return E_INVALIDARG;
     }
-    let queue = Queue::new([Port::new(work), Port::new(completion)]);
+    let Ok(work) = Port::new(work) else {
+        return E_FAIL;
+    };
+    let Ok(completion) = Port::new(completion) else {
+        return E_FAIL;
+    };
+    let queue = Queue::new([work, completion]);
     // SAFETY: checked non-null; the title passes room for a handle.
     unsafe { out.write(Arc::into_raw(queue)) };
     S_OK
@@ -449,7 +690,9 @@ pub fn XTaskQueueDispatch(handle: *const Queue, port: u32, timeout_ms: u32) -> b
     if port.mode != Mode::Manual {
         return false;
     }
-    match port.take(timeout_ms, || queue.terminated.load(Ordering::Acquire)) {
+    match port.take(timeout_ms, || {
+        queue.control.terminated.load(Ordering::Acquire)
+    }) {
         Some(task) => {
             task.run();
             true
@@ -471,31 +714,18 @@ pub fn XTaskQueueSubmitDelayedCallback(
     }
 }
 
-/// Cancels what is still queued or waiting out a delay (callbacks see
-/// `canceled`), refuses new work, then calls `callback`.
+/// Refuses new work and cancels queued and delayed callbacks. The termination
+/// callback runs after the queue's callbacks have returned.
 pub fn XTaskQueueTerminate(
     handle: *const Queue,
-    _wait: bool,
+    wait: bool,
     context: *mut c_void,
     callback: Option<TerminatedCallback>,
 ) -> HRESULT {
     let Some(queue) = queue(handle) else {
         return E_INVALIDARG;
     };
-    queue.terminated.store(true, Ordering::Release);
-    for port in &queue.ports {
-        for task in port.cancel(&queue.terminated) {
-            task.run(true);
-        }
-    }
-    let delayed = std::mem::take(&mut *lock(&queue.delayed));
-    for task in delayed.into_values() {
-        task.run(true);
-    }
-    if let Some(callback) = callback {
-        callback(context);
-    }
-    S_OK
+    queue.terminate(wait, context as usize, callback)
 }
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -1837,6 +2067,533 @@ mod tests {
         XTaskQueueCloseHandle(b);
     }
 
+    const CALLBACK_TIMEOUT: Duration = Duration::from_secs(5);
+    const BLOCKED_TIMEOUT: Duration = Duration::from_millis(150);
+
+    #[test]
+    fn synchronous_waiter_joins_an_async_termination_in_progress() {
+        use std::sync::mpsc::{TryRecvError, channel};
+        let mut handle = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut handle), S_OK);
+        let queue = queue(handle).unwrap();
+        let (first, started, release_first) = CallbackGate::new();
+        assert_eq!(
+            queue.terminate(false, first, Some(CallbackGate::terminated)),
+            S_OK
+        );
+        assert_eq!(started.recv_timeout(CALLBACK_TIMEOUT), Ok(false));
+
+        let (second, entered, release_second) = CallbackGate::new();
+        let (sent, returned) = channel();
+        let waiter = queue.clone();
+        std::thread::spawn(move || {
+            let hr = waiter.terminate(true, second, Some(CallbackGate::terminated));
+            let _ = sent.send(hr);
+        });
+        let (state, _) = queue
+            .control
+            .changed
+            .wait_timeout_while(lock(&queue.control.state), CALLBACK_TIMEOUT, |state| {
+                state.requests.len() < 2
+            })
+            .unwrap();
+        assert_eq!(state.requests.len(), 2);
+        drop(state);
+        assert_eq!(entered.try_recv(), Err(TryRecvError::Empty));
+        release_first.send(()).unwrap();
+        assert_eq!(entered.recv_timeout(CALLBACK_TIMEOUT), Ok(false));
+        assert_eq!(
+            returned.recv_timeout(BLOCKED_TIMEOUT),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        );
+        release_second.send(()).unwrap();
+        assert_eq!(returned.recv_timeout(CALLBACK_TIMEOUT), Ok(S_OK));
+        XTaskQueueCloseHandle(handle);
+    }
+
+    #[test]
+    fn failed_worker_creation_leaves_no_queued_or_terminating_work() {
+        extern "system" fn idle(_: *mut c_void, _: bool) {}
+        let fail_spawn = || FAIL_NEXT_SPAWN.with(|flag| flag.set(true));
+        let mut handle = std::ptr::null();
+        fail_spawn();
+        assert_eq!(XTaskQueueCreate(2, 0, &mut handle), E_FAIL);
+        assert!(handle.is_null());
+        assert_eq!(XTaskQueueCreate(0, 0, &mut handle), S_OK);
+        let queue = queue(handle).unwrap();
+        let task = Task::new(std::ptr::null_mut(), idle);
+        fail_spawn();
+        assert_eq!(queue.submit(WORK, 60_000, task), E_FAIL);
+        assert!(lock(&queue.delayed).is_empty());
+
+        // An isolated pool has no idle worker and must try to start one.
+        static EMPTY: Pool = Pool {
+            state: Mutex::new((VecDeque::new(), 0)),
+            ready: Condvar::new(),
+        };
+        let (activity, delivery) = queue.reserve().unwrap();
+        fail_spawn();
+        assert_eq!(EMPTY.submit(QueuedTask { task, activity }), Err(E_FAIL));
+        drop(delivery);
+        assert!(lock(&EMPTY.state).0.is_empty());
+        assert_eq!(lock(&queue.control.state).outstanding, 0);
+
+        fail_spawn();
+        assert_eq!(queue.terminate(false, 0, None), E_FAIL);
+        assert!(lock(&queue.control.state).requests.is_empty());
+        assert_eq!(queue.submit(WORK, 0, task), S_OK);
+        assert!(XTaskQueueDispatch(handle, WORK, 0));
+        XTaskQueueCloseHandle(handle);
+    }
+
+    #[test]
+    fn termination_rejects_a_reserved_submit_still_waiting_for_its_port() {
+        use std::sync::mpsc::channel;
+        extern "system" fn idle(_: *mut c_void, _: bool) {}
+        let mut handle = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut handle), S_OK);
+        let queue = queue(handle).unwrap();
+        let tasks = lock(&queue.ports[WORK as usize].tasks);
+        let submitter = queue.clone();
+        let (sent, result) = channel();
+        std::thread::spawn(move || {
+            let task = Task::new(std::ptr::null_mut(), idle);
+            let _ = sent.send(submitter.submit(WORK, 0, task));
+        });
+        let deadline = std::time::Instant::now() + CALLBACK_TIMEOUT;
+        while lock(&queue.control.state).outstanding == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "submit did not reserve"
+            );
+            std::thread::yield_now();
+        }
+        let (end, entered, release) = CallbackGate::new();
+        assert_eq!(
+            queue.terminate(false, end, Some(CallbackGate::terminated)),
+            S_OK
+        );
+        drop(tasks);
+        assert_eq!(result.recv_timeout(CALLBACK_TIMEOUT), Ok(E_ABORT));
+        assert_eq!(entered.recv_timeout(CALLBACK_TIMEOUT), Ok(false));
+        assert_eq!(lock(&queue.control.state).outstanding, 0);
+        assert!(lock(&queue.ports[WORK as usize].tasks).is_empty());
+        release.send(()).unwrap();
+        XTaskQueueCloseHandle(handle);
+    }
+
+    #[test]
+    fn closing_an_unserviced_manual_queue_releases_its_ports() {
+        extern "system" fn idle(_: *mut c_void, _: bool) {}
+        let mut handle = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut handle), S_OK);
+        let port = Arc::downgrade(&queue(handle).unwrap().ports[WORK as usize]);
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(handle, WORK, 0, std::ptr::null_mut(), Some(idle)),
+            S_OK
+        );
+        XTaskQueueCloseHandle(handle);
+        assert!(
+            port.upgrade().is_none(),
+            "pending work retained its own port"
+        );
+    }
+
+    #[test]
+    fn termination_wakes_both_ports_before_running_canceled_work() {
+        use std::sync::mpsc::channel;
+        let queue = Queue::new([
+            Port::new(Mode::Manual).unwrap(),
+            Port::new(Mode::Manual).unwrap(),
+        ]);
+        let (started, waiting) = channel();
+        let (done, ended) = channel();
+        let dispatcher = queue.clone();
+        std::thread::spawn(move || {
+            let port = &dispatcher.ports[COMPLETION as usize];
+            let task = port.take(5000, || {
+                let _ = started.send(());
+                dispatcher.control.terminated.load(Ordering::Acquire)
+            });
+            let _ = done.send(task.is_none());
+        });
+        waiting.recv_timeout(CALLBACK_TIMEOUT).unwrap();
+        // Synchronize with the dispatcher's atomic unlock-and-wait.
+        drop(lock(&queue.ports[COMPLETION as usize].tasks));
+        let (context, entered, release) = CallbackGate::new();
+        let work = Task::new(context as *mut c_void, CallbackGate::task);
+        assert_eq!(queue.submit(WORK, 0, work), S_OK);
+        assert_eq!(queue.terminate(false, 0, None), S_OK);
+        assert_eq!(entered.recv_timeout(CALLBACK_TIMEOUT), Ok(true));
+        let woke = ended.recv_timeout(Duration::from_secs(1));
+        release.send(()).unwrap();
+        assert_eq!(woke, Ok(true), "completion dispatcher stuck behind work");
+    }
+
+    #[test]
+    fn a_serialized_worker_cannot_wait_for_its_own_composite() {
+        use std::sync::mpsc::{Sender, channel};
+        struct Check {
+            sibling: Arc<Queue>,
+            result: Sender<HRESULT>,
+        }
+        extern "system" fn check(context: *mut c_void, _: bool) {
+            extern "system" fn idle(_: *mut c_void, _: bool) {}
+            // SAFETY: the submission hands the worker one boxed check.
+            let check = unsafe { Box::from_raw(context.cast::<Check>()) };
+            let task = Task::new(std::ptr::null_mut(), idle);
+            if check.sibling.submit(WORK, 0, task) != S_OK {
+                return;
+            }
+            let hr = check.sibling.terminate(true, 0, None);
+            let _ = check.result.send(hr);
+        }
+        let port = Port::new(Mode::Serialized).unwrap();
+        let owner = Queue::new([port.clone(), port.clone()]);
+        let sibling = Queue::new([port.clone(), port]);
+        let (result, returned) = channel();
+        let context = Box::into_raw(Box::new(Check { sibling, result }));
+        assert_eq!(
+            owner.submit(WORK, 0, Task::new(context.cast(), check)),
+            S_OK
+        );
+        assert_eq!(
+            returned.recv_timeout(CALLBACK_TIMEOUT),
+            Ok(E_ILLEGAL_METHOD_CALL)
+        );
+    }
+
+    #[test]
+    fn cancellation_respects_a_serialized_callback_in_progress() {
+        let mut handle = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(2, 0, &mut handle), S_OK);
+        let queue = queue(handle).unwrap();
+        let (first, running, release_first) = CallbackGate::new();
+        let (second, canceled, release_second) = CallbackGate::new();
+        let (timer, delayed, release_timer) = CallbackGate::new();
+        let submit = |context| {
+            let task = Task::new(context as *mut c_void, CallbackGate::task);
+            assert_eq!(queue.submit(WORK, 0, task), S_OK);
+        };
+        submit(first);
+        assert_eq!(running.recv_timeout(CALLBACK_TIMEOUT), Ok(false));
+        submit(second);
+        let task = Task::new(timer as *mut c_void, CallbackGate::task);
+        assert_eq!(queue.submit(WORK, 60_000, task), S_OK);
+        assert_eq!(queue.terminate(false, 0, None), S_OK);
+        let early = canceled.recv_timeout(BLOCKED_TIMEOUT);
+        release_first.send(()).unwrap();
+        assert_eq!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+        assert_eq!(canceled.recv_timeout(CALLBACK_TIMEOUT), Ok(true));
+        assert_eq!(
+            delayed.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        );
+        release_second.send(()).unwrap();
+        assert_eq!(delayed.recv_timeout(CALLBACK_TIMEOUT), Ok(true));
+        release_timer.send(()).unwrap();
+        XTaskQueueCloseHandle(handle);
+    }
+
+    struct CallbackGate {
+        entered: std::sync::mpsc::Sender<bool>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl CallbackGate {
+        fn new() -> (
+            usize,
+            std::sync::mpsc::Receiver<bool>,
+            std::sync::mpsc::Sender<()>,
+        ) {
+            let (entered, observed) = std::sync::mpsc::channel();
+            let (release, gate) = std::sync::mpsc::channel();
+            let context = Box::into_raw(Box::new(Self {
+                entered,
+                release: gate,
+            }));
+            (context as usize, observed, release)
+        }
+
+        extern "system" fn task(context: *mut c_void, canceled: bool) {
+            // SAFETY: each submission transfers a boxed gate to its single invocation.
+            let gate = unsafe { Box::from_raw(context.cast::<Self>()) };
+            let _ = gate.entered.send(canceled);
+            let _ = gate.release.recv_timeout(CALLBACK_TIMEOUT);
+        }
+
+        extern "system" fn terminated(context: *mut c_void) {
+            Self::task(context, false);
+        }
+    }
+
+    #[test]
+    fn termination_waits_for_running_work_and_the_termination_callback() {
+        for mode in 0..4 {
+            assert_termination_waits_for_running_callback(mode);
+        }
+    }
+
+    fn assert_termination_waits_for_running_callback(mode: u32) {
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+
+        let mut handle = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(mode, mode, &mut handle), S_OK);
+        let (work, work_entered, release_work) = CallbackGate::new();
+        let address = handle as usize;
+        let (submitted, submit_result) = channel();
+        let port = if mode == 0 { COMPLETION } else { WORK };
+        std::thread::spawn(move || {
+            let handle = address as *const Queue;
+            let hr = XTaskQueueSubmitDelayedCallback(
+                handle,
+                port,
+                0,
+                work as *mut c_void,
+                Some(CallbackGate::task),
+            );
+            let _ = submitted.send(hr);
+            if mode == 0 {
+                XTaskQueueDispatch(handle, port, 0);
+            }
+        });
+        assert_eq!(work_entered.recv_timeout(CALLBACK_TIMEOUT), Ok(false));
+
+        let (end, end_entered, release_end) = CallbackGate::new();
+        let (returned, result) = channel();
+        std::thread::spawn(move || {
+            let hr = XTaskQueueTerminate(
+                address as *const Queue,
+                true,
+                end as *mut c_void,
+                Some(CallbackGate::terminated),
+            );
+            let _ = returned.send(hr);
+        });
+        let queue = queue(handle).unwrap();
+        let deadline = std::time::Instant::now() + CALLBACK_TIMEOUT;
+        while !queue.control.terminated.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "termination did not start in mode {mode}"
+            );
+            std::thread::yield_now();
+        }
+        let early_callback = end_entered.recv_timeout(BLOCKED_TIMEOUT);
+        release_work.send(()).unwrap();
+        if early_callback == Err(RecvTimeoutError::Timeout) {
+            assert_eq!(end_entered.recv_timeout(CALLBACK_TIMEOUT), Ok(false));
+        }
+        let early_return = result.recv_timeout(BLOCKED_TIMEOUT);
+        release_end.send(()).unwrap();
+        assert_eq!(
+            early_callback,
+            Err(RecvTimeoutError::Timeout),
+            "termination callback ran while another callback was still executing in mode {mode}"
+        );
+        assert_eq!(early_return, Err(RecvTimeoutError::Timeout));
+        assert_eq!(result.recv_timeout(CALLBACK_TIMEOUT), Ok(S_OK));
+        assert_eq!(submit_result.recv_timeout(CALLBACK_TIMEOUT), Ok(S_OK));
+        XTaskQueueCloseHandle(handle);
+    }
+
+    #[test]
+    fn termination_without_wait_does_not_block_on_canceled_callbacks() {
+        use std::sync::mpsc::{TryRecvError, channel};
+
+        let mut handle = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut handle), S_OK);
+        let (work, work_entered, release_work) = CallbackGate::new();
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(
+                handle,
+                WORK,
+                0,
+                work as *mut c_void,
+                Some(CallbackGate::task),
+            ),
+            S_OK
+        );
+        let (end, end_entered, release_end) = CallbackGate::new();
+        let (returned, result) = channel();
+        let address = handle as usize;
+        std::thread::spawn(move || {
+            let hr = XTaskQueueTerminate(
+                address as *const Queue,
+                false,
+                end as *mut c_void,
+                Some(CallbackGate::terminated),
+            );
+            let _ = returned.send(hr);
+        });
+        assert_eq!(work_entered.recv_timeout(CALLBACK_TIMEOUT), Ok(true));
+        let returned_while_cancelling = result.recv_timeout(Duration::from_secs(1));
+        let early_callback = end_entered.try_recv();
+        release_work.send(()).unwrap();
+        assert_eq!(end_entered.recv_timeout(CALLBACK_TIMEOUT), Ok(false));
+        release_end.send(()).unwrap();
+        assert_eq!(
+            returned_while_cancelling,
+            Ok(S_OK),
+            "wait=false blocked on a canceled callback"
+        );
+        assert_eq!(early_callback, Err(TryRecvError::Empty));
+        XTaskQueueCloseHandle(handle);
+    }
+
+    #[test]
+    fn reentrant_termination_finishes_after_the_last_handle_is_closed() {
+        use std::sync::mpsc::{Sender, channel};
+
+        struct Reentry {
+            queue: usize,
+            events: Sender<(&'static str, HRESULT)>,
+        }
+
+        extern "system" fn reenter(context: *mut c_void, canceled: bool) {
+            // SAFETY: the delayed submission transfers this box once.
+            let info = unsafe { Box::from_raw(context.cast::<Reentry>()) };
+            let handle = info.queue as *const Queue;
+            let _ = info.events.send(("canceled", i32::from(canceled)));
+            let hr = XTaskQueueTerminate(handle, true, std::ptr::null_mut(), None);
+            let _ = info.events.send(("self wait", hr));
+            let events = info.events.clone();
+            let context = Box::into_raw(info).cast();
+            let hr = XTaskQueueTerminate(handle, false, context, Some(followup));
+            let _ = events.send(("reentered", hr));
+            if hr != S_OK {
+                // SAFETY: the failed request did not take the box.
+                drop(unsafe { Box::from_raw(context.cast::<Reentry>()) });
+            }
+            XTaskQueueCloseHandle(handle);
+        }
+
+        extern "system" fn followup(context: *mut c_void) {
+            // SAFETY: reenter transfers its box to this request on success.
+            let info = unsafe { Box::from_raw(context.cast::<Reentry>()) };
+            let _ = info.events.send(("followup", S_OK));
+        }
+
+        let mut handle = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut handle), S_OK);
+        let weak = Arc::downgrade(&queue(handle).unwrap());
+        let mut duplicate = std::ptr::null();
+        assert_eq!(XTaskQueueDuplicateHandle(handle, &mut duplicate), S_OK);
+        let (events, observed) = channel();
+        let info = Box::into_raw(Box::new(Reentry {
+            queue: duplicate as usize,
+            events,
+        }));
+        let (work, work_entered, release_work) = CallbackGate::new();
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(
+                handle,
+                WORK,
+                0,
+                work as *mut c_void,
+                Some(CallbackGate::task),
+            ),
+            S_OK
+        );
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(handle, COMPLETION, 60_000, info.cast(), Some(reenter)),
+            S_OK
+        );
+        let (end, end_entered, release_end) = CallbackGate::new();
+        assert_eq!(
+            XTaskQueueTerminate(
+                handle,
+                false,
+                end as *mut c_void,
+                Some(CallbackGate::terminated),
+            ),
+            S_OK
+        );
+        assert_eq!(work_entered.recv_timeout(CALLBACK_TIMEOUT), Ok(true));
+        XTaskQueueCloseHandle(handle);
+        release_work.send(()).unwrap();
+        assert_eq!(observed.recv_timeout(CALLBACK_TIMEOUT), Ok(("canceled", 1)));
+        assert_eq!(
+            observed.recv_timeout(CALLBACK_TIMEOUT),
+            Ok(("self wait", E_ILLEGAL_METHOD_CALL))
+        );
+        assert_eq!(
+            observed.recv_timeout(CALLBACK_TIMEOUT),
+            Ok(("reentered", S_OK))
+        );
+        assert_eq!(end_entered.recv_timeout(CALLBACK_TIMEOUT), Ok(false));
+        assert!(weak.upgrade().is_some());
+        assert_eq!(
+            observed.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        );
+        release_end.send(()).unwrap();
+        assert_eq!(
+            observed.recv_timeout(CALLBACK_TIMEOUT),
+            Ok(("followup", S_OK))
+        );
+        let deadline = std::time::Instant::now() + CALLBACK_TIMEOUT;
+        while weak.upgrade().is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "queue was retained after termination"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn synchronous_termination_runs_inline_and_leaves_reentrant_requests_to_the_worker() {
+        use std::sync::mpsc::{Sender, channel};
+        use std::thread::{ThreadId, current};
+
+        struct Followup {
+            queue: usize,
+            gate: usize,
+            invoked: Sender<(ThreadId, HRESULT)>,
+        }
+
+        extern "system" fn request_followup(context: *mut c_void) {
+            // SAFETY: the initiating termination passes this box to its callback.
+            let followup = unsafe { Box::from_raw(context.cast::<Followup>()) };
+            let hr = XTaskQueueTerminate(
+                followup.queue as *const Queue,
+                false,
+                followup.gate as *mut c_void,
+                Some(CallbackGate::terminated),
+            );
+            let _ = followup.invoked.send((current().id(), hr));
+        }
+
+        let mut handle = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut handle), S_OK);
+        let (gate, entered, release) = CallbackGate::new();
+        let (invoked, callback) = channel();
+        let address = handle as usize;
+        let (finished, result) = channel();
+        std::thread::spawn(move || {
+            let followup = Box::into_raw(Box::new(Followup {
+                queue: address,
+                gate,
+                invoked,
+            }));
+            let hr = XTaskQueueTerminate(
+                address as *const Queue,
+                true,
+                followup.cast(),
+                Some(request_followup),
+            );
+            let _ = finished.send((current().id(), hr));
+        });
+        assert_eq!(entered.recv_timeout(CALLBACK_TIMEOUT), Ok(false));
+        let (callback_thread, submitted) = callback.recv_timeout(CALLBACK_TIMEOUT).unwrap();
+        assert_eq!(submitted, S_OK);
+        let returned = result.recv_timeout(Duration::from_secs(1));
+        release.send(()).unwrap();
+        assert_eq!(returned, Ok((callback_thread, S_OK)));
+        XTaskQueueCloseHandle(handle);
+    }
+
     struct Recorded<'a> {
         calls: &'a Mutex<Vec<(u32, bool)>>,
         id: u32,
@@ -1909,6 +2666,70 @@ mod tests {
     }
 
     #[test]
+    fn composite_termination_waits_only_for_callbacks_it_owns() {
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+
+        let (mut parent, mut composite, mut work) =
+            (std::ptr::null(), std::ptr::null(), std::ptr::null());
+        assert_eq!(XTaskQueueCreate(0, 0, &mut parent), S_OK);
+        assert_eq!(XTaskQueueGetPort(parent, WORK, &mut work), S_OK);
+        assert_eq!(XTaskQueueCreateComposite(work, work, &mut composite), S_OK);
+        let (task, entered, release) = CallbackGate::new();
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(
+                parent,
+                WORK,
+                0,
+                task as *mut c_void,
+                Some(CallbackGate::task),
+            ),
+            S_OK
+        );
+        let address = composite as usize;
+        let (sent, dispatched) = channel();
+        std::thread::spawn(move || {
+            let _ = sent.send(XTaskQueueDispatch(address as *const Queue, WORK, 0));
+        });
+        assert_eq!(entered.recv_timeout(CALLBACK_TIMEOUT), Ok(false));
+
+        let (sent, result) = channel();
+        std::thread::spawn(move || {
+            let _ = sent.send(XTaskQueueTerminate(
+                address as *const Queue,
+                true,
+                std::ptr::null_mut(),
+                None,
+            ));
+        });
+        assert_eq!(
+            result.recv_timeout(CALLBACK_TIMEOUT),
+            Ok(S_OK),
+            "composite waited on its sibling's callback"
+        );
+        let (end, end_entered, release_end) = CallbackGate::new();
+        assert_eq!(
+            XTaskQueueTerminate(
+                parent,
+                false,
+                end as *mut c_void,
+                Some(CallbackGate::terminated),
+            ),
+            S_OK
+        );
+        assert_eq!(
+            end_entered.recv_timeout(BLOCKED_TIMEOUT),
+            Err(RecvTimeoutError::Timeout),
+            "the owning queue finished before its callback"
+        );
+        release.send(()).unwrap();
+        assert_eq!(dispatched.recv_timeout(CALLBACK_TIMEOUT), Ok(true));
+        assert_eq!(end_entered.recv_timeout(CALLBACK_TIMEOUT), Ok(false));
+        release_end.send(()).unwrap();
+        XTaskQueueCloseHandle(composite);
+        XTaskQueueCloseHandle(parent);
+    }
+
+    #[test]
     fn a_composite_can_dispatch_work_of_a_closed_queue() {
         let mut parent = std::ptr::null();
         let mut composite = std::ptr::null();
@@ -1933,12 +2754,15 @@ mod tests {
             ),
             S_OK
         );
+        let owner = Arc::downgrade(&queue(parent).unwrap().control);
         XTaskQueueCloseHandle(parent);
+        assert!(owner.upgrade().is_some());
         assert_eq!(
             XTaskQueueTerminate(composite, true, std::ptr::null_mut(), None),
             S_OK
         );
         assert!(XTaskQueueDispatch(other, WORK, 0));
+        assert!(owner.upgrade().is_none());
         XTaskQueueCloseHandle(composite);
         XTaskQueueCloseHandle(other);
         assert_eq!(*lock(&calls), [(0, false)]);
@@ -1965,7 +2789,10 @@ mod tests {
         let context = std::ptr::from_mut(&mut complete) as usize;
         lock(&queue.delayed).insert(
             1,
-            Task::new(std::ptr::from_mut(&mut pending).cast(), record),
+            (
+                WORK,
+                Task::new(std::ptr::from_mut(&mut pending).cast(), record),
+            ),
         );
 
         let await_stage = |reached: &dyn Fn() -> bool| {
@@ -1982,7 +2809,7 @@ mod tests {
         std::thread::scope(|scope| {
             // The timer worker holds delayed but waits to enter the port.
             let port = lock(&queue.ports[WORK as usize].tasks);
-            let worker = scope.spawn(|| queue.deliver_delayed(WORK, 1));
+            let worker = scope.spawn(|| queue.deliver_delayed(1));
             await_stage(&|| queue.delayed.try_lock().is_err());
             let terminate = scope.spawn(move || {
                 XTaskQueueTerminate(
@@ -1992,7 +2819,7 @@ mod tests {
                     Some(ended),
                 )
             });
-            await_stage(&|| queue.terminated.load(Ordering::Acquire));
+            await_stage(&|| queue.control.terminated.load(Ordering::Acquire));
             drop(port);
             worker.join().unwrap();
             assert_eq!(terminate.join().unwrap(), S_OK);
