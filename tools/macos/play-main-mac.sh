@@ -402,6 +402,10 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # Shorter speaker frames for a DualSense whose Bluetooth link proves too slow for full ones. Applies to: Apple
   # family 10 (M5, M6), measured on an M5 Pro only. The other families keep the full frames; 1 sends short ones there.
   if [ "$fg_family" = 1010 ]; then d WINMAC_DUALSENSE_BT_SHORT auto; fi
+  # The 16 GB settings on Apple family 10 (M5): the threads a frame waits for go before storage and shader workers.
+  # Measured on a base M5 (MacBook Air, 16 GB) only, where the processor holds the frame back: frames over 100 ms
+  # 86 -> 2 in 4 minutes standing in the city, one run each. Other families were not measured and keep it off.
+  if [ "${WINMAC_SET:-}" = 16gb ] && [ "$fg_family" = 1010 ]; then d WINMAC_METAL_THREAD_PRIORITY submit,completion; fi
   # Indirect dispatches from the title's own arguments, but for the first behind a WINMAC_DRAIN_BEFORE commit (the meshlet
   # cull), which keeps the clamp (5): on for Apple family 10 (M5, M6), where far trees and buildings stayed steady in play
   # on an M5 Pro. 1 runs that one directly too and made them blink there. The other families take the clamp (0); on family 8 repro-native.sh may have set 4 before this.
