@@ -324,8 +324,13 @@ def inspect_log(text_or_lines, settings: dict) -> tuple[dict, list[dict]]:
         # One line per pause; the count is kept with the event itself.
         if disturbances and disturbances[-1].get("kind") == "pause":
             disturbances[-1]["count"] = pause_lines
-    kinds = {e["kind"] for e in disturbances}
-    comparable = not ({"route", "pause"} & kinds)
+    # Neither run was the same drive as the others, so its score would say nothing (docs/scenes.md).
+    route = [e for e in disturbances if e["kind"] == "route"]
+    if route:
+        reasons.append(f"The route was disturbed {len(route)} time{'s' if len(route) > 1 else ''}, "
+                       f"first at {float(route[0].get('t', 0)):.0f} s")
+    if pause_lines:
+        reasons.append("The game was paused")
 
     timed = frame_times(lines, frame_start, frame_end)
     low = low1(timed)
@@ -338,7 +343,7 @@ def inspect_log(text_or_lines, settings: dict) -> tuple[dict, list[dict]]:
         "low1_frames": low[1] if low else 0,
         "frames_timed": len(timed),
         "valid": not reasons,
-        "comparable": not reasons and comparable,
+        "comparable": not reasons,
         "reasons": reasons,
         "windows": stats,
         "disturbances": disturbances,
@@ -761,8 +766,6 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Comment: {result['comment']}")
     if not result["valid"]:
         print("Unscored benchmark: " + "; ".join(result["reasons"] or ["incomplete"]), file=sys.stderr)
-    elif not result["comparable"]:
-        print("Standalone run (route disturbed or paused): keep it for reference, not as a like-for-like comparison.")
     if args.json:
         print(json.dumps(result, indent=2))
     return 0 if result["valid"] else 1
