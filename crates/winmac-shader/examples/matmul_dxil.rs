@@ -93,7 +93,7 @@ fn main() -> Result<(), String> {
     let program = match std::env::args().nth(2).as_deref() {
         Some(
             mode @ ("uniform" | "probe" | "uniform-probe" | "ballot" | "votes-before"
-            | "votes-after"),
+            | "votes-after" | "lighting" | "multi"),
         ) if target == "hair" => exchange::uniform_tiles(&program, mode)?,
         None => program,
         _ => return Err("Unsupported SIMD variant".into()),

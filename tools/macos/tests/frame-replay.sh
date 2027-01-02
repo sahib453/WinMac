@@ -322,6 +322,11 @@ if [ -n "${WINMAC_TEST_MASK_CACHE:-}" ]; then
     "$tool" compare-exchange "$hair" all-mask.wmf2 4 exchange-full
     if "$tool" compare-ballot "$nohair" center.wmf2 1; then exit 1; fi
     "$tool" compare-ballot "$hair" all-mask.wmf2 4 ballot-full
+    if "$tool" compare-mask-lighting "$nohair" hair center.wmf2 1; then exit 1; fi
+    "$tool" compare-mask-lighting "$hair" hair center.wmf2 4 lit-center
+    "$tool" compare-mask-lighting "$nohair" nohair center.wmf2 4 lit-inverse
+    if "$tool" compare-multi "$nohair" center.wmf2 1; then exit 1; fi
+    "$tool" compare-multi "$hair" center.wmf2 4 lit-pair
     python3 - <<'PY'
 import json
 from pathlib import Path
@@ -351,6 +356,37 @@ assert set(report["runs"]) == {"uniform","ballot","votes-before","votes-after"}
 assert all(len(stats["samples_ms"]) == 4 for stats in report["runs"].values())
 assert set(report["probe"]) == {"votes-before","votes-after"}
 assert all(not diff["vs_cpu"] and not diff["vs_peer"] for diff in report["probe"].values())
+for case, tiles in [("lit-center",528),("lit-inverse",5504)]:
+    folder=Path(case)
+    report=json.loads((folder/"report.json").read_text())
+    assert report["match"] and report["synthetic"]
+    assert report["active_tiles"] == report["allocated_tiles"] == tiles
+    assert report["second_word_match"] and report["bounded_match"]
+    assert report["shadow_response"] > 0 and report["no_light_tiles"] == report["disabled_tiles"] == 0
+    assert set(report["runs"]) == ({"original","uniform","ballot","lighting"} if case=="lit-center" else {"original"})
+    baseline=(folder/"original.bin").read_bytes()
+    assert len(baseline)==832*464*8
+    for mode, stats in report["runs"].items():
+        assert len(stats["samples_ms"])==4 and stats["changed"]==0
+        assert (folder/(mode+".bin")).read_bytes()==baseline
+    for plane in range(2):
+        assert (folder/f"mask-{plane}.png").read_bytes()[:8]==b"\x89PNG\r\n\x1a\n"
+folder = Path("lit-pair")
+report = json.loads((folder/"report.json").read_text())
+assert report["match"] and report["active_lights"] == 2
+assert report["active_tiles"] == report["disabled_tiles"] == 528
+assert report["allocated_tiles"] == 1056 and report["no_light_tiles"] == 0
+assert report["second_word_match"] and report["bounded_match"]
+assert report["packed_checked"] and report["patterned_checked"]
+assert len(report["responses"]) == 2 and min(report["responses"]) > 0
+assert set(report["runs"]) == {"original", "lighting", "multi"}
+baseline = (folder/"original.bin").read_bytes()
+assert len(baseline) == 832*464*16
+for mode, stats in report["runs"].items():
+    assert len(stats["samples_ms"]) == 4 and stats["changed"] == 0
+    assert (folder/(mode+".bin")).read_bytes() == baseline
+for plane in range(4):
+    assert (folder/f"mask-{plane}.png").read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
 PY
 fi
 echo 'Frame replay checks passed'
