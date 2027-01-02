@@ -79,8 +79,8 @@ stage_bridge() {
         mkdir -p "$backup/$bridge/$arch" "$bridge/$arch"
     done
     # arm64-unix holds the library of the native shader preparation, which has to be of the same version (#664).
-    paths+=("$bridge/gpu-family" "$bridge/x86_64-unix/winmac_metal.so" "$bridge/x86_64-windows/winmac_metal.dll"
-            "$bridge/arm64-unix/winmac_metal.dylib")
+    paths+=("$bridge/gpu-family" "$bridge/x86_64-unix/winmac_metal.so" "$bridge/x86_64-unix/winmac_metal.toolchain"
+            "$bridge/x86_64-windows/winmac_metal.dll" "$bridge/arm64-unix/winmac_metal.dylib")
     if [[ -x $stage/$helper ]]; then paths+=("$helper"); else retire+=("$helper"); fi
 }
 # A ready-built engine is not rebuilt: the new version of the app installs its own from Setup, without developer tools.

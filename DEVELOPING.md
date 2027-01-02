@@ -19,7 +19,7 @@ WINEDLLOVERRIDES="d3d12,d3d12core,dxgi=b" tools/macos/test-wine.sh --workspace -
 sh tools/macos/metal-bridge.sh target/metal <x86_64-w64-mingw32 compiler>                       # the Metal bridge
 ```
 
-Rebuild the Metal bridge after any change to `tools/macos/metal-bridge.sh`, including a field added to an argument struct: a stale bridge reads the wrong fields and input or rendering breaks.
+Rebuild the Metal bridge after any change to `tools/macos/metal-bridge.sh`, including a field added to an argument struct: a stale bridge reads the wrong fields and input or rendering breaks. Rebuild it after an Xcode or Command Line Tools update too: the SDK decides what is compiled in (MetalFX frame interpolation needs its header). `setup.sh` does both on its own; a build records its SDK and compiler in `x86_64-unix/winmac_metal.toolchain` (`sh tools/macos/metal-bridge.sh --toolchain` prints the current ones).
 
 `WINMAC_DIAGNOSTICS=1 tools/macos/winmac.sh ...` builds with the debugging switches (logs, frame capture).
 
