@@ -112,6 +112,8 @@ static void fixture(NSString *path, id<MTLCommandQueue> queue, id<MTLLibrary> li
 #include "../bridge/shadow-mask.h"
 #include "ballot-replay.h"
 #include "exchange-replay.h"
+static void export_png(NSData *pixels, NSUInteger width, NSUInteger height, NSString *path);
+#include "mask-lighting.h"
 #include "mask-replay.h"
 
 
@@ -241,14 +243,15 @@ int main(int argc, char **argv)
             return 0;
         }
         BOOL exchange = [mode isEqual:@"compare-exchange"] || [mode isEqual:@"compare-ballot"];
-        if (exchange || [mode isEqual:@"compare-shadow"] || [mode isEqual:@"compare-masks"]) {
+        BOOL masks = exchange || [mode isEqual:@"compare-masks"] || [mode isEqual:@"compare-mask-lighting"];
+        if (masks || [mode isEqual:@"compare-shadow"]) {
             check(argc >= 4 && argc <= 6, @"Expected axis, file and optional count and output directory");
             NSDictionary *sample = load(absolute_path(@(argv[3])));
             long iterations = argc > 4 ? strtol(argv[4], NULL, 10) : 100;
             check(iterations > 0 && iterations <= 1000 &&
                   (argc <= 4 || !argv[4][strspn(argv[4], "0123456789")]), @"Invalid count");
             NSString *output = argc == 6 ? absolute_path(@(argv[5])) : nil;
-            if (exchange || [mode isEqual:@"compare-masks"]) {
+            if (masks) {
                 check([sample[@"kernel"] isEqual:@"mask_flags"], @"Expected mask flags");
                 return maskRun(sample, @(argv[2]), (int)iterations, output, mode) ? 0 : 2;
             }
