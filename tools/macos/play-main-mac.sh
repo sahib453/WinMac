@@ -396,6 +396,9 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # work 40,000 times on Apple family 10 (M5 Pro): locks 27 times over 50 ms, 362 at most; atomics never over 7, the
   # same picture. Families 7 and 8 keep the locks, and family 9 does again (next paragraph). 0 turns it off.
   if [ "${fg_family:-0}" -ge 1010 ] 2> /dev/null; then d WINMAC_NATIVE_ATOMICS 1; fi
+  # A changed texture is read and hashed once and not twice: 30 to 46 % less time per MB for video frames, base M5 only
+  # (Apple family 10, one run each); other families are not measured. 0 turns it off.
+  if [ "$fg_family" = 1010 ]; then d WINMAC_UPLOAD_ONCE 1; fi
   # The sun's shadow for every pixel, by the title's own programs for it: edges in the sun lose their teeth. On Apple
   # family 10 (M5, M6), where it costs little (an M6 is not measured). On the other families it comes with WINMAC_PRO_LOOK=1. 0 turns it off.
   if [ "$fg_family" = 1010 ]; then d WINMAC_FULL_SUN_SHADOWS 1; fi
