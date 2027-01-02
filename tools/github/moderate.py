@@ -140,10 +140,16 @@ def handle(rules, path, post, is_comment, apply):
     action, fields, reasons = rules.judge(post, is_comment)
     if not action:
         return True
-    print(f"{action if apply else 'would ' + action}: {post['html_url']} ({', '.join(reasons)})", flush=True)
     if not apply:
+        print(f"would {action}: {post['html_url']} ({', '.join(reasons)})", flush=True)
         return True
     try:
+        # A list can be minutes old by now: judge the post as it is, so that an edit made since is not overwritten.
+        post = api(path)
+        action, fields, reasons = rules.judge(post, is_comment)
+        if not action:
+            return True
+        print(f"{action}: {post['html_url']} ({', '.join(reasons)})", flush=True)
         api(path, "DELETE" if action == "delete" else "PATCH", None if action == "delete" else fields)
     except ApiError as error:
         if error.args[0] == 404:  # its author was faster

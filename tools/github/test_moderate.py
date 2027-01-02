@@ -1,8 +1,11 @@
 # WinMac by sahib453 and the WinMac contributors, https://github.com/sahib453/WinMac. GPL-3.0-or-later, credit required: see NOTICE.
 """Tests for tools/github/moderate.py (no network)."""
+import contextlib
 import importlib.util
+import io
 import unittest
 from pathlib import Path
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location("winmac_moderate", Path(__file__).resolve().parent / "moderate.py")
 moderate = importlib.util.module_from_spec(spec)
@@ -60,6 +63,37 @@ class Moderate(unittest.TestCase):
     def test_owner_and_bots_are_left_alone(self):
         self.assertEqual(comment("zarkle", "Sahib453")[0], "")
         self.assertEqual(comment("zarkle", "helper[bot]", "Bot")[0], "")
+
+    def handle(self, listed, now, apply=True, is_comment=False):
+        """What is sent to GitHub for a post that was listed with one text and has another now (an error: its HTTP code)."""
+        def post(body):
+            return {"body": body, "title": "Title", "html_url": "post", "user": {"login": "someone", "type": "User"}}
+
+        sent = []
+
+        def api(path, method="GET", fields=None):
+            if method != "GET":
+                sent.append((method, path, fields))
+            elif isinstance(now, int):
+                raise moderate.ApiError(now)
+            return post(now)
+
+        with mock.patch.object(moderate, "api", api), contextlib.redirect_stdout(io.StringIO()):
+            return moderate.handle(RULES, "p", post(listed), is_comment, apply), sent
+
+    def test_an_edit_made_since_the_list_is_kept(self):
+        self.assertEqual(self.handle("zarkle", "zarkle"), (True, [("PATCH", "p", {"body": "[removed]"})]))
+        self.assertEqual(self.handle("zarkle", "zarkle, more text"), (True, [("PATCH", "p", {"body": "[removed], more text"})]))
+        self.assertEqual(self.handle("zarkle", "clean now"), (True, []))
+        self.assertEqual(self.handle("zarkle", "clean now", is_comment=True), (True, []))
+        self.assertEqual(self.handle("zarkle", "zarkle", is_comment=True), (True, [("DELETE", "p", None)]))
+
+    def test_a_post_that_is_gone_or_cannot_be_read(self):
+        self.assertEqual(self.handle("zarkle", 404), (True, []))
+        self.assertEqual(self.handle("zarkle", 500), (False, []))
+
+    def test_listing_only_sends_nothing(self):
+        self.assertEqual(self.handle("zarkle", "zarkle", apply=False), (True, []))
 
     def test_no_words_set(self):
         self.assertIsNone(moderate.words_pattern(" ,\n"))
