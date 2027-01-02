@@ -532,7 +532,7 @@ static uint8_t hud_char_code(char ch)
 // presents at beside the title's). Written and read on the presenting thread.
 enum { FG_SHOWN_TS = 256 };
 static u64 fg_shown_ts[FG_SHOWN_TS];
-static signed char fg_shown_more[FG_SHOWN_TS]; // 1: a picture beside the title's; -1: a frame of the title's that is not shown
+static signed char fg_shown_more[FG_SHOWN_TS]; // 1: a picture beside the title's; -1: one that is not shown after all
 static unsigned fg_shown_head;
 static void fg_note(int more)
 {
@@ -541,7 +541,7 @@ static void fg_note(int more)
     fg_shown_more[i] = (signed char)more;
 }
 static void fg_note_shown(void) { fg_note(1); }
-static void fg_note_left_out(void) { fg_note(-1); } // the title is faster than WINMAC_METALFX_FG_TARGET
+static void fg_note_left_out(void) { fg_note(-1); } // the title is faster than WINMAC_METALFX_FG_TARGET, or the presenter left it out
 // Pictures shown a second from `oldest` to `now`, in which the title made `frames`; -1: frame generation did nothing.
 static double fg_shown_rate(u64 oldest, u64 now, int frames)
 {

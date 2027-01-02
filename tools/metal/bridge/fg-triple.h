@@ -83,6 +83,7 @@ static _Atomic int fg3_turn;    // goes up when the ordinary way does not wait a
 static os_unfair_lock fg3_hand = OS_UNFAIR_LOCK_INIT; // held to change it, and from its check to the present
 static FG3Behind fg3_late;      // under fg3_lock
 static _Atomic int fg3_leave_out; // the next frame shows one made picture less (WINMAC_METALFX_FG_CATCH_UP)
+static _Atomic int fg3_unseen;  // pictures of a plan that were not given to the display, for the frame-rate counter
 static _Atomic int fg3_showing; // drawables given to the display and not shown yet
 static int fg3_now = -1;      // the set of the frame being presented, under submit_lock; -1: the ordinary way
 static BOOL fg3_sent;         // with it: the set is the line's now
@@ -361,6 +362,7 @@ static void fg3_submit(int set, FG3Show show, id<MTLSharedEvent> ev, u64 value, 
             if (trace) fprintf(stderr, "pace32 triple frame=%llu made=%d ready_ns=%llu due_ns=%llu dt_us=%.0f\n",
                                frame, count - 1, (u64)(ready * 1e9), (u64)(due[count - 1] * 1e9), dt * 1e6);
             BOOL handed = NO;
+            int given = 0;
             for (int i = skip; i < count; i++) @autoreleasepool {
                 BOOL real = i == count - 1; // (the last, which gives the set back: with a target it may be a made one)
                 if (!real && fg3_stale(CACurrentMediaTime(), due[i], step, 1)) continue;
@@ -412,7 +414,9 @@ static void fg3_submit(int set, FG3Show show, id<MTLSharedEvent> ev, u64 value, 
                 [cb commit];
                 os_unfair_lock_unlock(&fg3_hand);
                 handed = real;
+                given++;
             }
+            atomic_fetch_add(&fg3_unseen, count - given); // (left out to catch up, or its time went by)
             if (!handed) {
                 fg3_clock = (FG3Clock){0};
                 fga_clock = (FGAClock){0};

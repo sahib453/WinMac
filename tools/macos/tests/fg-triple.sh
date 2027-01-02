@@ -281,7 +281,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     assert(set == 0 && resident == of);
     fg3_writes(w); fg3_writes(w); fg3_submit(set, made, ev, 1, 5, dt, 1, NO);
     fg3_written(w, NO); fg3_written(w, NO); ev.signaledValue = 1;
-    idle(); assert(layer->asked == of);
+    idle(); assert(layer->asked == of && !fg3_unseen);
     fg3_drain(); [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
     // The recovery of a queue raises the event for a frame it gave up: not shown, and its textures are not the next frame's.
     layer->asked = 0;
@@ -299,10 +299,16 @@ int main(int argc, char **argv) { @autoreleasepool {
     fg3_writes(w); fg3_submit(set, made, ev, 3, 5, dt, 4, NO); fg3_written(w, YES); ev.signaledValue = 3;
     idle(); assert(!layer->asked);
     // A drawable that comes late: the made pictures whose time went by are left out, the real one is shown.
+    atomic_store(&fg3_unseen, 0);
     layer->slow = 60000;
     set = fg3_take(); w = fg3_sets[set].writes;
     fg3_submit(set, made, ev, 3, 5, dt, 5, YES);
-    idle(); assert(layer->asked == 2); layer->slow = 0;
+    idle(); assert(layer->asked == 2 && atomic_exchange(&fg3_unseen, 0) == of - 1); layer->slow = 0;
+    fg3_drain(); [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.3]];
+    // Catching up leaves one made picture out, and the counter is told.
+    layer->asked = 0; atomic_store(&fg3_leave_out, 1);
+    set = fg3_take(); fg3_submit(set, made, ev, 3, 5, dt, 5, NO);
+    idle(); assert(layer->asked == of - 1 && atomic_exchange(&fg3_unseen, 0) == 1);
     fg3_drain(); [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.3]];
     printf("%d not reported as shown\n", atomic_load(&fg3_showing));
     // The ordinary way waits for what is on its way to the display, and not for ever.

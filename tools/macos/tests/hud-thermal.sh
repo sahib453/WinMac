@@ -66,6 +66,10 @@ int main(void)
         for (int i = 0; i < 15; i++) { clock_ns += 33333333; fg_note_shown(); }
         check(fg_shown_rate(from, clock_ns, 15) > 59 && fg_shown_rate(from, clock_ns, 15) < 61, "60 shown from 30");
         check(fg_shown_rate(clock_ns, clock_ns + 500000000, 30) < 0, "idle");
+        // 4x from 30 with one made picture left out of every other frame: 105 shown, not 120.
+        from = clock_ns;
+        for (int i = 0; i < 16; i++) { clock_ns += 33333333; for (int m = 0; m < 3; m++) fg_note_shown(); if (i & 1) fg_note_left_out(); }
+        check(fg_shown_rate(from, clock_ns, 16) > 104 && fg_shown_rate(from, clock_ns, 16) < 106, "105 shown of 120");
 
         // 2. Verify thermal level names
         check(strcmp(hud_thermal_name(0), "nominal") == 0, "thermal 0 == nominal");

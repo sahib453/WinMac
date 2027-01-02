@@ -2114,6 +2114,8 @@ static BOOL present_mtl4_body_impl(
         const FG3Show showing = fg3_show(made_shown, made_shown ? fg_ema_dt : 0, disp_aimed);
         if (disp_aimed) for (int i = 1; i < showing.plan.count; i++) fg_note_shown(); // (the counter has the title's own already)
         if (disp_aimed && !showing.plan.count) fg_note_left_out();
+        // Those of earlier frames that the presenter did not show after all: the counter is this thread's.
+        for (int unseen = atomic_exchange(&fg3_unseen, 0); unseen > 0; unseen--) fg_note_left_out();
         fg3_submit(set3, showing, mtl4_disp_ev, disp_done, mtl4_wait_secs(), frame_id, disp_reset_fg);
         fg3_sent = YES;
     }
