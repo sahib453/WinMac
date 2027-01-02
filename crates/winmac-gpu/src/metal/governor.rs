@@ -59,6 +59,12 @@
 //! which reads as a governor that does nothing unless the line says where
 //! the use is. It is not taken off the use, as it cannot be assumed to be
 //! free (see [`NO_COLD_TEXTURES`]).
+//!
+//! `WINMAC_METAL_GOVERNOR_USED=1` takes one known part of it off the use: the
+//! steps of title memory that nothing has handed to GPU work yet
+//! (`super::memory::waiting_bytes`). The device counts a buffer over memory
+//! that exists already as allocated, but no page is wired or added for it
+//! before it is resident. The rest outside the set stays counted.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -153,9 +159,23 @@ fn reset_room() -> u64 {
     })
 }
 
+/// `WINMAC_METAL_GOVERNOR_USED=1`: what nothing has used yet is not counted.
+fn used_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("WINMAC_METAL_GOVERNOR_USED");
+        if on {
+            tracing::info!("WINMAC_METAL_GOVERNOR_USED: title memory that no GPU work has used yet is not counted as used");
+        }
+        on
+    })
+}
+
 /// The last look: the system's working set (0: no look yet) and the use.
 static SYSTEM: AtomicU64 = AtomicU64::new(0);
 static USED: AtomicU64 = AtomicU64::new(0);
+/// What the last look left out of the use ([`used_only`]).
+static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 /// The bytes of the textures made since the last look ([`growing`]).
 static GROWN: AtomicU64 = AtomicU64::new(0);
 // A residency set excludes some allocations. Never treat the gap as free
@@ -186,7 +206,13 @@ pub(crate) fn figures() -> Option<Figures> {
 /// another asker of the device's memory hands the bridge so that it does
 /// not take the governor's away (`super::poolheap`'s line).
 pub(crate) fn target_now() -> u64 {
-    figures().map_or(0, |f| f.target())
+    figures().map_or(0, |f| bridge_target(f.target(), LEFT_OUT.load(Relaxed)))
+}
+
+/// The target for the bridge, which compares it with all the device has
+/// allocated: with what the use leaves out on top (0 stays none).
+fn bridge_target(target: u64, left_out: u64) -> u64 {
+    if target == 0 { 0 } else { target + left_out }
 }
 
 /// The bytes the use is past the target by, with what was made since the
@@ -256,15 +282,17 @@ pub(crate) fn look(frame: u64) -> bool {
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     let due = said.at.is_none_or(|at| at.elapsed() >= LINE_EVERY);
     // The target as the last look had it: the bridge gives empty heaps back above it.
-    let target = figures().map_or(0, |f| f.target());
-    let memory = m.memory(target, due);
+    let memory = m.memory(target_now(), due);
     if memory.working_set == 0 {
         return false;
     }
     SYSTEM.store(memory.working_set, Relaxed);
-    USED.store(memory.allocated, Relaxed);
+    let left_out = if used_only() { super::memory::waiting_bytes().min(memory.allocated) } else { 0 };
+    LEFT_OUT.store(left_out, Relaxed);
+    let used = memory.allocated - left_out;
+    USED.store(used, Relaxed);
     GROWN.store(0, Relaxed);
-    let f = Figures::new(memory.working_set, memory.allocated, asked());
+    let f = Figures::new(memory.working_set, used, asked());
     said.peak = said.peak.max(f.used);
     add(LOOKS, 1);
     let over_bytes = f.over(0);
@@ -276,6 +304,9 @@ pub(crate) fn look(frame: u64) -> bool {
         if said.at.is_some() {
             let counts: [u64; COUNTS] = std::array::from_fn(|i| COUNT[i].swap(0, Relaxed));
             tracing::info!("{}", line(f, said.peak, memory.pruned.saturating_sub(said.pruned), &counts, &memory));
+            if left_out > 0 {
+                tracing::info!("metal memory governor: {:.2} GiB more is allocated and was never used: not counted", gib(left_out));
+            }
         }
         *said = Said { at: Some(Instant::now()), pruned: memory.pruned, peak: f.used };
     }
@@ -388,6 +419,16 @@ mod tests {
 
     const GIB: u64 = 1 << 30;
     const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn the_bridge_compares_all_that_is_allocated_with_its_target() {
+        // 13 GiB allocated, 3 of them never used: 10 in use, under a target of 11; the bridge sees 13 and 14.
+        let f = Figures::new(12 * GIB, 10 * GIB, 0);
+        assert_eq!(f.over(0), 0);
+        assert!(13 * GIB <= bridge_target(f.target(), 3 * GIB));
+        assert_eq!(bridge_target(f.target(), 0), f.target());
+        assert_eq!(bridge_target(0, 3 * GIB), 0, "no target stays none");
+    }
 
     #[test]
     fn the_target_is_the_budget_less_a_sixteenth_and_at_least_256_mib() {

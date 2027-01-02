@@ -14,9 +14,9 @@
 //! memory at addresses they compute find its wrap through the page table
 //! (`super::pages`), which wraps enter as they come and go.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{LazyLock, Mutex, OnceLock, RwLock};
 
 use super::Handle;
 
@@ -75,11 +75,46 @@ impl Wrap {
                 m.make_resident(self.handle);
             }
             if self.lazy.swap(false, Ordering::AcqRel) {
+                no_longer_waiting(self.handle);
                 LAZY[1].fetch_add(1, Ordering::Relaxed);
                 LAZY[2].fetch_add(self.len as u64, Ordering::Relaxed);
             }
         }
     }
+}
+
+impl Drop for Wrap {
+    /// A step that goes before anything used it is no longer waiting.
+    fn drop(&mut self) {
+        if self.owned && *self.lazy.get_mut() {
+            no_longer_waiting(self.handle);
+        }
+    }
+}
+
+/// The bytes of the steps wrapped without residency that nothing has handed
+/// to GPU work so far (`Wrap::lazy` of the wraps that own their buffer).
+static WAITING: AtomicU64 = AtomicU64::new(0);
+
+/// The steps [`WAITING`] counts, by buffer: a step is taken off once, whether a lookup, the page tables
+/// ([`resident_now`]) or its end comes first.
+static WAITING_STEPS: LazyLock<Mutex<HashMap<Handle, u64>>> = LazyLock::new(Default::default);
+
+fn now_waiting(handle: Handle, len: u64) {
+    WAITING_STEPS.lock().unwrap_or_else(|e| e.into_inner()).insert(handle, len);
+    WAITING.fetch_add(len, Ordering::Relaxed);
+}
+
+fn no_longer_waiting(handle: Handle) {
+    if let Some(len) = WAITING_STEPS.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle) {
+        WAITING.fetch_sub(len, Ordering::Relaxed);
+    }
+}
+
+/// [`WAITING`]: the device counts them as allocated, and the GPU wires none
+/// of them.
+pub(crate) fn waiting_bytes() -> u64 {
+    WAITING.load(Ordering::Relaxed)
 }
 
 /// mac: `WINMAC_METAL_LAZY_RESIDENCY=1` (off unless set): a commit of the
@@ -139,6 +174,7 @@ pub(crate) fn resident_now(handle: Handle, why: usize) {
     if let Some(m) = super::metal() {
         m.make_resident(handle);
     }
+    no_longer_waiting(handle);
     if known == Some(false)
         && let Some(s) = LAZY_SECTIONS.write().unwrap_or_else(|e| e.into_inner()).get_mut(&handle)
         && !s.1
@@ -2051,6 +2087,7 @@ fn wrap_range(m: &super::Metal, at: usize, len: usize, who: usize, lazy: bool) {
                 if lazy {
                     LAZY[0].fetch_add(1, Ordering::Relaxed);
                     LAZY[3].fetch_add(len as u64, Ordering::Relaxed);
+                    now_waiting(w.handle, len as u64);
                 }
                 let id = super::pages::added(at as u64, len as u64, w.gpu, lazy.then_some(w.handle));
                 map.insert(
@@ -4254,6 +4291,44 @@ mod tests {
     }
 
     /// The views of one unmap are joined into runs.
+    #[test]
+    fn a_step_waits_until_it_is_used_or_goes() {
+        let step = |handle, lazy| {
+            if lazy {
+                now_waiting(handle, 4096);
+            }
+            Wrap {
+                len: 4096,
+                handle,
+                base_offset: 0,
+                gpu: 0,
+                id: None,
+                wrap_id: 0,
+                owned: true,
+                touched: AtomicBool::new(false),
+                lazy: AtomicBool::new(lazy),
+                last_used: AtomicU64::new(0),
+            }
+        };
+        let before = waiting_bytes();
+        let id = |n| u64::MAX - n;
+        let (used, unused, resident) = (step(id(1), true), step(id(2), true), step(id(3), false));
+        let named = step(id(4), true);
+        assert_eq!(waiting_bytes(), before + 3 * 4096);
+        resident_now(named.handle, 1);
+        assert_eq!(waiting_bytes(), before + 8192, "named in the page tables: resident");
+        drop(named);
+        assert_eq!(waiting_bytes(), before + 8192, "and not counted off again");
+        used.used();
+        used.used();
+        assert_eq!(waiting_bytes(), before + 4096, "counted off once, at its first use");
+        drop(used);
+        drop(resident);
+        assert_eq!(waiting_bytes(), before + 4096, "one in use is not counted off again");
+        drop(unused);
+        assert_eq!(waiting_bytes(), before);
+    }
+
     #[test]
     fn ranges_that_touch_or_overlap_are_joined() {
         let out = coalesce_ranges(&[
