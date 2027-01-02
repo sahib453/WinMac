@@ -1,0 +1,42 @@
+# Declarative hardware profile for Apple M5 (Base 10-core GPU, 16 GB UMA).
+# Tuned for crisp character/world sharpness (Quality 67%), solid character
+# jump/motion interpolation, and flat 40 FPS (20x2 FG) endurance.
+#
+# Use with: WINMAC_SET=m5-16gb RAYS=1 tools/macos/repro-native.sh "<exe>"
+
+# Core 16 GB working-set & stability switches
+WINMAC_PATCH_MASKED=all
+WINMAC_FAULT_TRACKING=1
+WINMAC_NO_HANG_WATCHDOG=1
+WINMAC_RAM_LOW=0.15
+WINMAC_RAM_FREE=0.20
+WINMAC_EVICT_HEAP_UAV=1
+WINMAC_SPILL_SHADERS=1
+
+# Empirically measured 16 GB M5 heap, mip cache & streaming floors
+WINMAC_METAL_GOVERNOR=1
+WINMAC_METAL_BUF_HEAP_MB=64
+WINMAC_KEPT_MIPS_MB=320
+WINMAC_METAL_BUDGET_GB=10
+WINMAC_STREAM_BUDGET=2800
+WINMAC_METAL_BUFFER_VIEW_CACHE=1
+WINMAC_METAL_RETINA=0
+
+# Full prop/tree/sign draw distance & Quality (67%) internal resolution
+WINMAC_DRAW_SCALE=0.9
+WINMAC_UPSCALER_MODE=quality
+
+# Native MetalFX Temporal + standard MetalFX Frame Interpolation (no missing jump pixels)
+WINMAC_FIDELITYFX_METALFX=temporal
+WINMAC_METALFX_TEMPORAL_CLAMP=1
+WINMAC_METALFX_FG=1
+WINMAC_METALFX_FG_SETTLE=0
+WINMAC_METALFX_FG_CLEAN=1
+WINMAC_METALFX_FG_GUARD=1
+WINMAC_METAL_PRESENT_FILTER=linear
+
+# Apple10 (M5) native FMin/FMax/FMad ALU lowering & 4-step wind smoothing
+WINMAC_FAST_MINMAX=1
+WINMAC_FAST_LEGACY_MUL=1
+WINMAC_WIND_STEPS=4
+WINEMSYNC=1
