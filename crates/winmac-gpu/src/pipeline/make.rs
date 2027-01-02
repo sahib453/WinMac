@@ -389,7 +389,14 @@ fn compute_wait(p: &Pending) -> Option<Duration> {
         std::env::var("WINMAC_COMPUTE_WAIT_MS")
             .ok()
             .and_then(|value| value.trim().parse().ok())
-            .unwrap_or(100)
+            .unwrap_or_else(|| {
+                let cap = std::env::var("WINMAC_FRAME_RATE")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .filter(|&v| (10..240).contains(&v))
+                    .unwrap_or(30);
+                if cap < 30 { (100 * 30 / cap).min(250) } else { 100 }
+            })
     });
     (ms > 0).then(|| Duration::from_millis(ms))
 }

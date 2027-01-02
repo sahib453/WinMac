@@ -4929,16 +4929,22 @@ static void mfx_next_size(struct mfx_temporal_key key)
 {
     const char *budget = getenv("WINMAC_FRAME_BUDGET");
     const char *hint = getenv("WINMAC_METALFX_PREWARM");
-    int adaptive = budget && !strcmp(budget, "adaptive") && key.out_w == 1920 && key.out_h == 1080;
+    int is_1080 = (key.out_w == 1920 && key.out_h == 1080);
+    int is_936 = (key.out_w == 1664 && key.out_h == 936);
+    int adaptive = budget && !strcmp(budget, "adaptive") && (is_1080 || is_936);
+    int is_half = (is_1080 && key.in_w == 960 && key.in_h == 544) ||
+                  (is_936 && key.in_w == 832 && key.in_h == 464);
     // Launch at balanced even if the previous session ended at half size.
-    if (!adaptive || key.in_w != 960 || key.in_h != 544) mfx_remember(key);
+    if (!adaptive || !is_half) mfx_remember(key);
     if (!adaptive || (hint && !strcmp(hint, "0"))) return;
-    if (key.in_w == 1120 && key.in_h == 624) {
-        key.in_w = 960;
-        key.in_h = 544;
-    } else if (key.in_w == 960 && key.in_h == 544) {
-        key.in_w = 1120;
-        key.in_h = 624;
+    if (is_1080 && key.in_w == 1120 && key.in_h == 624) {
+        key.in_w = 960; key.in_h = 544;
+    } else if (is_1080 && key.in_w == 960 && key.in_h == 544) {
+        key.in_w = 1120; key.in_h = 624;
+    } else if (is_936 && key.in_w == 960 && key.in_h == 544) {
+        key.in_w = 832; key.in_h = 464;
+    } else if (is_936 && key.in_w == 832 && key.in_h == 464) {
+        key.in_w = 960; key.in_h = 544;
     } else return;
     mfx_prepare(key, 0);
 }
@@ -8585,15 +8591,43 @@ static void pool_bytes_locked(NSMutableArray<id<MTLHeap>> *pool, u64 *size, u64 
     *size = t;
     *used = u;
 }
+static _Atomic int host_mem_pressure = 0;
+static void init_mem_pressure_once(void)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *opt = getenv("WINMAC_PRESSURE_GOVERNOR");
+        if (!opt || strcmp(opt, "1")) return;
+        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+        dispatch_source_t src = dispatch_source_create(
+            DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+            DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL, q);
+        if (!src) return;
+        dispatch_source_set_event_handler(src, ^{
+            unsigned long flags = dispatch_source_get_data(src);
+            int lvl = (flags & DISPATCH_MEMORYPRESSURE_CRITICAL) ? 2 :
+                      (flags & DISPATCH_MEMORYPRESSURE_WARN) ? 1 : 0;
+            atomic_store(&host_mem_pressure, lvl);
+        });
+        dispatch_resume(src);
+    });
+}
 static NTSTATUS memory(void *p)
 {
     struct memory_args *a = p;
     @autoreleasepool {
         if (!device) return 0;
+        init_mem_pressure_once();
         atomic_store(&governor_target, a->target);
         a->allocated = device.currentAllocatedSize;
-        a->working_set = device.recommendedMaxWorkingSetSize;
-        if (a->target && a->allocated > a->target) prune_empty_tex_heaps();
+        u64 ws = device.recommendedMaxWorkingSetSize;
+        int mp = atomic_load(&host_mem_pressure);
+        NSProcessInfoThermalState ts = [NSProcessInfo processInfo].thermalState;
+        if (mp >= 2) ws = (ws * 3) / 4;
+        else if (mp == 1) ws = (ws * 7) / 8;
+        else if (ts >= NSProcessInfoThermalStateSerious) ws = (ws * 15) / 16;
+        a->working_set = ws;
+        if (mp >= 1 || (a->target && a->allocated > a->target)) prune_empty_tex_heaps();
         a->pruned = atomic_load(&pruned_bytes);
         if (a->detail) {
             os_unfair_lock_lock(&tex_heap_lock);

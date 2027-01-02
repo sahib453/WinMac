@@ -71,18 +71,24 @@ impl Control {
     // Each report covers five seconds. Require actual temporal dispatches at
     // the allocated size. Loading screens and mixed windows break a streak.
     fn update(&mut self, frames: u32, balanced: u32, half: u32, gpu_ms: f64, fps: f64) {
+        let cap_fps = std::env::var("WINMAC_FRAME_RATE")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|&v| (10.0..=240.0).contains(&v))
+            .unwrap_or(30.0);
+        let target_ms = (1000.0 / cap_fps).min(33.3);
         let (matched, other, pressure, needed, next) = match self.target {
             Tier::Balanced => (
                 balanced,
                 half,
-                gpu_ms > 1000.0 / 30.0 && fps < 29.9,
+                gpu_ms > target_ms * 0.92,
                 2,
                 Tier::Half,
             ),
             Tier::Half => (
                 half,
                 balanced,
-                gpu_ms > 0. && gpu_ms < 23. && fps >= 29.9,
+                gpu_ms > 0. && gpu_ms < target_ms * 0.70 && fps >= (cap_fps - 0.5),
                 6,
                 Tier::Balanced,
             ),

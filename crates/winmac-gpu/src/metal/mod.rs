@@ -1151,7 +1151,19 @@ fn hitch_look(stacks_left: bool) -> Duration {
 #[cfg(windows)]
 fn hitch_ms() -> u64 {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MS.get_or_init(|| std::env::var("WINMAC_METAL_HITCH_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+    *MS.get_or_init(|| {
+        let raw = std::env::var("WINMAC_METAL_HITCH_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        if raw == 0 {
+            return 0;
+        }
+        let cap = std::env::var("WINMAC_FRAME_RATE")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|&v| (10.0..=240.0).contains(&v))
+            .unwrap_or(30.0);
+        let floor = ((1000.0 / cap) * 1.35).ceil() as u64;
+        raw.max(floor)
+    })
 }
 
 #[cfg(windows)]
