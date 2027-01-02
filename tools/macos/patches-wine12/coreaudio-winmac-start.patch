@@ -1,0 +1,43 @@
+winecoreaudio: require an event timer before reporting a successful start.
+All ARM64 families, offline tests on Apple family 9 (M4 Pro) only.
+Like Wine, this patch is under the LGPL 2.1 or later.
+--- a/dlls/winecoreaudio.drv/coreaudio.c
++++ b/dlls/winecoreaudio.drv/coreaudio.c
+@@ -1910,4 +1910,7 @@
+     static const WCHAR name[] = {'a','u','d','i','o','_','c','l','i','e','n','t','_','t','i','m','e','r',0};
+
++    HANDLE timer = NULL;
++    NTSTATUS status;
++
+     os_unfair_lock_lock(&stream->lock);
+
+@@ -1917,4 +1920,21 @@
+         params->result = AUDCLNT_E_NOT_STOPPED;
+     else{
++        /* A successful event-driven Start needs a live signal source.
++         * Publish only a valid handle so a later Start can retry. */
++        if ((stream->flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK) && !stream->timer_thread)
++        {
++            /* client_Start serializes starts under the session lock.
++             * Keep the real-time callback free to take the stream lock. */
++            os_unfair_lock_unlock(&stream->lock);
++            status = create_unix_thread( &timer, name, unix_timer_loop, stream );
++            os_unfair_lock_lock(&stream->lock);
++            if (status)
++            {
++                WARN("Cannot start audio event timer, status %#x\n", (unsigned int)status);
++                params->result = AUDCLNT_E_DEVICE_INVALIDATED;
++                goto done;
++            }
++            stream->timer_thread = timer;
++        }
+         stream->playing = TRUE;
+         if(stream->cushion_frames){
+@@ -1925,6 +1945,6 @@
+     }
+
++done:
+     os_unfair_lock_unlock(&stream->lock);
+-    if (!stream->timer_thread) create_unix_thread( &stream->timer_thread, name, unix_timer_loop, stream );
+
+     return STATUS_SUCCESS;
