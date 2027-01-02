@@ -19,6 +19,7 @@
 #define M4_ALL_RENDER (MTLStageVertex | MTLStageFragment | MTLStageObject | MTLStageMesh)
 
 #include "barrier-chains.h"
+#include "mtl4-parts.h"
 
 // Title memory often has more than one GPU address: the wrap of a commit, and the buffer of a span over several commits
 // (crates/winmac-gpu/src/metal/memory.rs), are separate MTLBuffers over the same pages. A write through one stays unseen
@@ -405,6 +406,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         [alloc reset];
         [cb4 beginCommandBufferWithAllocator:alloc];
         int cb_open = 1, mid_committed = 0;
+        M4Parts *parts = m4_parts_begin();
 
         // Size per-slot TLAB buffer (256 KiB baseline + stream bytes, min 1 MiB).
         size_t want_tlab = (size_t)(((tlab_bytes + (256ull << 10) + 262143ull) & ~262143ull));
@@ -664,8 +666,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     cb_open = 0; \
     int _mid_slot = slot; \
     dispatch_semaphore_t _mid_sem = mtl4_sem[_mid_slot]; \
-    NSMutableArray *_mid_ret = cb_retain; cb_retain = nil; \
-    NSMutableArray *_mid_unres = unres_list; unres_list = nil; \
+    if (!cb_retain) cb_retain = [NSMutableArray new]; /* one list for all parts: a later one adds to it */ \
+    if (!unres_list) unres_list = [NSMutableArray new]; \
+    NSMutableArray *_mid_ret = cb_retain, *_mid_unres = unres_list; \
     NSMutableArray<void (^)(int)> *_mid_post = cb_post_done; cb_post_done = nil; \
     id _mid_gth = gt4_heap; gt4_heap = nil; \
     int _mid_gtn = gt_n; gt_n = 0; gt_cur = NULL; \
@@ -691,12 +694,13 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         if (_mid_gth) mtl4_gt_account_and_release(_mid_gth, _mid_gtr, _mid_gtr ? _mid_gtn : 0); \
         free(_mid_gtr); \
         if (_mid_post) { for (void (^blk)(int) in _mid_post) blk(_fb_ok); } \
-        if (_mid_unres) { for (id<MTLAllocation> _al in _mid_unres) unresident(_al); } \
+        m4_parts_end(parts, _mid_unres); \
         (void)_mid_ret; \
         dispatch_semaphore_signal(_mid_sem); \
     }]; \
     atomic_fetch_add(&cb_inflight, 1); \
     atomic_store(&cb_last_commit_ns, now_ns()); \
+    m4_parts_cut(parts); \
     [q4 commit:&cb4 count:1 options:_mopts]; \
     mid_committed = 1; \
     mtl4_last_on_m3 = 0; \
@@ -3677,7 +3681,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (event) [q4 signalEvent:event value:err_serial];
             }
             if (gt4_heap) mtl4_gt_release(gt4_heap);
-            if (unres_list) { for (id<MTLAllocation> al in unres_list) unresident(al); }
+            m4_parts_end(parts, unres_list);
             if (cb_open) dispatch_semaphore_signal(mtl4_sem[slot]);
             a->bad = at;
             a->ok = 0;
@@ -3729,7 +3733,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             if (done_gth) mtl4_gt_account_and_release(done_gth, done_gtr, done_gtr ? done_gtn : 0);
             free(done_gtr);
             if (cb_post_done) { for (void (^blk)(int) in cb_post_done) blk(fb_ok); }
-            if (unres_list) { for (id<MTLAllocation> al in unres_list) unresident(al); }
+            m4_parts_end(parts, unres_list);
             defer_unresident_drain(sub4_defer_unres);
             (void)cb_retain;
             mtl4_comp_mark(serial);
